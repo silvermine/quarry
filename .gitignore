@@ -1,0 +1,15 @@
+# Node
+node_modules/
+dist/
+*.tsbuildinfo
+coverage/
+*.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+.tmp
