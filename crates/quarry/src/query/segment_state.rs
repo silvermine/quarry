@@ -13,7 +13,7 @@ use crate::formats::permissions::{
    compile_claims, union_visible_bitmaps, AttributeKind, AttributeSpec, BitmapRange, CompiledClaims, DefaultVisibility, PermissionIndex,
 };
 use crate::formats::roaring::TombstoneSet;
-use crate::query::request::{Filter, NormalizedRequest};
+use crate::query::request::{Claim, Filter};
 use crate::query::segment_reader::SegmentReader;
 use crate::schema::index_schema::{self, FieldDefinition, IndexSchema, PermissionField, Visibility};
 
@@ -82,8 +82,8 @@ fn memoize_visibility(index: &Arc<PermissionIndex>, key: String, visibility: Arc
    memo.by_claims.push_back((key, visibility));
 }
 
-fn get_claims_key(request: &NormalizedRequest) -> String {
-   let mut claims: Vec<String> = request.claims.iter().map(|claim| serde_json::to_string(claim).unwrap_or_default()).collect();
+fn get_claims_key(claims: &[Claim]) -> String {
+   let mut claims: Vec<String> = claims.iter().map(|claim| serde_json::to_string(claim).unwrap_or_default()).collect();
 
    claims.sort();
    claims.join("\n")
@@ -97,10 +97,10 @@ async fn load_visibility(
    reader: &SegmentReader,
    index: &Arc<PermissionIndex>,
    claims: &CompiledClaims,
-   request: &NormalizedRequest,
+   claim_list: &[Claim],
    default_visibility: DefaultVisibility,
 ) -> Result<Arc<Vec<u8>>> {
-   let key = get_claims_key(request);
+   let key = get_claims_key(claim_list);
 
    if let Some(cached) = get_memoized_visibility(index, &key) {
       return Ok(cached);
@@ -196,13 +196,14 @@ impl SegmentState {
       reader: Arc<SegmentReader>,
       tombstones: Arc<TombstoneSet>,
       schema: &IndexSchema,
-      request: &NormalizedRequest,
+      filters: &[Filter],
+      claims: &[Claim],
    ) -> Result<SegmentState> {
       let permission = get_permission_field(schema);
       let attributes = SegmentState::list_attributes(schema);
 
       let (filters, index, strings, child_map) = futures::try_join!(
-         try_join_all(request.filters.iter().map(|filter| SegmentState::load_filter(&reader, filter, schema))),
+         try_join_all(filters.iter().map(|filter| SegmentState::load_filter(&reader, filter, schema))),
          async {
             match permission {
                Some(_) => reader.get_permission_index(&attributes).await,
@@ -223,10 +224,10 @@ impl SegmentState {
          _ => DefaultVisibility::Public,
       };
 
-      let claims = compile_claims(&request.claims, &attributes, &strings);
+      let compiled = compile_claims(claims, &attributes, &strings);
 
       let visibility = match &index {
-         Some(index) => Some(load_visibility(&reader, index, &claims, request, default_visibility).await?),
+         Some(index) => Some(load_visibility(&reader, index, &compiled, claims, default_visibility).await?),
          None => None,
       };
 
@@ -438,7 +439,7 @@ mod tests {
          let entry = entries.iter().find(|entry| entry.id == case["segment"].as_str().unwrap()).unwrap();
          let reader = Arc::new(SegmentReader::new(store.clone(), index, entry.clone(), cache.clone(), None));
          let tombstones = Arc::new(TombstoneSet::empty(entry.doc_count));
-         let state = SegmentState::load(reader, tombstones, &schema, &request).await.unwrap();
+         let state = SegmentState::load(reader, tombstones, &schema, &request.filters, &request.claims).await.unwrap();
          let eligible: Vec<u32> = (0..entry.doc_count).filter(|&ordinal| state.is_eligible(ordinal)).collect();
          let known = (0..entry.doc_count).filter(|&ordinal| state.is_known_ineligible(ordinal)).count();
          let total = entry.child_count as i64;

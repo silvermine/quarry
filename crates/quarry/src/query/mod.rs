@@ -1,4 +1,5 @@
 pub mod exact;
+pub mod get;
 pub mod idf;
 pub mod lexical;
 pub mod maxscore;

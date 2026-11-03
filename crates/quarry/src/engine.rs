@@ -1,5 +1,5 @@
 //! The engine: one entry point for every operation a host runs (docs/run-modes.md).
-//! Searches read through a memory cache that every index shares.
+//! Searches and gets read through a memory cache that every index shares.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,8 @@ use crate::cache::lru_cache::LruCache;
 use crate::clock::{Clock, SystemClock};
 use crate::errors::{QuarryError, Result};
 use crate::manifest::manifest::{get_epoch_from_log_key, get_log_key, parse_created_at_millis, parse_manifest};
-use crate::query::request::{normalize_request, SearchRequest};
+use crate::query::get::{get_epoch, GetResponse};
+use crate::query::request::{normalize_request, Claim, SearchRequest};
 use crate::query::search::{search_epoch, EpochView, SearchContext, SearchResponse};
 use crate::query::segment_reader::{CachedObject, TieredStore};
 use crate::storage::blob_store::BlobStore;
@@ -92,6 +93,18 @@ impl Engine {
       let normalized = normalize_request(&request, &manifest.view.schema)?;
 
       search_epoch(&self.context, &manifest.view, normalized).await
+   }
+
+   /// Fetch documents by ID (docs/query.md#get-by-id): the stored fields and version of
+   /// each ID eligible in the epoch, the newest when `epoch` is `None`, for `claims`.
+   pub async fn get(&self, index_id: &str, ids: &[String], epoch: Option<u64>, claims: Option<Vec<Claim>>) -> Result<GetResponse> {
+      let epoch = match epoch {
+         Some(epoch) => epoch,
+         None => self.get_newest_epoch(index_id).await?,
+      };
+      let manifest = self.get_manifest(index_id, epoch).await?;
+
+      get_epoch(&self.context, &manifest.view, ids, claims.as_deref().unwrap_or(&[])).await
    }
 
    async fn get_newest_epoch(&self, index_id: &str) -> Result<u64> {

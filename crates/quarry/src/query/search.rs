@@ -23,7 +23,7 @@ use crate::query::exact::{list_exact_matches, ExactCandidate};
 use crate::query::lexical::{plan_terms, LexicalScore, PlannedTerm};
 use crate::query::maxscore::{retrieve_lexical, LexicalContext};
 use crate::query::phrase::{get_phrase_bonus, get_proximity_bonus, list_phrase_pairs, prefetch_phrase_positions, PhraseCandidate};
-use crate::query::request::{to_exact_request, MatchMode, NormalizedRequest, PhraseMode};
+use crate::query::request::{to_exact_request, Claim, Filter, MatchMode, NormalizedRequest, PhraseMode};
 use crate::query::segment_reader::{load_tombstones, CachedObject, SegmentReader, TieredStore};
 use crate::query::segment_state::SegmentState;
 use crate::query::shared_dictionary::SharedDictionary;
@@ -231,10 +231,13 @@ fn expand_request(synonyms: Option<&SynonymIndex>, request: &NormalizedRequest) 
    result
 }
 
-async fn load_segments(
+/// Open every segment of the epoch, with its tombstones and its visibility data for the
+/// filters and claims.
+pub(crate) async fn load_segments(
    context: &SearchContext,
    view: &EpochView,
-   request: &NormalizedRequest,
+   filters: &[Filter],
+   claims: &[Claim],
    shared: Option<Arc<SharedDictionary>>,
 ) -> Result<Vec<Arc<SegmentState>>> {
    try_join_all(view.segments.iter().map(|entry| {
@@ -248,7 +251,7 @@ async fn load_segments(
             None => Arc::new(TombstoneSet::empty(entry.doc_count)),
          };
 
-         let state = SegmentState::load(Arc::new(reader), tombstones, &view.schema, request).await?;
+         let state = SegmentState::load(Arc::new(reader), tombstones, &view.schema, filters, claims).await?;
 
          Ok::<_, QuarryError>(Arc::new(state))
       }
@@ -423,7 +426,7 @@ async fn read_id(segments: &[Arc<SegmentState>], segment_index: usize, ordinal: 
    get_row_id(&row)
 }
 
-async fn read_row(segments: &[Arc<SegmentState>], segment_index: usize, ordinal: u32) -> Result<DocumentRow> {
+pub(crate) async fn read_row(segments: &[Arc<SegmentState>], segment_index: usize, ordinal: u32) -> Result<DocumentRow> {
    let reader = &segments[segment_index].reader;
    let group_index = reader.get_row_group_index(ordinal)?;
    let rows = reader.get_row_group(group_index).await?;
@@ -435,7 +438,7 @@ async fn read_row(segments: &[Arc<SegmentState>], segment_index: usize, ordinal:
       .ok_or_else(|| QuarryError::CorruptData(format!("no document store row for ordinal {ordinal}")))
 }
 
-fn get_row_id(row: &DocumentRow) -> Result<String> {
+pub(crate) fn get_row_id(row: &DocumentRow) -> Result<String> {
    row.get("id")
       .and_then(|id| id.as_str())
       .map(str::to_string)
@@ -731,7 +734,7 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
 
    // The shared dictionary's index loads alongside the segments' metadata.
    let (segments, synonyms, _) = try_join3(
-      load_segments(context, view, request, shared.clone()),
+      load_segments(context, view, &request.filters, &request.claims, shared.clone()),
       async {
          if request.synonyms.enabled {
             return load_synonyms(context, view).await;
