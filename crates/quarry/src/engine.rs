@@ -193,7 +193,7 @@ mod tests {
       match err {
          QuarryError::NotFound(_) => "NotFoundError",
          QuarryError::CorruptData(_) => "CorruptDataError",
-         QuarryError::InvalidRequest(_) => "ValidationError",
+         QuarryError::InvalidRequest(_) | QuarryError::TermKeyCollision(_) => "ValidationError",
          QuarryError::Other(_) => "Error",
       }
    }
