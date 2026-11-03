@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::future::try_join_all;
+use futures::{StreamExt, TryStreamExt};
 
 use crate::cache::lru_cache::LruCache;
 use crate::errors::{QuarryError, Result};
@@ -173,6 +174,49 @@ impl SegmentReader {
          Some(range) => self.find_in_block(range, term_key).await,
          None => Ok(None),
       }
+   }
+
+   /// Add each key's document frequency in this segment to `sums` (same length as
+   /// `sorted_keys`, which must be in ascending order). Every dictionary block the keys
+   /// fall in is read once, directly rather than through the cache, a few at a time: for
+   /// a large batch of keys that is one read per block instead of a lookup per key, and it
+   /// leaves the cache to queries.
+   pub async fn add_document_frequencies(&self, sorted_keys: &[u64], sums: &mut [u64]) -> Result<()> {
+      const BLOCK_READS: usize = 8;
+
+      let ranges = self.get_block_ranges().await?;
+      let key = self.get_object_key(&self.entry.dict.blocks);
+      let key = &key;
+      let work: Vec<(usize, usize, DictionaryBlockRange)> = ranges
+         .iter()
+         .filter_map(|range| {
+            let low = sorted_keys.partition_point(|&term| term < range.first);
+            let high = sorted_keys.partition_point(|&term| term <= range.last);
+
+            (low < high).then_some((low, high, *range))
+         })
+         .collect();
+
+      let found: Vec<(usize, Vec<u64>)> = futures::stream::iter(work)
+         .map(|(low, high, range)| async move {
+            let bytes = self.store.get(key, to_range(range.offset as u64, range.length as u64)).await?;
+            let block = DictionaryBlock::new(bytes)?;
+            let frequencies =
+               sorted_keys[low..high].iter().map(|&term| block.find(term).map_or(0, |entry| u64::from(entry.document_frequency))).collect();
+
+            Ok::<_, QuarryError>((low, frequencies))
+         })
+         .buffer_unordered(BLOCK_READS)
+         .try_collect()
+         .await?;
+
+      for (low, frequencies) in found {
+         for (offset, frequency) in frequencies.into_iter().enumerate() {
+            sums[low + offset] += frequency;
+         }
+      }
+
+      Ok(())
    }
 
    pub fn is_whole_read(&self, entry: &DictionaryEntry) -> bool {
