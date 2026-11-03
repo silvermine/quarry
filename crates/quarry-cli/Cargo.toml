@@ -1,0 +1,28 @@
+[package]
+name = "quarry-cli"
+description = "The quarry command: local hosts that build, query, and maintain indexes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "quarry"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+aws-config = { version = "1", default-features = false, features = [ "rustls", "rt-tokio", "behavior-version-latest" ] }
+aws-sdk-s3 = { version = "1", default-features = false, features = [ "rustls", "rt-tokio" ] }
+clap = { version = "4", features = [ "derive", "env" ] }
+futures = "0.3"
+notify = "8"
+quarry = { path = "../quarry" }
+serde = "1"
+serde_json = { version = "1", features = [ "preserve_order", "float_roundtrip" ] }
+tokio = { version = "1", features = [ "macros", "process", "rt-multi-thread", "signal", "sync", "time" ] }
+
+[dev-dependencies]
+base64 = "0.22"
