@@ -603,8 +603,8 @@ with nothing to fetch costs nothing.
 | C2 | Manifest (durable tier) | The epoch's manifest is not cached |
 | C3 | Each segment's metadata (`meta.bin`: partition directories, child map, permission index and string table, row group offsets, and a delta's dictionary index), the shared dictionary index, and the synonym set | Not cached |
 | C4 | The dictionary blocks for the query's term keys: one shared block per key, plus one block per key in each delta segment | Not cached |
-| 1 | Posting lists of up to 32 KiB in full, and heads of longer lists (every list in full when the query does no skipping); visibility data (the permission groups the claims name, filter columns, and tombstones); document ID map entries for pins; probed partition ranges of the binary signature matrix and their row map entries | Not cached |
-| 2 | Blocks of blocked lists that can still matter (none when the query does no skipping); int8 rows of vector candidates | Not cached |
+| 1 | Posting lists of up to 32 KiB in full, and heads of longer lists (every list in full in a segment scored exhaustively); visibility data (the permission groups the claims name, filter columns, and tombstones); document ID map entries for pins; probed partition ranges of the binary signature matrix and their row map entries | Not cached |
+| 2 | Blocks of blocked lists that can still matter (none in a segment scored exhaustively); int8 rows of vector candidates | Not cached |
 | 2B | Child-unit blocks still unread for candidates that can reach θ | The breadth-bonus cap is greater than 0 and round 2 pruned such blocks |
 | E | Posting blocks of each exact token that can hold a candidate's units, when not already fetched | `match` is `exactFirst` or `exact` |
 | 3 | Position groups (and their posting blocks, when not already fetched) for candidates in the phrase window; for a child-unit field, the group holding the best child, or every group whose block intersects the child range of a document with no best child | Phrase rescore is on and some positions-enabled variant has two or more query tokens (two or more distinct ones in `proximity` mode) |
@@ -612,9 +612,10 @@ with nothing to fetch costs nothing.
 
 The request's depth sets how much rounds 1 and 2 fetch: θ is the depth-th best score, so a
 deeper query prunes fewer blocks, and the vector oversample, and with it the int8 rows
-fetched in round 2, is up to 8 × `depth` rows. A query does no skipping when its plan has
-more than 4,000 terms; it then reads every posting list whole in round 1, and round 2
-fetches only vector rows ([Ranking](ranking.md#rounds-1-and-2)).
+fetched in round 2, is up to 8 × `depth` rows. Skipping is decided per segment: a segment
+with more than 4,000 terms in the plan does none, so every one of its posting lists is
+read whole in round 1 and round 2 fetches none of its blocks, while the query's other
+segments still skip ([Ranking](ranking.md#rounds-1-and-2)).
 
 The final order breaks its last ties by document ID
 ([Ranking](ranking.md#final-order-pins-and-paging)), which comes from the document store.

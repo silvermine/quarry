@@ -105,8 +105,8 @@ block's maximum impact), sums every score in one fixed order, and prunes only wh
 ceiling is safely below a floor θ that counts only documents that can actually be
 returned, with a margin that absorbs floating-point rounding. A skipped block therefore
 provably holds nothing that could enter the result depth. Where no such proof exists,
-Quarry does not skip: a query with a breadth bonus, or with a plan of more than 4,000
-terms, scores every posting.
+Quarry does not skip: a segment with more than 4,000 terms in a query's plan has every
+one of its postings scored.
 The permission index reads only the audiences a searcher's claims could satisfy, so
 everything it skips is invisible to that searcher anyway. Final ordering uses stable
 tie-breakers down to the document ID, so a given epoch and request always produce the same

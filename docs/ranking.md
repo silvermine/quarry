@@ -102,10 +102,28 @@ in [the plan](#the-plan), never in the order reads complete. Two facts follow:
 
 Bounds are different: a bound is a sum of maxima taken in a different order from any
 score, so after rounding it could land a few units in the last place below the score it
-bounds. The margin in "safely below" absorbs that. Each `f64` operation errs by at most
-2⁻⁵³ relative, so a sum of *n* positive terms errs by at most about *n* × 2⁻⁵³, and the
-margin of 2⁻⁴⁰ covers the score and the bound of any plan of up to 4,000 terms. A plan
-with more than 4,000 terms does no skipping ([Rounds 1 and 2](#rounds-1-and-2)).
+bounds. The margin in "safely below" absorbs that. A unit lives in one segment and
+matches only that segment's terms, so its score, and every bound that can prune it, sums
+terms of that one segment ([The plan](#the-plan)); the error budget is therefore counted
+per segment. Write *u* = 2⁻⁵³ for the largest relative error of one rounded `f64`
+operation, and *n* for the number of the segment's terms in the plan. The value of any one
+term passes through at most these roundings on its way into a score or a bound:
+
+| Operation | Roundings |
+| --- | --- |
+| A contribution, or a term's or block's bound: the product weight × impact, then the division by impactScale | 2 |
+| A child-unit bound's factor: the sum 1 + cap, then the product with it | 2 more |
+| The breadth multiplier on a child's score: perExtraChild × (n(*d*) − 1), the sum with 1, then the product with it | 3 more |
+| The additions of one score or one bound, at most *n* − 1 in all | *n* − 1 more |
+| A candidate's partial score taken times 1 + cap in its bound: the sum, then the product | 2 more |
+
+So a computed score is at most its exact value times (1 + *u*)ⁿ⁺⁶, and a computed bound
+at least its exact value times (1 − *u*)ⁿ⁺⁶. The exact bound is at least the exact
+score, so a computed score exceeds its computed bound by a factor of at most about 1 +
+2(*n* + 6)*u*, and the product *b* × (1 + 2⁻⁴⁰) in the test rounds once more, adding
+*u*. For *n* = 4,000 the total is 8,013 × 2⁻⁵³, about 0.978 × 2⁻⁴⁰, inside the margin of
+2⁻⁴⁰. A segment with more than 4,000 terms in the plan is therefore scored exhaustively,
+while the query's other segments still skip ([Rounds 1 and 2](#rounds-1-and-2)).
 
 ## Document and child scores
 
@@ -153,10 +171,15 @@ Inside an essential term's long posting list, each block of 128 postings has its
 maximum impact. A block whose maximum, plus the most every other term could add, still
 falls short of θ can hold no posting that matters, so it is never fetched.
 
-This is the MaxScore algorithm with block-max pruning, applied per fetchable block.
-Because every pruned read is provably irrelevant, the result is the same as reading
-everything. Skipping applies whenever the plan has at most 4,000 terms; a larger plan
-reads and scores every posting of every term.
+A document lives in one segment, so only that segment's terms can add to its score. The
+engine therefore sorts and sums the bounds of each segment's terms separately, and
+compares them all with one θ for the whole query, since every segment's documents compete
+for the same `depth` places.
+
+This is the MaxScore algorithm with block-max pruning, applied per segment and per
+fetchable block. Because every pruned read is provably irrelevant, the result is the same
+as reading everything. Skipping applies to every segment with at most 4,000 terms in the
+plan; a segment with more has every posting of its terms read and scored.
 
 ### The plan
 
@@ -180,11 +203,14 @@ plan     for each (field f, variant v, distinct token t, segment g) in plan orde
          (for a pair variant v, t ranges over segment g's pair tokens for the query)
          look key up in g's dictionary; a key absent from the dictionary is no term
 bounds   ub(term) = (weight × maxImpact) / impactScale of the term's segment
-         sort terms by ub ascending (ties in plan order);  P[i] = ub[0] + … + ub[i]
+         for each segment g: sort g's terms by ub ascending (ties in plan order);
+            P_g[i] = ub[0] + … + ub[i] over g's sorted terms
 ```
 
 The sort by `ub` decides only which terms are essential; scores are still summed in plan
-order.
+order. Each segment's terms are sorted and summed apart from every other segment's: a
+unit of segment g has postings only in g's terms, so another segment's copy of the same
+token can never add to it, and leaving it out of g's bounds keeps them upper bounds.
 
 `termKey` is defined in [Conventions](formats/README.md), and the dictionary and
 posting list layouts are in [Lexical formats](formats/lexical.md). A list of
@@ -285,9 +311,11 @@ left out       in pairs mode, a planned term of the source variant whose token i
 ```text
 bounds      ub(t) = (weight × maxImpact) / impactScale, times 1 + cap for a child-unit term
                when the breadth-bonus cap is greater than 0; a block's bound scales the same way
-exhaustive  when the plan has more than 4,000 terms:
-               round 1 reads every posting list whole, whatever its length; round 2 reads no
-               postings; every posting is scored, and nothing below is skipped or dropped
+            P_g[i] as in the plan, over segment g's terms only
+exhaustive  for each segment with more than 4,000 terms in the plan:
+               round 1 reads every one of its posting lists whole, whatever its length;
+               round 2 reads none of its postings; every one of its postings is scored,
+               and none of its terms, blocks, or candidates is skipped or dropped below
 round 1     read in full every posting list of at most 32 KiB; read only the head of longer lists
             read each segment's visibility data (the permission groups the claims name, found
                through the permission index; filter columns, tombstones; the index and the
@@ -295,20 +323,22 @@ round 1     read in full every posting list of at most 32 KiB; read only the hea
             accumulate the full lists into document scores
             θ = the depth-th best score among documents that pass tombstones, filters, and
                permissions, after collapse; 0 if fewer qualify
-round 2     if every essential term (P[i] not safely below θ) was read in full in round 1:
-               non-essential terms (P[i] safely below θ): fetch only blocks that hold a posting
-                  of a current candidate document, and apply them to existing candidates only
-            otherwise treat every term as essential
-            essential terms still unread: fetch each block unless its bound,
-               (weight × block maxImpact) / impactScale + Σ ub of the other terms,
-               is safely below θ
+round 2     for each segment g not scored exhaustively:
+               if every essential term of g (P_g[i] not safely below θ) was read in
+                  full in round 1: g's non-essential terms (P_g[i] safely below θ)
+                  fetch only blocks that hold a posting of a current candidate
+                  document of g, and apply them to existing candidates only
+               otherwise treat every term of g as essential
+               g's essential terms still unread: fetch each block unless its bound,
+                  (weight × block maxImpact) / impactScale + Σ ub of g's other terms,
+                  is safely below θ
             accumulate; recompute θ
 round 2B    only with a breadth-bonus cap greater than 0: for every candidate whose bound is
                not safely below θ, fetch the child-unit blocks covering its children that
                were not fetched; accumulate; recompute θ
 final       drop any candidate whose bound is safely below θ, where its bound is its score +
-               Σ ub of terms not yet applied to it, with its score taken times 1 + cap when a
-               child-unit term is among them
+               Σ ub of its segment's terms not yet applied to it, with its score taken
+               times 1 + cap when a child-unit term is among them
 ```
 
 A block "holds a posting of" a candidate when the candidate's ordinal (or one of its
@@ -344,20 +374,26 @@ These rules keep lexical retrieval exactly equal to scoring every posting:
      least θ, and a document whose final score is below θ can never be in the result
      depth. If θ counted ineligible documents, it could rise above the true depth-th
      eligible score and prune results.
+   * **Bounds stay within a segment.** Every posting of a unit is in a term of the unit's
+     own segment, so a bound that sums only that segment's terms still bounds everything
+     the unit can score. θ is one threshold across segments, and comparing a segment's
+     bounds with it is sound for the same reason it is within one segment: θ is a score
+     that `depth` eligible documents already reach.
    * **Every comparison has the margin.** A bound is a sum taken in a different order from
      the score it bounds, so rounding could put it slightly below that score. Every prune
      decision (non-essential terms, pruned blocks, and dropped candidates) requires the
-     bound to be safely below θ, and the margin exceeds the rounding error of any plan of
-     up to 4,000 terms. A larger plan is scored exhaustively. A document whose score
-     equals θ is never pruned, so ties at θ are broken by the list's ordinal rule like any
-     other.
-   * **Non-essential terms cannot introduce documents.** A document that appears only in
-     non-essential terms scores at most P[i], which is safely below θ, so non-essential
-     lists are read only for documents already found. That shortcut applies only when
-     every essential term was complete after round 1. If essential blocks are still
-     arriving in round 2, they can surface new documents, and those documents'
-     non-essential contributions would be missed; so in that case every term is treated as
-     essential and pruned only block by block.
+     bound to be safely below θ, and the margin exceeds the rounding error of any segment
+     of up to 4,000 terms ([Arithmetic](#arithmetic)). A segment with more is scored
+     exhaustively. A document whose score equals θ is never pruned, so ties at θ are
+     broken by the list's ordinal rule like any other.
+   * **Non-essential terms cannot introduce documents.** A document of segment g that
+     appears only in g's non-essential terms scores at most P_g[i], which is safely below
+     θ, so non-essential lists are read only for documents already found. That shortcut
+     applies to a segment only when every essential term of that segment was complete
+     after round 1. If a segment's essential blocks are still arriving in round 2, they
+     can surface new documents of that segment, and those documents' non-essential
+     contributions would be missed; so in that case every term of the segment is treated
+     as essential and pruned only block by block.
    * **Pruned blocks hold only losers.** Every posting in a pruned block belongs to a unit
      whose score is below θ, because the block's bound plus everything else that unit
      could get is safely below θ. For a document-unit field, a candidate that has a
@@ -838,8 +874,9 @@ the same `f64` arithmetic and the same `pow` as the engine under test.
       queries whose θ is 0 after round 1; queries where all essential terms complete in
       round 1 and queries where they do not; documents whose score equals θ, and bounds
       within a few units in the last place of θ; breadth-bonus caps of 0 and greater than
-      0, with long child-unit lists so that a positive cap still prunes; plans just under
-      and over the 4,000-term limit; boosts that
+      0, with long child-unit lists so that a positive cap still prunes; segments just
+      under and over the 4,000-term limit, in queries where one segment is scored
+      exhaustively while others skip; boosts that
       reorder field weights; requests with and without `fields`; children whose postings
       span several blocks; and claims or filters that make most of the corpus, including
       most vector rows near the query, ineligible.

@@ -170,9 +170,9 @@ scoring.
    4. **Round two.** In parallel, it reads only the blocks of long posting lists whose
       stored score ceilings can still lift a document over θ, and the int8 rescore rows of
       the vector candidates. Everything that cannot change the result is never fetched.
-      (Skipping is used only where it is provably exact: a query whose schema sets a
-      breadth bonus, or whose plan has more than 4,000 terms, reads every posting list
-      whole in round one instead.)
+      (Skipping is used only where it is provably exact: a segment with more than 4,000
+      terms in the query's plan has every one of its posting lists read whole in round
+      one instead.)
    5. **Collect.** The collector checks each candidate once: not tombstoned, passing every
       filter, and visible under the exact permission predicate. It folds child entries
       into their parent documents, so the results are always distinct documents. The
