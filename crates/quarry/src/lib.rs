@@ -8,6 +8,7 @@ pub mod clock;
 pub mod engine;
 pub mod errors;
 pub mod formats;
+pub mod gc;
 pub mod ids;
 pub mod js_math;
 pub mod manifest;
