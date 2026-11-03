@@ -2,16 +2,22 @@
 //! index and its audience groups with their document bitmaps, and the query side that
 //! compiles a searcher's claims and evaluates them against the index.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use indexmap::IndexMap;
 
 use crate::errors::{QuarryError, Result};
 use crate::formats::byte_reader::ByteReader;
-use crate::formats::header::{read_header, Magic, HEADER_SIZE};
-use crate::formats::roaring::for_each_roaring;
+use crate::formats::byte_writer::ByteWriter;
+use crate::formats::header::{read_header, write_header, Magic, HEADER_SIZE};
+use crate::formats::roaring::{encode_roaring, for_each_roaring};
+use crate::schema::canonical_json::JsJson;
 
 pub const NO_VALUE: u32 = 0xffff_ffff;
 pub const MAX_ATTRIBUTES: usize = 16;
 
+const MAX_AUDIENCES: usize = 65535;
+const MAX_ANY_OF_VALUES: usize = 65535;
 const MISSING: i64 = -1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
@@ -108,6 +114,274 @@ pub fn compile_claims(claims: &[Claim], attributes: &[AttributeSpec], strings: &
    }
 
    compiled
+}
+
+/// An audience attribute's value: one string for `exact`, any number for `anyOf`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+pub enum AudienceAttribute {
+   One(String),
+   Many(Vec<String>),
+}
+
+impl AudienceAttribute {
+   fn as_slice(&self) -> &[String] {
+      match self {
+         AudienceAttribute::One(value) => std::slice::from_ref(value),
+         AudienceAttribute::Many(values) => values,
+      }
+   }
+}
+
+/// A document-side permission label, as producers write it. Parsed audiences always
+/// carry `attributes`, even when empty, and serialize that way.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct Audience {
+   #[serde(rename = "type")]
+   pub audience_type: String,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub value: Option<String>,
+   #[serde(default)]
+   pub attributes: IndexMap<String, AudienceAttribute>,
+}
+
+impl JsJson for AudienceAttribute {
+   fn write_js_json(&self, out: &mut String) {
+      match self {
+         AudienceAttribute::One(value) => value.write_js_json(out),
+         AudienceAttribute::Many(values) => values.write_js_json(out),
+      }
+   }
+}
+
+impl JsJson for Audience {
+   fn write_js_json(&self, out: &mut String) {
+      out.push_str("{\"type\":");
+      self.audience_type.write_js_json(out);
+
+      if let Some(value) = &self.value {
+         out.push_str(",\"value\":");
+         value.write_js_json(out);
+      }
+
+      out.push_str(",\"attributes\":");
+      self.attributes.write_js_json(out);
+      out.push('}');
+   }
+}
+
+/// Collect every string a segment's audiences use, in UTF-8 byte order, as the segment's
+/// string table (`aud/strings.json`).
+pub fn build_string_table<A: AsRef<[Audience]>>(audiences_per_document: &[A]) -> Vec<String> {
+   let mut strings: BTreeSet<&str> = BTreeSet::new();
+
+   for audience in audiences_per_document.iter().flat_map(|audiences| audiences.as_ref()) {
+      strings.insert(&audience.audience_type);
+
+      if let Some(value) = &audience.value {
+         strings.insert(value);
+      }
+
+      for item in audience.attributes.values().flat_map(AudienceAttribute::as_slice) {
+         strings.insert(item);
+      }
+   }
+
+   strings.into_iter().map(str::to_string).collect()
+}
+
+/// The string table's object bytes: its JSON array.
+pub fn encode_string_table(strings: &[String]) -> Vec<u8> {
+   strings.to_js_json().into_bytes()
+}
+
+/// A segment's permission index (docs/formats/permissions.md): a small directory of
+/// audience groups, one per (type, value), and the groups themselves, each its distinct
+/// audiences followed by the bitmaps of the documents that carry them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedPermissionIndex {
+   pub index: Vec<u8>,
+   pub groups: Vec<u8>,
+}
+
+struct PatternDraft {
+   audience_type: u32,
+   value: u32,
+   record: Vec<u8>,
+   documents: Vec<u32>,
+}
+
+struct AudienceEncoder<'a> {
+   by_name: HashMap<&'a str, &'a AttributeSpec>,
+   string_ids: HashMap<&'a str, u32>,
+}
+
+impl<'a> AudienceEncoder<'a> {
+   fn new(attributes: &'a [AttributeSpec], strings: &'a [String]) -> AudienceEncoder<'a> {
+      AudienceEncoder { by_name: attributes.iter().map(|spec| (spec.name.as_str(), spec)).collect(), string_ids: build_string_ids(strings) }
+   }
+
+   fn get_string_id(&self, value: &str) -> Result<u32> {
+      self
+         .string_ids
+         .get(value)
+         .copied()
+         .ok_or_else(|| QuarryError::InvalidRequest(format!("string missing from the permission string table: {}", value)))
+   }
+
+   fn write_attribute(&self, record: &mut ByteWriter, spec: &AttributeSpec, value: &AudienceAttribute) -> Result<()> {
+      if spec.kind == AttributeKind::Exact {
+         let AudienceAttribute::One(value) = value else {
+            return Err(QuarryError::InvalidRequest(format!("attribute {} is exact and takes one string", spec.name)));
+         };
+
+         record.write_u32(self.get_string_id(value)?);
+         return Ok(());
+      }
+
+      let mut ids = value.as_slice().iter().map(|item| self.get_string_id(item)).collect::<Result<Vec<u32>>>()?;
+
+      ids.sort_unstable();
+      ids.dedup();
+
+      if ids.len() > MAX_ANY_OF_VALUES {
+         return Err(QuarryError::InvalidRequest("an anyOf attribute may have at most 65,535 values".to_string()));
+      }
+
+      record.write_u16(ids.len() as u16);
+
+      for id in ids {
+         record.write_u32(id);
+      }
+
+      Ok(())
+   }
+
+   fn encode(&self, audience: &Audience) -> Result<Vec<u8>> {
+      let mut present = audience
+         .attributes
+         .iter()
+         .map(|(name, value)| {
+            self
+               .by_name
+               .get(name.as_str())
+               .map(|spec| (*spec, value))
+               .ok_or_else(|| QuarryError::InvalidRequest(format!("audience uses an undeclared attribute: {}", name)))
+         })
+         .collect::<Result<Vec<_>>>()?;
+      let mut record = ByteWriter::new();
+
+      present.sort_by_key(|(spec, _value)| spec.id);
+      record.write_u32(self.get_string_id(&audience.audience_type)?);
+      record.write_u32(audience.value.as_deref().map_or(Ok(NO_VALUE), |value| self.get_string_id(value))?);
+      record.write_u16(present.iter().fold(0u32, |mask, (spec, _value)| mask | (1 << spec.id)) as u16);
+
+      for (spec, value) in present {
+         self.write_attribute(&mut record, spec, value)?;
+      }
+
+      Ok(record.into_bytes())
+   }
+}
+
+/// Build a segment's permission index (`BSPX`) and groups (`BSPG`) from each document's
+/// audiences, in ordinal order, and the string table from `build_string_table`: every
+/// distinct audience once, grouped by type and value, with the roaring bitmap of the
+/// documents that carry it, plus the bitmap of documents with no audiences. A query then
+/// reads only the groups its claims could match, never a record per document.
+pub fn encode_permission_index<A: AsRef<[Audience]>>(
+   audiences_per_document: &[A],
+   attributes: &[AttributeSpec],
+   strings: &[String],
+) -> Result<EncodedPermissionIndex> {
+   let encoder = AudienceEncoder::new(attributes, strings);
+   let mut drafts: HashMap<Vec<u8>, PatternDraft> = HashMap::new();
+   let mut unlabeled: Vec<u32> = Vec::new();
+
+   for (ordinal, audiences) in audiences_per_document.iter().enumerate() {
+      let audiences = audiences.as_ref();
+      let ordinal = ordinal as u32;
+
+      if audiences.len() > MAX_AUDIENCES {
+         return Err(QuarryError::InvalidRequest("a document may have at most 65,535 audiences".to_string()));
+      }
+
+      if audiences.is_empty() {
+         unlabeled.push(ordinal);
+      }
+
+      for audience in audiences {
+         let record = encoder.encode(audience)?;
+         let draft = drafts.entry(record).or_insert_with_key(|record| PatternDraft {
+            audience_type: u32::from_le_bytes([record[0], record[1], record[2], record[3]]),
+            value: u32::from_le_bytes([record[4], record[5], record[6], record[7]]),
+            record: record.clone(),
+            documents: Vec::new(),
+         });
+
+         if draft.documents.last() != Some(&ordinal) {
+            draft.documents.push(ordinal);
+         }
+      }
+   }
+
+   // Records are distinct, so this order is total and the map's order cannot leak out.
+   let mut patterns: Vec<PatternDraft> = drafts.into_values().collect();
+
+   patterns.sort_by(|a, b| (a.audience_type, a.value, &a.record).cmp(&(b.audience_type, b.value, &b.record)));
+
+   let mut groups = ByteWriter::new();
+   let mut directory: Vec<(u32, u32, BitmapRange)> = Vec::new();
+
+   write_header(&mut groups, Magic::PermissionGroups, 0, 0);
+
+   let unlabeled_bitmap = encode_roaring(unlabeled);
+   let unlabeled_range = BitmapRange { offset: groups.len() as u32, length: unlabeled_bitmap.len() as u32 };
+
+   groups.write_bytes(&unlabeled_bitmap);
+
+   for chunk in patterns.chunk_by(|a, b| a.audience_type == b.audience_type && a.value == b.value) {
+      directory.push((chunk[0].audience_type, chunk[0].value, write_group(&mut groups, chunk)));
+   }
+
+   let mut index = ByteWriter::with_capacity(HEADER_SIZE + 8 + (16 * directory.len()));
+
+   write_header(&mut index, Magic::PermissionIndex, directory.len() as u32, 0);
+   index.write_u32(unlabeled_range.offset);
+   index.write_u32(unlabeled_range.length);
+
+   for (audience_type, value, range) in &directory {
+      index.write_u32(*audience_type);
+      index.write_u32(*value);
+      index.write_u32(range.offset);
+      index.write_u32(range.length);
+   }
+
+   Ok(EncodedPermissionIndex { index: index.into_bytes(), groups: groups.into_bytes() })
+}
+
+/// Write one group: a `u32` audience count, each audience's record with its bitmap's
+/// offset and length relative to the group's start, then the bitmaps.
+fn write_group(groups: &mut ByteWriter, patterns: &[PatternDraft]) -> BitmapRange {
+   let bitmaps: Vec<Vec<u8>> = patterns.iter().map(|pattern| encode_roaring(pattern.documents.iter().copied())).collect();
+   let records_length = 4 + patterns.iter().map(|pattern| pattern.record.len() + 8).sum::<usize>();
+   let start = groups.len();
+   let mut bitmap_offset = records_length;
+
+   groups.write_u32(patterns.len() as u32);
+
+   for (pattern, bitmap) in patterns.iter().zip(&bitmaps) {
+      groups.write_bytes(&pattern.record);
+      groups.write_u32(bitmap_offset as u32);
+      groups.write_u32(bitmap.len() as u32);
+      bitmap_offset += bitmap.len();
+   }
+
+   for bitmap in &bitmaps {
+      groups.write_bytes(bitmap);
+   }
+
+   BitmapRange { offset: start as u32, length: (groups.len() - start) as u32 }
 }
 
 /// One stored audience; `attributes` holds, indexed by attribute ID, a string ID for
@@ -419,5 +693,56 @@ mod tests {
 
       u32s(&mut bytes, &[0, 0]);
       assert!(PermissionIndex::new(&bytes, &[]).is_err());
+   }
+
+   fn audience(text: &str) -> Audience {
+      serde_json::from_str(text).unwrap()
+   }
+
+   #[test]
+   fn writes_an_index_the_reader_evaluates() {
+      let attributes = vec![
+         AttributeSpec { name: "lang".to_string(), id: 0, kind: AttributeKind::AnyOf },
+         AttributeSpec { name: "site".to_string(), id: 3, kind: AttributeKind::Exact },
+      ];
+      let staff = audience(r#"{"type":"role","value":"staff","attributes":{"site":"north","lang":["fr","en","fr"]}}"#);
+      let anyone = audience(r#"{"type":"role","attributes":{}}"#);
+      let per_document = vec![vec![], vec![staff.clone()], vec![staff.clone(), staff], vec![anyone]];
+      let strings = build_string_table(&per_document);
+
+      assert_eq!(strings, ["en", "fr", "north", "role", "staff"]);
+      assert_eq!(encode_string_table(&strings), br#"["en","fr","north","role","staff"]"#.to_vec());
+
+      let encoded = encode_permission_index(&per_document, &attributes, &strings).unwrap();
+      let index = PermissionIndex::new(&encoded.index, &attributes).unwrap();
+      let visible = |claims: &[Claim], visibility| {
+         let compiled = compile_claims(claims, &attributes, &strings);
+
+         compute_visibility(&index, &encoded.groups, &compiled, visibility, 4).unwrap()[0]
+      };
+      let claim = |value: &str, lang: &str, site: &str| Claim {
+         claim_type: "role".to_string(),
+         value: value.to_string(),
+         attributes: Some(BTreeMap::from([("lang".to_string(), lang.to_string()), ("site".to_string(), site.to_string())])),
+      };
+
+      assert_eq!(read_header(&encoded.index, Magic::PermissionIndex).unwrap().record_count, 2);
+      assert_eq!(visible(&[], DefaultVisibility::Public), 0b0001);
+      assert_eq!(visible(&[], DefaultVisibility::None), 0);
+      assert_eq!(visible(&[claim("staff", "en", "north")], DefaultVisibility::None), 0b1110);
+      assert_eq!(visible(&[claim("staff", "de", "north")], DefaultVisibility::None), 0b1000);
+      assert_eq!(visible(&[claim("staff", "fr", "south")], DefaultVisibility::None), 0b1000);
+   }
+
+   #[test]
+   fn rejects_audiences_the_schema_cannot_encode() {
+      let attributes = vec![AttributeSpec { name: "site".to_string(), id: 0, kind: AttributeKind::Exact }];
+      let strings: Vec<String> = ["a", "b", "t"].iter().map(|s| s.to_string()).collect();
+      let encode = |text: &str| encode_permission_index(&[vec![audience(text)]], &attributes, &strings);
+
+      assert!(encode(r#"{"type":"t","attributes":{"site":"a"}}"#).is_ok());
+      assert!(encode(r#"{"type":"t","attributes":{"site":["a"]}}"#).is_err());
+      assert!(encode(r#"{"type":"t","attributes":{"other":"a"}}"#).is_err());
+      assert!(encode(r#"{"type":"missing","attributes":{}}"#).is_err());
    }
 }

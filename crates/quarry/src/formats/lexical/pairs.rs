@@ -2,8 +2,9 @@
 //! common word, so a phrase made of common words becomes a rare term BM25 can weigh
 //! (docs/ranking.md#pair-terms).
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Separates the two tokens of a pair key; producers' tokens never hold it.
 const PAIR_SEPARATOR: char = '\u{0000}';
@@ -31,6 +32,81 @@ pub fn get_pair_token(first: &str, second: &str) -> String {
    key.push(PAIR_SEPARATOR);
    key.push_str(high);
    key
+}
+
+/// List the pair tokens of one value or child, in order: one per adjacent pair of
+/// distinct tokens that includes a common word. `tokens` are the source variant's.
+pub fn list_text_pairs<S: AsRef<str>>(tokens: &[S], common: &HashSet<String>) -> Vec<String> {
+   tokens
+      .windows(2)
+      .filter_map(|pair| {
+         let (first, second) = (pair[0].as_ref(), pair[1].as_ref());
+         let is_pair = first != second && (common.contains(first) || common.contains(second));
+
+         is_pair.then(|| get_pair_token(first, second))
+      })
+      .collect()
+}
+
+/// Choose the common words from per-unit token lists: tokens in more than `share` of the
+/// units, the most frequent first, at most `limit`, ties broken by token order. Returns
+/// them sorted.
+pub fn choose_common_words<U, S>(units: impl IntoIterator<Item = U>, share: f64, limit: usize) -> Vec<String>
+where
+   U: AsRef<[S]>,
+   S: AsRef<str>,
+{
+   let mut frequencies: HashMap<String, u32> = HashMap::new();
+   let mut count = 0usize;
+
+   for unit in units {
+      let tokens = unit.as_ref();
+      let mut seen: HashSet<&str> = HashSet::with_capacity(tokens.len());
+
+      count += 1;
+
+      for token in tokens.iter().map(AsRef::as_ref) {
+         if !seen.insert(token) {
+            continue;
+         }
+
+         match frequencies.get_mut(token) {
+            Some(frequency) => *frequency += 1,
+            None => {
+               frequencies.insert(token.to_string(), 1);
+            }
+         }
+      }
+   }
+
+   choose_common_words_by_frequency(frequencies, count, share, limit)
+}
+
+/// Choose the common words from document frequencies already counted: each token's
+/// number of units, out of `count` units. Returns them sorted.
+pub fn choose_common_words_by_frequency<K, F>(
+   frequencies: impl IntoIterator<Item = (K, F)>,
+   count: usize,
+   share: f64,
+   limit: usize,
+) -> Vec<String>
+where
+   K: AsRef<str>,
+   F: Borrow<u32>,
+{
+   let mut chosen: Vec<(K, u32)> = frequencies
+      .into_iter()
+      .map(|(token, frequency)| (token, *frequency.borrow()))
+      .filter(|(_, frequency)| f64::from(*frequency) / (count as f64) > share)
+      .collect();
+
+   chosen.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| compare_utf16(a.0.as_ref(), b.0.as_ref())));
+   chosen.truncate(limit);
+
+   let mut words: Vec<String> = chosen.into_iter().map(|(token, _)| token.as_ref().to_string()).collect();
+
+   words.sort_by(|a, b| compare_utf16(a, b));
+   words
 }
 
 /// List a query's pair tokens: every pair of distinct query tokens that includes a common
@@ -82,6 +158,29 @@ mod tests {
       assert_eq!(list_query_pairs(&["lake", "of", "bay"], &common), vec!["lake\u{0}of", "bay\u{0}of"]);
       assert!(list_query_pairs(&["lake", "bay"], &common).is_empty());
       assert_eq!(list_query_pairs(&["the", "the", "end"], &common), vec!["end\u{0}the"]);
+   }
+
+   #[test]
+   fn lists_text_pairs() {
+      let common = set(&["the", "of"]);
+
+      assert_eq!(list_text_pairs(&["lake", "of", "the", "bay", "bay"], &common), vec!["lake\u{0}of", "of\u{0}the", "bay\u{0}the"]);
+      assert_eq!(list_text_pairs(&["the", "the"], &common), Vec::<String>::new());
+      assert!(list_text_pairs::<&str>(&[], &common).is_empty());
+   }
+
+   #[test]
+   fn chooses_common_words() {
+      let units = vec![vec!["a", "b", "c", "c"], vec!["b", "c"], vec!["c", "d"], vec!["b"]];
+
+      // c and b are in 3 of 4 units, a and d in 1; ties go by token order.
+      assert_eq!(choose_common_words(&units, 0.5, 10), vec!["b", "c"]);
+      assert_eq!(choose_common_words(&units, 0.2, 3), vec!["a", "b", "c"]);
+      assert_eq!(choose_common_words(&units, 0.75, 10), Vec::<String>::new());
+
+      let frequencies: HashMap<String, u32> = [("x".to_string(), 3), ("\u{FF21}".to_string(), 3), ("\u{1F600}".to_string(), 3)].into();
+
+      assert_eq!(choose_common_words_by_frequency(&frequencies, 4, 0.5, 2), vec!["x", "\u{1F600}"]);
    }
 
    #[test]

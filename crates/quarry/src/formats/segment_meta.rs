@@ -8,7 +8,65 @@ use bytes::Bytes;
 
 use crate::errors::{QuarryError, Result};
 use crate::formats::byte_reader::ByteReader;
-use crate::formats::header::{read_header, Magic, HEADER_SIZE};
+use crate::formats::byte_writer::ByteWriter;
+use crate::formats::header::{read_header, write_header, Magic, HEADER_SIZE};
+use crate::formats::lexical::pairs::compare_utf16;
+use crate::manifest::segment_entry::SegmentKind;
+
+/// Whether a segment object belongs in the segment's metadata bundle: a delta segment's
+/// dictionary index, the child map, the audience strings and permission index, the row
+/// group offsets, and vector partition directories. A base segment's dictionary index
+/// stays its own object, because queries use the epoch's shared dictionary instead and
+/// only the builder reads it.
+pub fn is_meta_section(relative_key: &str, kind: SegmentKind) -> bool {
+   let is_partition_directory = relative_key
+      .strip_prefix("vec/")
+      .and_then(|rest| rest.strip_suffix("/partitions.bin"))
+      .is_some_and(|field| !field.is_empty() && !field.contains('/'));
+
+   (relative_key == "dict/index.bin" && kind == SegmentKind::Delta)
+      || relative_key == "children.bin"
+      || relative_key == "aud/strings.json"
+      || relative_key == "aud/index.bin"
+      || relative_key == "doc/offsets.bin"
+      || is_partition_directory
+}
+
+/// Bundle sections, by key, into one segment metadata object: a table of names with byte
+/// ranges, in name order, then the sections. Keys must be distinct.
+pub fn encode_segment_meta<K, V>(sections: impl IntoIterator<Item = (K, V)>) -> Vec<u8>
+where
+   K: AsRef<str>,
+   V: AsRef<[u8]>,
+{
+   let mut sections: Vec<(K, V)> = sections.into_iter().collect();
+
+   sections.sort_by(|a, b| compare_utf16(a.0.as_ref(), b.0.as_ref()));
+
+   let table_length: usize = sections.iter().map(|(name, _)| 2 + name.as_ref().len() + 8).sum();
+   let body_length: usize = sections.iter().map(|(_, bytes)| bytes.as_ref().len()).sum();
+   let mut writer = ByteWriter::with_capacity(HEADER_SIZE + table_length + body_length);
+   let mut offset = HEADER_SIZE + table_length;
+
+   write_header(&mut writer, Magic::SegmentMeta, sections.len() as u32, 0);
+
+   for (name, bytes) in &sections {
+      let name = name.as_ref().as_bytes();
+      let length = bytes.as_ref().len();
+
+      writer.write_u16(name.len() as u16);
+      writer.write_bytes(name);
+      writer.write_u32(offset as u32);
+      writer.write_u32(length as u32);
+      offset += length;
+   }
+
+   for (_, bytes) in &sections {
+      writer.write_bytes(bytes.as_ref());
+   }
+
+   writer.into_bytes()
+}
 
 /// Split a segment metadata object (`BSMB`) into its sections, by key. Each section is a
 /// zero-copy slice of the bundle.
@@ -64,7 +122,19 @@ mod tests {
       assert_eq!(&sections["a.bin"][..], b"xy");
       assert_eq!(&sections["children.bin"][..], b"z");
 
+      assert_eq!(encode_segment_meta([("children.bin", &b"z"[..]), ("a.bin", &b"xy"[..])]), bytes);
+
       bytes.truncate(bytes.len() - 1);
       assert!(parse_segment_meta(&Bytes::from(bytes)).is_err());
+   }
+
+   #[test]
+   fn chooses_meta_sections() {
+      assert!(is_meta_section("dict/index.bin", SegmentKind::Delta));
+      assert!(!is_meta_section("dict/index.bin", SegmentKind::Base));
+      assert!(is_meta_section("vec/body/partitions.bin", SegmentKind::Base));
+      assert!(!is_meta_section("vec//partitions.bin", SegmentKind::Base));
+      assert!(!is_meta_section("vec/a/b/partitions.bin", SegmentKind::Base));
+      assert!(!is_meta_section("fast/date.bin", SegmentKind::Delta));
    }
 }

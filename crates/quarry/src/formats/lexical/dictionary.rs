@@ -4,7 +4,8 @@
 use bytes::Bytes;
 
 use crate::errors::{QuarryError, Result};
-use crate::formats::header::{read_header, Magic, HEADER_SIZE};
+use crate::formats::byte_writer::ByteWriter;
+use crate::formats::header::{read_header, write_header, Magic, HEADER_SIZE};
 
 pub const DICTIONARY_ENTRY_SIZE: usize = 40;
 pub const MAX_ENTRIES_PER_BLOCK: usize = 8192;
@@ -41,6 +42,12 @@ pub struct DictionaryEntry {
    pub head_length: u32,
 }
 
+/// Encode an entry's flags byte, shared by every format that stores dictionary entries.
+#[inline]
+pub fn encode_entry_flags(entry: &DictionaryEntry) -> u8 {
+   (if entry.is_blocked { FLAG_BLOCKED } else { 0 }) | (if entry.has_positions { FLAG_HAS_POSITIONS } else { 0 })
+}
+
 /// Decode an entry's flags byte into `(is_blocked, has_positions)`.
 #[inline]
 pub fn decode_entry_flags(flags: u8) -> (bool, bool) {
@@ -60,6 +67,39 @@ pub(crate) fn read_u32(bytes: &[u8], at: usize) -> u32 {
 #[inline]
 pub(crate) fn read_u64(bytes: &[u8], at: usize) -> u64 {
    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap())
+}
+
+/// Serialize a term dictionary block: from 1 to 8,192 fixed-width 40-byte entries,
+/// sorted by term key with no duplicates.
+pub fn encode_dictionary_block(entries: &[DictionaryEntry]) -> Result<Vec<u8>> {
+   if entries.is_empty() || entries.len() > MAX_ENTRIES_PER_BLOCK {
+      return Err(QuarryError::InvalidRequest("a dictionary block holds from 1 to 8,192 entries".to_string()));
+   }
+
+   if entries.windows(2).any(|pair| pair[1].term_key <= pair[0].term_key) {
+      return Err(QuarryError::InvalidRequest("dictionary entries must be in strictly ascending term-key order".to_string()));
+   }
+
+   let mut writer = ByteWriter::with_capacity(HEADER_SIZE + (DICTIONARY_ENTRY_SIZE * entries.len()));
+
+   write_header(&mut writer, Magic::TermDictionary, entries.len() as u32, 0);
+
+   for entry in entries {
+      writer.write_u64(entry.term_key);
+      writer.write_u32(entry.document_frequency);
+      writer.write_u8(entry.max_impact);
+      writer.write_u8(encode_entry_flags(entry));
+      writer.write_u16(entry.posting_file);
+      writer.write_u32(entry.posting_offset);
+      writer.write_u32(entry.posting_length);
+      writer.write_u16(entry.position_file);
+      writer.write_u16(0);
+      writer.write_u32(entry.position_offset);
+      writer.write_u32(entry.position_length);
+      writer.write_u32(entry.head_length);
+   }
+
+   Ok(writer.into_bytes())
 }
 
 /// A parsed view over a dictionary block (`BSDI`). Entries are decoded on demand, so
@@ -153,6 +193,22 @@ pub struct DictionaryBlockRange {
    pub length: u32,
 }
 
+/// Serialize a dictionary index from its blocks' ranges, in key order.
+pub fn encode_dictionary_index(ranges: &[DictionaryBlockRange]) -> Vec<u8> {
+   let mut writer = ByteWriter::with_capacity(HEADER_SIZE + (INDEX_RECORD_SIZE * ranges.len()));
+
+   write_header(&mut writer, Magic::DictionaryIndex, ranges.len() as u32, 0);
+
+   for range in ranges {
+      writer.write_u64(range.first);
+      writer.write_u64(range.last);
+      writer.write_u32(range.offset);
+      writer.write_u32(range.length);
+   }
+
+   writer.into_bytes()
+}
+
 /// Parse a dictionary index (`BSDX`): each block's first and last term keys and its byte
 /// range in the blocks file, in key order.
 pub fn parse_dictionary_index(bytes: &[u8]) -> Result<Vec<DictionaryBlockRange>> {
@@ -221,6 +277,28 @@ pub(crate) mod tests {
          position_length: 6,
          head_length: if key % 2 == 0 { 24 } else { 0 },
       }
+   }
+
+   #[test]
+   fn encodes_what_it_reads() {
+      let entries: Vec<DictionaryEntry> = (1..=101).map(|k| entry(k * 10)).collect();
+      let bytes = encode_dictionary_block(&entries).unwrap();
+
+      assert_eq!(bytes, encode_block(&entries));
+
+      let block = DictionaryBlock::new(Bytes::from(bytes)).unwrap();
+
+      assert!(entries.iter().enumerate().all(|(index, e)| block.entry_at(index).unwrap() == *e));
+      assert!(encode_dictionary_block(&[]).is_err());
+      assert!(encode_dictionary_block(&[entry(2), entry(2)]).is_err());
+
+      let ranges = vec![
+         DictionaryBlockRange { first: 1, last: 10, offset: 0, length: 100 },
+         DictionaryBlockRange { first: 20, last: u64::MAX, offset: 100, length: 50 },
+      ];
+
+      assert_eq!(parse_dictionary_index(&encode_dictionary_index(&ranges)).unwrap(), ranges);
+      assert_eq!(parse_dictionary_index(&encode_dictionary_index(&[])).unwrap(), vec![]);
    }
 
    fn encode_block(entries: &[DictionaryEntry]) -> Vec<u8> {

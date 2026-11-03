@@ -3,6 +3,7 @@
 
 use crate::errors::{QuarryError, Result};
 use crate::formats::byte_reader::ByteReader;
+use crate::formats::byte_writer::ByteWriter;
 
 pub const HEADER_SIZE: usize = 16;
 
@@ -68,6 +69,16 @@ pub struct FileHeader {
    pub record_count: u32,
 }
 
+/// Write the 16-byte header that begins every binary object. The record count's meaning
+/// depends on the file type.
+pub fn write_header(writer: &mut ByteWriter, magic: Magic, record_count: u32, flags: u16) {
+   writer.write_bytes(magic.as_str().as_bytes());
+   writer.write_u16(CURRENT_FORMAT_VERSION);
+   writer.write_u16(flags);
+   writer.write_u32(record_count);
+   writer.write_u32(0);
+}
+
 /// Read and check the header at the start of a binary object; fails with `CorruptData`
 /// when the magic code or version is wrong.
 pub fn read_header(bytes: &[u8], expected: Magic) -> Result<FileHeader> {
@@ -107,6 +118,15 @@ mod tests {
       let parsed = read_header(&header("BSFV", 1, 3, 42), Magic::FastValues).unwrap();
 
       assert_eq!(parsed, FileHeader { magic: Magic::FastValues, version: 1, flags: 3, record_count: 42 });
+   }
+
+   #[test]
+   fn writes_what_it_reads() {
+      let mut writer = ByteWriter::new();
+
+      write_header(&mut writer, Magic::FastValues, 42, 3);
+      assert_eq!(writer.as_bytes(), &header("BSFV", 1, 3, 42)[..]);
+      assert_eq!(writer.len(), HEADER_SIZE);
    }
 
    #[test]

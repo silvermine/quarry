@@ -6,6 +6,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::errors::{QuarryError, Result};
+use crate::formats::byte_writer::ByteWriter;
 
 /// Lists with more postings than this are blocked behind a skip table.
 pub const POSTINGS_PER_BLOCK: usize = 128;
@@ -18,6 +19,25 @@ pub const NO_POSITION_GROUP: u32 = 0xffffffff;
 const SKIP_ENTRY_SIZE: usize = 16;
 const BLOCKED_PREFIX_SIZE: usize = 8;
 const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// One document (or child) in a term's posting list: its segment-local ordinal and its
+/// precomputed one-byte impact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Posting {
+   pub ordinal: u32,
+   pub impact: u8,
+}
+
+/// An encoded posting list and what its dictionary entry records about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedPostingList {
+   pub bytes: Vec<u8>,
+   pub is_blocked: bool,
+
+   /// For a blocked list, the bytes a query reads first: 8 + 16 x blocks. Else 0.
+   pub head_length: u32,
+   pub max_impact: u8,
+}
 
 /// A blocked list's skip-table entry: everything needed to decide whether to fetch the
 /// block, and where it is.
@@ -94,6 +114,107 @@ impl PostingArrays {
    pub fn byte_length(&self) -> usize {
       (self.len() * 4) + self.impacts.len()
    }
+}
+
+fn validate_postings(postings: &[Posting]) -> Result<()> {
+   if postings.is_empty() {
+      return Err(QuarryError::InvalidRequest("a posting list must have at least one posting".to_string()));
+   }
+
+   let is_ascending = postings.windows(2).all(|pair| pair[1].ordinal > pair[0].ordinal);
+
+   if !is_ascending || postings.iter().any(|posting| posting.impact == 0) {
+      return Err(QuarryError::InvalidRequest("postings need strictly ascending u32 ordinals and impacts from 1 to 255".to_string()));
+   }
+
+   Ok(())
+}
+
+fn get_max_impact(postings: &[Posting]) -> u8 {
+   postings.iter().map(|posting| posting.impact).max().unwrap_or(0)
+}
+
+fn write_run(writer: &mut ByteWriter, postings: &[Posting], previous_ordinal: u32) {
+   let mut previous = previous_ordinal;
+
+   for posting in postings {
+      writer.write_varint(posting.ordinal - previous);
+      previous = posting.ordinal;
+   }
+
+   for posting in postings {
+      writer.write_u8(posting.impact);
+   }
+}
+
+/// Split postings (or anything kept per posting, such as positions) into the runs a
+/// blocked list stores: 128 per block, the last possibly shorter.
+pub fn split_into_blocks<T>(postings: &[T]) -> std::slice::Chunks<'_, T> {
+   postings.chunks(POSTINGS_PER_BLOCK)
+}
+
+/// Encode a term's posting list. At most 128 postings are stored unblocked:
+/// `varint n | varint deltas | u8 impacts`. Longer lists are blocked behind a skip table
+/// so each block can be fetched alone.
+///
+/// For a blocked list, `position_group_offsets` holds each block's position-group offset
+/// within the term's position region; `None` means the term has no positions.
+pub fn encode_posting_list(postings: &[Posting], position_group_offsets: Option<&[u32]>) -> Result<EncodedPostingList> {
+   validate_postings(postings)?;
+
+   let max_impact = get_max_impact(postings);
+
+   if postings.len() <= POSTINGS_PER_BLOCK {
+      let mut writer = ByteWriter::with_capacity(5 + (postings.len() * 6));
+
+      writer.write_varint(postings.len() as u32);
+      write_run(&mut writer, postings, 0);
+
+      return Ok(EncodedPostingList { bytes: writer.into_bytes(), is_blocked: false, head_length: 0, max_impact });
+   }
+
+   let block_count = postings.len().div_ceil(POSTINGS_PER_BLOCK);
+
+   if position_group_offsets.is_some_and(|offsets| offsets.len() != block_count) {
+      return Err(QuarryError::InvalidRequest("need one position-group offset per posting block".to_string()));
+   }
+
+   let mut blocks = ByteWriter::with_capacity(postings.len() * 3);
+   let mut skips = Vec::with_capacity(block_count);
+   let mut previous = 0;
+
+   for (index, block) in split_into_blocks(postings).enumerate() {
+      let block_offset = blocks.len() as u32;
+
+      write_run(&mut blocks, block, previous);
+      previous = block[block.len() - 1].ordinal;
+      skips.push(SkipEntry {
+         last_ordinal: previous,
+         block_offset,
+         position_group_offset: position_group_offsets.map_or(NO_POSITION_GROUP, |offsets| offsets[index]),
+         max_impact: get_max_impact(block),
+         count: block.len() as u8,
+      });
+   }
+
+   let head_length = BLOCKED_PREFIX_SIZE + (SKIP_ENTRY_SIZE * block_count);
+   let mut writer = ByteWriter::with_capacity(head_length + blocks.len());
+
+   writer.write_u32(postings.len() as u32);
+   writer.write_u32(block_count as u32);
+
+   for skip in &skips {
+      writer.write_u32(skip.last_ordinal);
+      writer.write_u32(skip.block_offset);
+      writer.write_u32(skip.position_group_offset);
+      writer.write_u8(skip.max_impact);
+      writer.write_u8(skip.count);
+      writer.write_u16(0);
+   }
+
+   writer.write_bytes(blocks.as_bytes());
+
+   Ok(EncodedPostingList { bytes: writer.into_bytes(), is_blocked: true, head_length: head_length as u32, max_impact })
 }
 
 fn corrupt(message: &str) -> QuarryError {
@@ -464,6 +585,40 @@ mod tests {
          }
          assert!(slice_block(&whole, 100).is_empty());
       }
+   }
+
+   fn to_postings(pairs: &[(u32, u8)]) -> Vec<Posting> {
+      pairs.iter().map(|&(ordinal, impact)| Posting { ordinal, impact }).collect()
+   }
+
+   #[test]
+   fn encodes_what_it_decodes() {
+      for count in [1, 9, 128, 129, 256, 300, 1000] {
+         let expected = postings(count);
+         let (reference, is_blocked) = encode(&expected);
+         let block_count = count.div_ceil(POSTINGS_PER_BLOCK);
+         let offsets: Vec<u32> = (0..block_count as u32).map(|index| index * 10).collect();
+         let encoded = encode_posting_list(&to_postings(&expected), Some(&offsets)).unwrap();
+
+         assert_eq!(encoded.bytes, reference);
+         assert_eq!(encoded.is_blocked, is_blocked);
+         assert_eq!(encoded.max_impact, expected.iter().map(|p| p.1).max().unwrap());
+         assert_eq!(encoded.head_length as usize, if is_blocked { 8 + 16 * block_count } else { 0 });
+         assert_arrays(&decode_posting_arrays(&Bytes::from(encoded.bytes), is_blocked).unwrap(), &expected);
+      }
+
+      let unpositioned = encode_posting_list(&to_postings(&postings(200)), None).unwrap();
+
+      assert!(parse_blocked_list_head(&unpositioned.bytes).unwrap().skips.iter().all(|s| s.position_group_offset == NO_POSITION_GROUP));
+   }
+
+   #[test]
+   fn rejects_invalid_postings() {
+      assert!(encode_posting_list(&[], None).is_err());
+      assert!(encode_posting_list(&to_postings(&[(1, 1), (1, 1)]), None).is_err());
+      assert!(encode_posting_list(&to_postings(&[(2, 1), (1, 1)]), None).is_err());
+      assert!(encode_posting_list(&to_postings(&[(1, 0)]), None).is_err());
+      assert!(encode_posting_list(&to_postings(&postings(200)), Some(&[0])).is_err());
    }
 
    #[test]

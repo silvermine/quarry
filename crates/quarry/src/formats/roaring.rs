@@ -3,6 +3,7 @@
 
 use crate::errors::{QuarryError, Result};
 use crate::formats::byte_reader::ByteReader;
+use crate::formats::byte_writer::ByteWriter;
 
 // The Roaring portable serialization format for 32-bit values, specified at
 // https://github.com/RoaringBitmap/RoaringFormatSpec. Writers emit the no-run form;
@@ -12,6 +13,64 @@ const SERIAL_COOKIE_RUN: u32 = 12347;
 const NO_OFFSET_THRESHOLD: usize = 4;
 const ARRAY_CONTAINER_MAX: usize = 4096;
 const BITMAP_CONTAINER_BYTES: usize = 8192;
+
+/// Serialize a set of 32-bit integers as a portable Roaring bitmap, in the no-run form.
+/// The integers may come in any order; duplicates are ignored.
+pub fn encode_roaring(values: impl IntoIterator<Item = u32>) -> Vec<u8> {
+   let mut sorted: Vec<u32> = values.into_iter().collect();
+
+   sorted.sort_unstable();
+   sorted.dedup();
+
+   // Each container is its high 16 bits and the range of `sorted` it covers.
+   let mut containers: Vec<(u16, usize, usize)> = Vec::new();
+
+   for (index, &value) in sorted.iter().enumerate() {
+      let key = (value >> 16) as u16;
+
+      match containers.last_mut() {
+         Some(last) if last.0 == key => last.2 = index + 1,
+         _ => containers.push((key, index, index + 1)),
+      }
+   }
+
+   let container_bytes = |count: usize| if count > ARRAY_CONTAINER_MAX { BITMAP_CONTAINER_BYTES } else { count * 2 };
+   let header_size = 8 + (containers.len() * 8);
+   let body_size: usize = containers.iter().map(|&(_, start, end)| container_bytes(end - start)).sum();
+   let mut writer = ByteWriter::with_capacity(header_size + body_size);
+
+   writer.write_u32(SERIAL_COOKIE_NO_RUN);
+   writer.write_u32(containers.len() as u32);
+
+   for &(key, start, end) in &containers {
+      writer.write_u16(key);
+      writer.write_u16((end - start - 1) as u16);
+   }
+
+   let mut offset = header_size;
+
+   for &(_, start, end) in &containers {
+      writer.write_u32(offset as u32);
+      offset += container_bytes(end - start);
+   }
+
+   for &(_, start, end) in &containers {
+      let lows = sorted[start..end].iter().map(|&value| value as u16);
+
+      if end - start > ARRAY_CONTAINER_MAX {
+         let mut bitmap = [0u8; BITMAP_CONTAINER_BYTES];
+
+         lows.for_each(|low| bitmap[(low >> 3) as usize] |= 1 << (low & 7));
+         writer.write_bytes(&bitmap);
+      } else {
+         lows.for_each(|low| {
+            writer.write_u16(low);
+         });
+      }
+   }
+
+   writer.into_bytes()
+}
 
 /// Parse a portable Roaring bitmap into the integers it holds, ascending.
 pub fn decode_roaring(bytes: &[u8]) -> Result<Vec<u32>> {
@@ -164,6 +223,27 @@ mod tests {
 
       expected.extend(dense.iter().map(|&low| 0x20000 + u32::from(low)));
       assert_eq!(decode_roaring(&bytes).unwrap(), expected);
+   }
+
+   #[test]
+   fn encodes_what_it_decodes() {
+      let dense: Vec<u16> = (0..5000).map(|i| i * 3).collect();
+      let mut values: Vec<u32> = dense.iter().map(|&low| 0x20000 + u32::from(low)).collect();
+
+      values.extend([9, 1, 5, 1, u32::MAX]);
+
+      let bytes = encode_roaring(values.iter().copied());
+      let mut expected = no_run(&[(0, vec![1, 5, 9]), (2, dense.clone()), (0xffff, vec![0xffff])]);
+
+      assert_eq!(bytes, expected);
+      values.sort_unstable();
+      values.dedup();
+      assert_eq!(decode_roaring(&bytes).unwrap(), values);
+
+      expected = no_run(&[(0, (0..4096).collect())]);
+      assert_eq!(encode_roaring(0..4096), expected);
+      assert_eq!(decode_roaring(&encode_roaring(0..4097)).unwrap(), (0..4097).collect::<Vec<u32>>());
+      assert_eq!(encode_roaring([]), vec![0x3a, 0x30, 0, 0, 0, 0, 0, 0]);
    }
 
    #[test]

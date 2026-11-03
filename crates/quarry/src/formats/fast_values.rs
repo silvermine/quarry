@@ -1,10 +1,13 @@
 //! Fast-value columns (`BSFV`): one value per document in ordinal order, for filters,
 //! sorts, and facets (docs/formats/fast-values.md).
 
+use std::collections::HashMap;
+
 use bytes::Bytes;
 
 use crate::errors::{QuarryError, Result};
-use crate::formats::header::{read_header, Magic, HEADER_SIZE};
+use crate::formats::byte_writer::ByteWriter;
+use crate::formats::header::{read_header, write_header, Magic, HEADER_SIZE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -25,6 +28,79 @@ impl FastValueKind {
 }
 
 pub const MISSING_DATE: i64 = i64::MIN;
+
+/// Serialize a `date` column: milliseconds since the Unix epoch, one `i64` per document,
+/// with the `i64` minimum for a missing value.
+pub fn encode_date_column(values: &[Option<i64>]) -> Vec<u8> {
+   let mut writer = ByteWriter::with_capacity(HEADER_SIZE + (8 * values.len()));
+
+   write_header(&mut writer, Magic::FastValues, values.len() as u32, 0);
+   values.iter().for_each(|value| {
+      writer.write_i64(value.unwrap_or(MISSING_DATE));
+   });
+   writer.into_bytes()
+}
+
+/// Serialize a `number` column: one `f64` per document, NaN when missing.
+pub fn encode_number_column(values: &[Option<f64>]) -> Vec<u8> {
+   let mut writer = ByteWriter::with_capacity(HEADER_SIZE + (8 * values.len()));
+
+   write_header(&mut writer, Magic::FastValues, values.len() as u32, 0);
+   values.iter().for_each(|value| {
+      writer.write_f64(value.unwrap_or(f64::NAN));
+   });
+   writer.into_bytes()
+}
+
+/// A serialized `keyword` column and its string table (`fast/{field}.strings.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedKeywordColumn {
+   pub bytes: Vec<u8>,
+
+   /// The distinct strings in UTF-8 byte order; a document's IDs index this list.
+   pub strings: Vec<String>,
+}
+
+/// Serialize a `keyword` column from each document's values in ordinal order. Each
+/// document stores its distinct string IDs, ascending.
+pub fn encode_keyword_column<D, S>(values: &[D]) -> EncodedKeywordColumn
+where
+   D: AsRef<[S]>,
+   S: AsRef<str>,
+{
+   let mut strings: Vec<&str> = values.iter().flat_map(|list| list.as_ref().iter().map(AsRef::as_ref)).collect();
+
+   // Rust's `str` order is UTF-8 byte order, as the string table requires.
+   strings.sort_unstable();
+   strings.dedup();
+
+   let ids: HashMap<&str, u32> = strings.iter().enumerate().map(|(index, &value)| (value, index as u32)).collect();
+   let per_document: Vec<Vec<u32>> = values
+      .iter()
+      .map(|list| {
+         let mut distinct: Vec<u32> = list.as_ref().iter().map(|value| ids[value.as_ref()]).collect();
+
+         distinct.sort_unstable();
+         distinct.dedup();
+         distinct
+      })
+      .collect();
+   let total: usize = per_document.iter().map(Vec::len).sum();
+   let mut writer = ByteWriter::with_capacity(HEADER_SIZE + (4 * (values.len() + 1)) + (4 * total));
+   let mut offset = 0u32;
+
+   write_header(&mut writer, Magic::FastValues, values.len() as u32, 0);
+   writer.write_u32(0);
+   for list in &per_document {
+      offset += list.len() as u32;
+      writer.write_u32(offset);
+   }
+   for id in per_document.iter().flatten() {
+      writer.write_u32(*id);
+   }
+
+   EncodedKeywordColumn { bytes: writer.into_bytes(), strings: strings.into_iter().map(str::to_string).collect() }
+}
 
 /// A parsed fast-value column. The file does not record its kind; the caller passes it
 /// from the schema.
@@ -178,6 +254,29 @@ mod tests {
 
       assert_eq!(column.get_number(0).unwrap(), Some(2.5));
       assert_eq!(column.get_number(1).unwrap(), None);
+   }
+
+   #[test]
+   fn encodes_what_it_reads() {
+      let dates = FastValueColumn::new(Bytes::from(encode_date_column(&[Some(-5), None, Some(1_700_000_000_000)])), FastValueKind::Date);
+      let dates = dates.unwrap();
+
+      assert_eq!(dates.get_number(0).unwrap(), Some(-5.0));
+      assert_eq!(dates.get_number(1).unwrap(), None);
+      assert_eq!(dates.get_number(2).unwrap(), Some(1_700_000_000_000.0));
+
+      let numbers = FastValueColumn::new(Bytes::from(encode_number_column(&[None, Some(2.5)])), FastValueKind::Number).unwrap();
+
+      assert_eq!(numbers.get_number(0).unwrap(), None);
+      assert_eq!(numbers.get_number(1).unwrap(), Some(2.5));
+
+      let encoded = encode_keyword_column(&[vec!["b", "a", "b"], vec![], vec!["\u{e9}", "Z"]]);
+      let keywords = FastValueColumn::new(Bytes::from(encoded.bytes), FastValueKind::Keyword).unwrap();
+
+      assert_eq!(encoded.strings, vec!["Z", "a", "b", "\u{e9}"]);
+      assert_eq!(keywords.list_keyword_ids(0).unwrap(), vec![1, 2]);
+      assert!(keywords.list_keyword_ids(1).unwrap().is_empty());
+      assert_eq!(keywords.list_keyword_ids(2).unwrap(), vec![0, 3]);
    }
 
    #[test]
