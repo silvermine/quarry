@@ -667,7 +667,8 @@ One builder invocation builds one index, and may commit several epochs before it
       * **Shared dictionary.** A rebuild or merge then merges its new segments'
         dictionaries, term by term, into the epoch's
         [shared dictionary](formats/lexical.md#shared-dictionary-bssd), two more objects
-        under `shared/{N+1}/` that step 7 writes and mirrors with the rest. It reads each
+        under `shared/{ksuid}/`, a folder named by a fresh KSUID, that step 7 writes and
+        mirrors with the rest. It reads each
         segment's dictionary from the epoch's unwritten objects, or from storage for the
         segments that stored rebuild tasks already wrote, in runs of whole blocks, with
         the next run's read started while the current one is merged.
@@ -682,9 +683,11 @@ One builder invocation builds one index, and may commit several epochs before it
       `deletes/{ksuid}.bin` whenever recorded deletes changed, and a new state object
       under `state/{ksuid}.json` whenever the state changed, to the durable tier with
       create with confirmation. Each is named by a fresh KSUID (the segment identifier, or
-      the tombstone folder, delete-versions, and state names), so no two attempts at an
-      epoch ever share a name, and a losing attempt's objects never collide with a
-      winner's. The delete-versions file keeps only entries younger than
+      the tombstone folder, delete-versions, state, and shared dictionary names), so no
+      two attempts at an epoch ever share a name, and a losing attempt's objects never
+      collide with a winner's. A create that still reports `exists` after confirmation,
+      meaning the name holds bytes this attempt did not write, abandons the epoch, as in
+      step 8. The delete-versions file keeps only entries younger than
       `changeRetentionDays`. Then, checking the deadline before each copy, copy the
       segment and tombstone objects to the serving tier and verify that each copy's
       checksum matches the durable original; a mismatch abandons the epoch.
@@ -699,7 +702,8 @@ One builder invocation builds one index, and may commit several epochs before it
       entry is an `advance` epoch that reuses epoch N's segments and tombstones. If
       another manifest already holds that number, another builder committed first: abandon
       this epoch's objects, which garbage collection removes once they are older than
-      `orphanSeconds`, and return to step 1. Abandoned work is never patched onto the
+      `orphanSeconds`, and return to step 1. An epoch abandoned in step 7 is handled the
+      same way. Abandoned work is never patched onto the
       winner, because the winner may have applied the same transactions or changed the
       documents this build touched.
 

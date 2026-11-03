@@ -149,9 +149,10 @@ offsets the entry holds are absolute offsets in their files.
 
 An epoch committed by a rebuild or a merge names a shared dictionary in its manifest
 (`sharedDictionary`): an index, a blocks file, and the list of segment IDs it covers. Both
-files live under `shared/{epoch}/` and never change. Epochs that add delta segments keep
-their parent's shared dictionary, and the new segments, which it does not list, use their
-own dictionaries.
+files live under `shared/{ksuid}/`, a folder named by a fresh KSUID that the writing
+builder attempt mints, so no two attempts at one epoch ever write the same name, and they
+never change. Epochs that add delta segments keep their parent's shared dictionary, and
+the new segments, which it does not list, use their own dictionaries.
 
 `dict-index.bin` is a [dictionary index](#dictionary-index-bsdx) of the shared blocks,
 with the same 24-byte entries, its offsets into `dict-blocks.bin`. The u32 offsets limit

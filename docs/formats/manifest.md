@@ -107,12 +107,12 @@ for a hypothetical index of news articles.
    "objects": {
       "deletes/2Ib1Zq0aB4cD8e2XzLr5hY7uNaF.bin": { "bytes": 2416, "crc64nvme": "AAECAwQFBgc=" },
       "state/2Ib1Zq0aB4cD8e2XzLr5hY7uNaF.json": { "bytes": 611, "crc64nvme": "B3k9pQ2rT0s=" },
-      "shared/000000000040/dict-index.bin": { "bytes": 66016, "crc64nvme": "c2hhcmVkaWQ=" },
-      "shared/000000000040/dict-blocks.bin": { "bytes": 179437568, "crc64nvme": "YmxvY2tzMDA=" }
+      "shared/2Ib0Wq3nH8dE5f9YzMs2iA4vLcK/dict-index.bin": { "bytes": 66016, "crc64nvme": "c2hhcmVkaWQ=" },
+      "shared/2Ib0Wq3nH8dE5f9YzMs2iA4vLcK/dict-blocks.bin": { "bytes": 179437568, "crc64nvme": "YmxvY2tzMDA=" }
    },
    "sharedDictionary": {                             // from the merge that committed epoch 40
-      "index": "shared/000000000040/dict-index.bin",
-      "blocks": "shared/000000000040/dict-blocks.bin",
+      "index": "shared/2Ib0Wq3nH8dE5f9YzMs2iA4vLcK/dict-index.bin",
+      "blocks": "shared/2Ib0Wq3nH8dE5f9YzMs2iA4vLcK/dict-blocks.bin",
       "segments": [ "2Ia7Lk3oK0yJ6m1VnQx8pT5sRbE" ]   // the base segments it covers, in its order
    }
 }
@@ -146,7 +146,7 @@ required keys; a real manifest lists every object.
 | `segments` | Segment entries in ascending `ordBase` order |
 | `tombstones` | Tombstone files, keyed by segment identifier |
 | `objects` | Length and checksum of every object this epoch references outside its segments |
-| `sharedDictionary` | The epoch's [shared dictionary](lexical.md#shared-dictionary-bssd): `index` and `blocks`, its two objects (listed in `objects`), and `segments`, the IDs of the segments it covers, which number its entries. A rebuild or merge writes one for its segments; any other epoch keeps its parent's. Absent when the epoch has no segments |
+| `sharedDictionary` | The epoch's [shared dictionary](lexical.md#shared-dictionary-bssd): `index` and `blocks`, the keys of its two objects (listed in `objects`), which lie in one `shared/{ksuid}/` folder named by a fresh KSUID, and `segments`, the IDs of the segments it covers, which number its entries. A rebuild or merge writes one for its segments; any other epoch keeps its parent's. Absent when the epoch has no segments |
 
 ### `stats`
 

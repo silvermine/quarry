@@ -54,10 +54,14 @@ The placeholders in keys are:
 | `{field}` | A schema field name ([schema](schema.md)) |
 | `{part}` | A part number within a transaction, 5 zero-padded digits from `00001` |
 
-Every object a builder writes outside a segment is named by a fresh KSUID, and every
-segment has a fresh KSUID as its identifier, so two builder attempts at the same epoch
-never write the same name. Only the names whose uniqueness *is* the coordination use
-sequential numbers: commit-log entries and claims.
+Every object a builder writes outside a segment is named by a fresh KSUID (a shared
+dictionary's two objects share one fresh folder), and every segment has a fresh KSUID as
+its identifier, so two builder attempts at the same epoch never write the same name. Only
+the names whose uniqueness *is* the coordination use sequential numbers: commit-log
+entries and claims. A create of any other builder object that still reports `exists`
+after [confirmation](#create-with-confirmation), so that the name holds bytes the builder
+did not write, abandons the epoch: the builder never adopts another writer's object, and
+never publishes a manifest whose checksum names bytes it did not write.
 
 ### The tree
 
@@ -76,7 +80,7 @@ indexes/{indexId}/
    state/{ksuid}.json                        builder state objects: watermark and recent commit records
    tombstones/{ksuid}/{segmentId}.roar       tombstone bitmaps, one folder per writing builder attempt
    deletes/{ksuid}.bin                       recent delete versions (BSDV)
-   shared/{epoch}/
+   shared/{ksuid}/
       dict-index.bin                         shared dictionary index (BSDX)
       dict-blocks.bin                        shared dictionary blocks, back to back (BSSD)
    segments/{segmentId}/
