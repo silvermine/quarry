@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::build::log::{get_changes_prefix, get_commit_record_key, get_commits_prefix, get_index_prefix, list_all};
+use crate::build::rebuild_job::MERGE_JOB;
 use crate::build::settings::{get_effective_settings, IndexSettings};
 use crate::clock::Clock;
 use crate::errors::{QuarryError, Result};
@@ -64,7 +65,7 @@ pub struct DeletedCounts {
    pub orphaned_parts: u64,
 
    /// Folders under `indexes/{indexId}/rebuilds/` whose job is applied, superseded, or
-   /// rejected.
+   /// rejected, or built on an older epoch than the newest.
    pub rebuild_folders: u64,
    pub temp_files: u64,
 }
@@ -601,18 +602,23 @@ impl<'a> Run<'a> {
    }
 
    /// Decide each stored rebuild job's status, and return the segment objects the write
-   /// outputs of jobs still in progress list, with the finished jobs' folders.
+   /// outputs of jobs still in progress list, with the finished jobs' folders. A job
+   /// folder is `rebuilds/{name}/{epoch}/`, `{name}` a commit ID or `merge`; one built on
+   /// an epoch older than the newest is finished, since its job, if still due, continues
+   /// in the newest epoch's folder, and one built on a newer epoch than this run read is
+   /// left alone.
    async fn read_rebuild_jobs(&mut self, newest: &Remaining) -> Result<(HashSet<String>, Vec<Vec<ListEntry>>)> {
       let rebuilds_prefix = format!("{}rebuilds/", self.prefix);
       let listing = list_all(self.durable(), &rebuilds_prefix, None, None).await?;
-      let mut folders: IndexMap<String, Vec<ListEntry>> = IndexMap::new();
+      let mut folders: IndexMap<(String, Option<u64>), Vec<ListEntry>> = IndexMap::new();
 
       for entry in listing.entries {
-         let Some((name, _)) = entry.key[rebuilds_prefix.len()..].split_once('/') else {
+         let Some((name, rest)) = entry.key[rebuilds_prefix.len()..].split_once('/') else {
             continue;
          };
+         let epoch = rest.split_once('/').map(|(epoch, _)| epoch).filter(|epoch| epoch.len() == 12).and_then(|epoch| epoch.parse().ok());
 
-         folders.entry(name.to_string()).or_default().push(entry);
+         folders.entry((name.to_string(), epoch)).or_default().push(entry);
       }
 
       let handled: HashSet<&str> = newest.state.recent.iter().chain(&newest.state.future_dated).map(String::as_str).collect();
@@ -620,12 +626,20 @@ impl<'a> Run<'a> {
       let mut output_keys = Vec::new();
       let mut finished = Vec::new();
 
-      for (name, entries) in folders {
-         match self.get_job_status(&name, newest, &handled, window).await? {
+      for ((name, epoch), entries) in folders {
+         let status = match epoch {
+            Some(epoch) if epoch < newest.epoch => JobStatus::Finished,
+            Some(epoch) if epoch > newest.epoch => JobStatus::Unknown,
+            Some(_) if name == MERGE_JOB => JobStatus::InProgress,
+            _ => self.get_job_status(&name, newest, &handled, window).await?,
+         };
+
+         match status {
             JobStatus::Finished => finished.push(entries),
             JobStatus::Unknown => {}
             JobStatus::InProgress => {
-               let write_prefix = format!("{rebuilds_prefix}{name}/write/");
+               let folder = epoch.map_or_else(|| format!("{name}/"), |epoch| format!("{name}/{epoch:012}/"));
+               let write_prefix = format!("{rebuilds_prefix}{folder}write/");
 
                output_keys.extend(entries.into_iter().map(|entry| entry.key).filter(|key| key.starts_with(&write_prefix)));
             }
@@ -1697,6 +1711,53 @@ mod tests {
       fixture.clock.advance(3 * HOUR);
       assert!(fixture.run(false).await.deleted.segments >= 1);
       assert!(!fixture.exists(&fixture.durable, &format!("{P}segments/job/meta.bin")).await);
+   }
+
+   #[tokio::test]
+   async fn deletes_job_folders_built_on_an_epoch_older_than_the_newest() {
+      let fixture = Fixture::new();
+      let (_, commit) = write_transaction(&fixture, START, START + MINUTE, "replace").await;
+      let output = json!({ "collision": false, "entry": { "id": "merged" }, "keys": ["meta.bin"], "termKeyCollisions": 0 });
+      let put = |key: String, body: Vec<u8>| {
+         let fixture = &fixture;
+
+         async move { fixture.put(&fixture.durable, &format!("{P}rebuilds/{key}"), body).await }
+      };
+
+      fixture.commit(Epoch::new(1)).await;
+      fixture.put_both(&format!("{P}segments/merged/meta.bin")).await;
+      put("merge/000000000001/statistics/000000.json".to_string(), b"{}".to_vec()).await;
+      put("merge/000000000002/write/0/000000.json".to_string(), output.to_string().into_bytes()).await;
+      put("merge/000000000003/statistics/000000.json".to_string(), b"{}".to_vec()).await;
+      put(format!("{commit}/000000000001/scan/000000.json"), b"{}".to_vec()).await;
+      put(format!("{commit}/000000000002/scan/000000.json"), b"{}".to_vec()).await;
+      fixture.clock.advance(MINUTE);
+      fixture.commit(Epoch::new(2)).await;
+      fixture.clock.advance(3 * HOUR);
+
+      // Epoch 2's merge job is in progress, and its write output protects its segment;
+      // a folder for an epoch the run did not read is left alone.
+      let first = fixture.run(false).await;
+
+      assert_eq!((first.deleted.rebuild_folders, first.deleted.segments), (2, 0));
+      assert!(fixture.exists(&fixture.durable, &format!("{P}segments/merged/meta.bin")).await);
+      assert_eq!(
+         fixture.keys_with(&fixture.durable, "/rebuilds/"),
+         vec![
+            format!("{P}rebuilds/{commit}/000000000002/scan/000000.json"),
+            format!("{P}rebuilds/merge/000000000002/write/0/000000.json"),
+            format!("{P}rebuilds/merge/000000000003/statistics/000000.json"),
+         ]
+      );
+
+      // Once epoch 3 is the newest, epoch 2's folders go, and so does the segment.
+      fixture.clock.advance(MINUTE);
+      fixture.commit(Epoch::new(3)).await;
+      assert_eq!(fixture.run(false).await.deleted.rebuild_folders, 2);
+      assert_eq!(fixture.keys_with(&fixture.durable, "/rebuilds/"), vec![format!("{P}rebuilds/merge/000000000003/statistics/000000.json")]);
+      fixture.clock.advance(3 * HOUR);
+      assert!(fixture.run(false).await.deleted.segments >= 1);
+      assert!(!fixture.exists(&fixture.durable, &format!("{P}segments/merged/meta.bin")).await);
    }
 
    #[tokio::test]

@@ -1,9 +1,14 @@
+pub mod builder;
+pub mod claims;
 pub mod corpus_counter;
 pub mod delete_versions;
 pub mod delta;
 pub mod impacts;
 pub mod log;
+pub mod merge;
 pub mod quarantine;
+pub mod rebuild_job;
+pub mod rollback;
 pub mod segment_writer;
 pub mod settings;
 pub mod shared_dictionary_writer;
