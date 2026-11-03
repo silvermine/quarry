@@ -1,5 +1,6 @@
-//! A `BlobStore` over one Amazon S3 bucket (docs/storage.md); S3's own write times are
-//! the storage times.
+//! A `BlobStore` over one Amazon S3 bucket (docs/storage.md). Creates use conditional
+//! writes (`If-None-Match: *`) and carry the object's CRC64NVME checksum, which S3
+//! verifies and stores; S3's own write times are the storage times.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -10,11 +11,16 @@ use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
 use aws_sdk_s3::types::ChecksumMode;
 use bytes::Bytes;
 
+use aws_sdk_s3::primitives::ByteStream;
+
 use crate::errors::{QuarryError, Result};
-use crate::storage::blob_store::{BlobMetadata, BlobStore, ByteRange, ListEntry, ListOptions, ListResult, DEFAULT_LIST_LIMIT};
+use crate::formats::crc64nvme::crc64nvme_base64;
+use crate::storage::blob_store::{BlobMetadata, BlobStore, ByteRange, ListEntry, ListOptions, ListResult, PutResult, DEFAULT_LIST_LIMIT};
 use crate::storage::keys::{assert_valid_key, get_start_after_prefix, page_listing};
 
 const LISTING_REUSE: Duration = Duration::from_secs(60);
+const MAX_CONFLICT_RETRIES: u32 = 8;
+const CONFLICT_RETRY_MILLIS: u64 = 50;
 
 /// Whether an S3 error has one of the given codes or the given HTTP status.
 fn is_s3_error<E, R>(err: &SdkError<E, R>, codes: &[&str], status: u16) -> bool
@@ -85,6 +91,40 @@ impl S3BlobStore {
 
    pub fn bucket(&self) -> &str {
       &self.bucket
+   }
+
+   /// Puts with `If-None-Match: *`. S3 answers a create racing another conditional write
+   /// of the same key with 409 ConditionalRequestConflict, which says nothing about the
+   /// outcome, so the create is retried until it succeeds or finds the key taken.
+   async fn put_conditionally(&self, key: &str, body: Bytes, crc64nvme: &str) -> Result<PutResult> {
+      let mut attempt = 0;
+
+      loop {
+         let request = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .body(ByteStream::from(body.clone()))
+            .if_none_match("*")
+            .checksum_crc64_nvme(crc64nvme);
+
+         let err = match request.send().await {
+            Ok(_) => return Ok(PutResult::Created),
+            Err(err) => err,
+         };
+
+         if is_s3_error(&err, &["PreconditionFailed"], 412) {
+            return Ok(PutResult::Exists);
+         }
+
+         if !is_s3_error(&err, &["ConditionalRequestConflict"], 409) || attempt >= MAX_CONFLICT_RETRIES {
+            return Err(to_error(err));
+         }
+
+         attempt += 1;
+         tokio::time::sleep(Duration::from_millis(CONFLICT_RETRY_MILLIS * u64::from(attempt))).await;
+      }
    }
 
    /// List every key under a prefix of a directory bucket. A listing that continues
@@ -213,5 +253,22 @@ impl BlobStore for S3BlobStore {
          .map_err(to_error)?;
 
       Ok(S3BlobStore::to_result(&output, delimiter))
+   }
+
+   async fn put_if_absent(&self, key: &str, body: Bytes, crc64nvme: &str) -> Result<PutResult> {
+      assert_valid_key(key)?;
+
+      if crc64nvme_base64(&body) != crc64nvme {
+         return Err(QuarryError::CorruptData(format!("checksum does not match the body for {key}")));
+      }
+
+      self.put_conditionally(key, body, crc64nvme).await
+   }
+
+   async fn delete(&self, key: &str) -> Result<()> {
+      assert_valid_key(key)?;
+      self.client.delete_object().bucket(&self.bucket).key(key).send().await.map_err(to_error)?;
+
+      Ok(())
    }
 }

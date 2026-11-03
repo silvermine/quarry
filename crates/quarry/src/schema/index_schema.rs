@@ -1,15 +1,22 @@
-//! The index schema (docs/schema.md): parsing with its defaults, and the helpers queries
-//! use.
+//! The index schema (docs/schema.md): parsing with every validation rule and default,
+//! its hash, and the helpers queries and builders use. A parsed schema serializes with
+//! the same keys, in the same order, as manifests store it.
 
+use std::borrow::Borrow;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use indexmap::IndexMap;
-use serde::Deserialize;
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::Value;
 
 use crate::errors::{QuarryError, Result};
+use crate::formats::lexical::term_key::{is_valid_field_name, is_valid_variant_name};
+use crate::formats::permissions::MAX_ATTRIBUTES;
+use crate::schema::canonical_json::get_canonical_hash_of;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum Unit {
    #[default]
@@ -17,7 +24,7 @@ pub enum Unit {
    Child,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Variant {
    pub weight: f64,
@@ -29,7 +36,7 @@ pub struct Variant {
    pub exact: bool,
 
    /// Makes this a pair variant derived by the builder from the named source variant.
-   #[serde(default)]
+   #[serde(default, skip_serializing_if = "Option::is_none")]
    pub pairs_of: Option<String>,
 
    /// For a pair variant: a word is common when more than this share of units hold it.
@@ -41,7 +48,7 @@ pub struct Variant {
    pub max_common_words: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TextField {
    #[serde(default)]
@@ -49,7 +56,7 @@ pub struct TextField {
    pub variants: IndexMap<String, Variant>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KeywordField {
    #[serde(default)]
@@ -59,14 +66,14 @@ pub struct KeywordField {
 }
 
 /// A `date` or `number` field.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ValueField {
    #[serde(default)]
    pub fast: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Partitioning {
    #[serde(default = "default_min_rows")]
@@ -85,40 +92,86 @@ impl Default for Partitioning {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct VectorField {
+struct VectorFieldInput {
    #[serde(default = "default_child")]
+   unit: Unit,
+   dims: u32,
+   #[serde(default)]
+   rescore_dims: Option<u32>,
+   #[serde(default)]
+   partitioning: Partitioning,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(from = "VectorFieldInput")]
+pub struct VectorField {
    pub unit: Unit,
    pub dims: u32,
 
    /// Defaults to `dims` (filled in by `parse_index_schema`).
-   #[serde(default)]
    pub rescore_dims: u32,
-   #[serde(default)]
    pub partitioning: Partitioning,
+
+   /// Whether the input named `rescoreDims`. A defaulted one is added after the other
+   /// keys, so it serializes last, as manifests store it.
+   is_rescore_dims_given: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+impl From<VectorFieldInput> for VectorField {
+   fn from(input: VectorFieldInput) -> VectorField {
+      VectorField {
+         unit: input.unit,
+         dims: input.dims,
+         rescore_dims: input.rescore_dims.unwrap_or(0),
+         partitioning: input.partitioning,
+         is_rescore_dims_given: input.rescore_dims.is_some(),
+      }
+   }
+}
+
+impl Serialize for VectorField {
+   fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+      let mut state = serializer.serialize_struct("VectorField", 4)?;
+
+      state.serialize_field("unit", &self.unit)?;
+      state.serialize_field("dims", &self.dims)?;
+
+      if self.is_rescore_dims_given {
+         state.serialize_field("rescoreDims", &self.rescore_dims)?;
+      }
+
+      state.serialize_field("partitioning", &self.partitioning)?;
+
+      if !self.is_rescore_dims_given {
+         state.serialize_field("rescoreDims", &self.rescore_dims)?;
+      }
+
+      state.end()
+   }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AttributeKind {
    Exact,
    AnyOf,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Attribute {
    pub id: u32,
    pub kind: AttributeKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Visibility {
    Public,
    None,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PermissionField {
    #[serde(default = "default_predicate")]
@@ -128,7 +181,7 @@ pub struct PermissionField {
    pub attributes: IndexMap<String, Attribute>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum FieldDefinition {
    Text(TextField),
@@ -183,7 +236,7 @@ impl FieldDefinition {
    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum PhraseMode {
    Adjacent,
@@ -191,7 +244,7 @@ pub enum PhraseMode {
    Proximity,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum MatchMode {
    #[default]
@@ -211,7 +264,7 @@ impl MatchMode {
 }
 
 /// Whether common words a query's pair terms cover are scored on their own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum CommonWords {
    Score,
@@ -219,7 +272,7 @@ pub enum CommonWords {
    Pairs,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QueryDefaults {
    #[serde(default = "default_k")]
@@ -264,7 +317,7 @@ impl Default for QueryDefaults {
    }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Bm25 {
    #[serde(default = "default_k1")]
@@ -279,7 +332,7 @@ impl Default for Bm25 {
    }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BreadthBonus {
    #[serde(default)]
@@ -288,7 +341,7 @@ pub struct BreadthBonus {
    pub cap: f64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Collapse {
    #[serde(default = "default_collapse_key")]
@@ -305,45 +358,45 @@ impl Default for Collapse {
    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SortOrder {
    Asc,
    Desc,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TieBreak {
    pub field: String,
    pub order: SortOrder,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppliesTo {
    pub field: String,
    pub any_of: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Recency {
    pub field: String,
    pub half_life_days: f64,
    pub floor: f64,
-   #[serde(default)]
+   #[serde(default, skip_serializing_if = "Option::is_none")]
    pub applies_to: Option<AppliesTo>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Adjustments {
-   #[serde(default)]
+   #[serde(default, skip_serializing_if = "Option::is_none")]
    pub recency: Option<Recency>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IndexSchema {
    pub fields: IndexMap<String, FieldDefinition>,
@@ -364,13 +417,280 @@ pub struct IndexSchema {
    exact_variants: OnceLock<HashSet<String>>,
 }
 
-/// Parse an index schema from JSON (docs/schema.md), filling in defaults.
-pub fn parse_index_schema(input: serde_json::Value) -> Result<IndexSchema> {
-   let mut schema: IndexSchema =
-      serde_json::from_value(input).map_err(|err| QuarryError::InvalidRequest(format!("invalid index schema: {err}")))?;
+impl IndexSchema {
+   pub fn as_text(&self, name: &str) -> Option<&TextField> {
+      self.fields.get(name).and_then(FieldDefinition::as_text)
+   }
+}
+
+/// Rewrites every integral double as an integer, as a JavaScript reader sees `5.0` and `5`
+/// alike, so integer options accept both spellings.
+fn normalize_numbers(value: &Value) -> Value {
+   const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+
+   match value {
+      Value::Number(number) if !number.is_i64() && !number.is_u64() => {
+         let float = number.as_f64().unwrap_or(f64::NAN);
+         let is_integral = float.fract() == 0.0 && float.abs() <= MAX_SAFE;
+
+         match is_integral {
+            true => Value::from(float as i64),
+            false => value.clone(),
+         }
+      }
+      Value::Array(items) => Value::Array(items.iter().map(normalize_numbers).collect()),
+      Value::Object(map) => Value::Object(map.iter().map(|(key, item)| (key.clone(), normalize_numbers(item))).collect()),
+      _ => value.clone(),
+   }
+}
+
+fn check_range(problems: &mut Vec<String>, path: &str, is_valid: bool, rule: &str) {
+   if !is_valid {
+      problems.push(format!("{path} {rule}"));
+   }
+}
+
+/// The numeric, literal, and length rules the structure itself carries, checked before
+/// the cross-field rules.
+fn check_structure(schema: &IndexSchema, problems: &mut Vec<String>) {
+   for (name, field) in &schema.fields {
+      match field {
+         FieldDefinition::Text(text) => {
+            for (variant, config) in &text.variants {
+               let path = format!("fields.{name}.variants.{variant}");
+
+               check_range(problems, &format!("{path}.weight"), config.weight > 0.0, "must be greater than 0");
+               check_range(
+                  problems,
+                  &format!("{path}.commonShare"),
+                  config.common_share > 0.0 && config.common_share < 1.0,
+                  "must be greater than 0 and less than 1",
+               );
+               check_range(
+                  problems,
+                  &format!("{path}.maxCommonWords"),
+                  (1..=4096).contains(&config.max_common_words),
+                  "must be an integer from 1 to 4096",
+               );
+            }
+         }
+         FieldDefinition::Vector(vector) => {
+            let path = format!("fields.{name}");
+            let partitioning = &vector.partitioning;
+
+            check_range(problems, &format!("{path}.dims"), vector.dims > 0 && vector.dims % 32 == 0, "must be a positive multiple of 32");
+            check_range(
+               problems,
+               &format!("{path}.rescoreDims"),
+               vector.rescore_dims > 0 || !vector.is_rescore_dims_given,
+               "must be positive",
+            );
+            check_range(problems, &format!("{path}.partitioning.minRows"), partitioning.min_rows > 0, "must be positive");
+            check_range(problems, &format!("{path}.partitioning.maxPartitions"), partitioning.max_partitions > 0, "must be positive");
+            check_range(problems, &format!("{path}.partitioning.kmeansPasses"), partitioning.kmeans_passes > 0, "must be positive");
+         }
+         FieldDefinition::Permission(permission) => {
+            check_range(problems, &format!("fields.{name}.predicate"), permission.predicate == "subset-match", "must be subset-match");
+
+            for (attribute, config) in &permission.attributes {
+               check_range(
+                  problems,
+                  &format!("fields.{name}.attributes.{attribute}.id"),
+                  (config.id as usize) < MAX_ATTRIBUTES,
+                  &format!("must be an integer from 0 to {}", MAX_ATTRIBUTES - 1),
+               );
+            }
+         }
+         _ => {}
+      }
+   }
+
+   for (i, name) in schema.stored.iter().enumerate() {
+      check_range(problems, &format!("stored.{i}"), !name.is_empty(), "must not be empty");
+   }
+
+   let bm25 = &schema.bm25;
+   let bonus = &schema.collapse.breadth_bonus;
+
+   check_range(problems, "bm25.k1", bm25.k1 >= 0.0, "must be at least 0");
+   check_range(problems, "bm25.b", (0.0..=1.0).contains(&bm25.b), "must be from 0 to 1");
+   check_range(problems, "collapse.key", schema.collapse.key == "document", "must be document");
+   check_range(problems, "collapse.aggregate", schema.collapse.aggregate == "max", "must be max");
+   check_range(problems, "collapse.breadthBonus.perExtraChild", bonus.per_extra_child >= 0.0, "must be at least 0");
+   check_range(problems, "collapse.breadthBonus.cap", bonus.cap >= 0.0, "must be at least 0");
+
+   if let Some(recency) = &schema.adjustments.recency {
+      check_range(problems, "adjustments.recency.halfLifeDays", recency.half_life_days > 0.0, "must be greater than 0");
+      check_range(problems, "adjustments.recency.floor", (0.0..=1.0).contains(&recency.floor), "must be from 0 to 1");
+
+      if let Some(applies_to) = &recency.applies_to {
+         check_range(problems, "adjustments.recency.appliesTo.anyOf", !applies_to.any_of.is_empty(), "must not be empty");
+      }
+   }
+
+   let defaults = &schema.query_defaults;
+
+   check_range(problems, "queryDefaults.k", (1..=1000).contains(&defaults.k), "must be an integer from 1 to 1000");
+   check_range(problems, "queryDefaults.rescoreWindow", (1..=1000).contains(&defaults.rescore_window), "must be an integer from 1 to 1000");
+   check_range(problems, "queryDefaults.rrfK", defaults.rrf_k >= 0.0, "must be at least 0");
+   check_range(problems, "queryDefaults.vectorScanTarget", defaults.vector_scan_target > 0, "must be positive");
+   check_range(problems, "queryDefaults.phraseWeight", defaults.phrase_weight >= 0.0, "must be at least 0");
+   check_range(problems, "queryDefaults.synonymWeight", (0.0..=1.0).contains(&defaults.synonym_weight), "must be from 0 to 1");
+   check_range(problems, "queryDefaults.commonWordsShare", (0.0..=1.0).contains(&defaults.common_words_share), "must be from 0 to 1");
+   check_range(problems, "queryDefaults.maxExpansions", defaults.max_expansions <= 64, "must be an integer from 0 to 64");
+}
+
+fn check_pair_variants(name: &str, variants: &IndexMap<String, Variant>, problems: &mut Vec<String>) {
+   for (variant, config) in variants {
+      let Some(pairs_of) = &config.pairs_of else {
+         continue;
+      };
+
+      let is_valid_source = variants.get(pairs_of).is_some_and(|source| source.pairs_of.is_none());
+
+      if !is_valid_source {
+         problems.push(format!("pair variant {name}.{variant} needs pairsOf to name a non-pair variant of the same field"));
+      }
+
+      if config.positions {
+         problems.push(format!("pair variant {name}.{variant} cannot have positions"));
+      }
+   }
+}
+
+fn check_field_names(schema: &IndexSchema, problems: &mut Vec<String>) {
+   let mut seen: HashSet<String> = HashSet::new();
+
+   for (name, field) in &schema.fields {
+      if !is_valid_field_name(name, false) {
+         problems.push(format!("invalid field name: {name}"));
+      }
+
+      if !seen.insert(name.to_lowercase()) {
+         problems.push(format!("field names must be unique regardless of case: {name}"));
+      }
+
+      if let FieldDefinition::Text(text) = field {
+         if text.variants.is_empty() {
+            problems.push(format!("text field {name} needs at least one variant"));
+         }
+
+         text
+            .variants
+            .keys()
+            .filter(|variant| !is_valid_variant_name(variant))
+            .for_each(|variant| problems.push(format!("invalid variant name: {name}.{variant}")));
+
+         check_pair_variants(name, &text.variants, problems);
+      }
+
+      if let FieldDefinition::Vector(vector) = field {
+         if vector.rescore_dims > vector.dims {
+            problems.push(format!("vector field {name} has rescoreDims greater than dims"));
+         }
+      }
+   }
+}
+
+fn check_exact_variants(schema: &IndexSchema, problems: &mut Vec<String>) {
+   let variants: Vec<(&String, &String, &Variant)> = schema
+      .fields
+      .iter()
+      .filter_map(|(name, field)| field.as_text().map(|text| (name, text)))
+      .flat_map(|(name, text)| text.variants.iter().map(move |(variant, config)| (name, variant, config)))
+      .collect();
+
+   let is_mixed = |variant: &String, config: &Variant| {
+      variants.iter().any(|(_, other, other_config)| *other == variant && other_config.exact != config.exact)
+   };
+   let mut mixed: Vec<&String> = Vec::new();
+
+   for (name, variant, config) in &variants {
+      if config.exact && config.pairs_of.is_some() {
+         problems.push(format!("pair variant {name}.{variant} takes exactness from its source, so it may not set exact"));
+      }
+   }
+
+   for (_, variant, config) in &variants {
+      if is_mixed(variant, config) && !mixed.contains(variant) {
+         mixed.push(variant);
+      }
+   }
+
+   mixed.iter().for_each(|variant| problems.push(format!("variant {variant} must be exact in every field or in none")));
+
+   let has_exact = variants.iter().any(|(_, _, config)| config.exact);
+
+   if schema.query_defaults.match_mode != MatchMode::Loose && !has_exact {
+      problems.push(format!("queryDefaults.match {} needs an exact variant", schema.query_defaults.match_mode.as_str()));
+   }
+}
+
+fn check_permissions(schema: &IndexSchema, problems: &mut Vec<String>) {
+   let permission_fields: Vec<&PermissionField> = schema.fields.values().filter_map(FieldDefinition::as_permission).collect();
+
+   if permission_fields.len() > 1 {
+      problems.push("a schema declares at most one permission field".to_string());
+   }
+
+   for field in permission_fields {
+      let ids: HashSet<u32> = field.attributes.values().map(|attribute| attribute.id).collect();
+
+      if ids.len() != field.attributes.len() {
+         problems.push("permission attribute IDs must be unique".to_string());
+      }
+   }
+}
+
+fn require_fast_field(schema: &IndexSchema, name: &str, kinds: &[&str], usage: &str, problems: &mut Vec<String>) {
+   let is_valid = schema.fields.get(name).is_some_and(|field| kinds.contains(&field.kind()) && field.is_fast());
+
+   if !is_valid {
+      problems.push(format!("{usage} field {name} must be a fast {} field", kinds.join(" or ")));
+   }
+}
+
+/// Parses and validates an index schema (docs/schema.md), filling in defaults. The error
+/// lists every rule the schema breaks.
+pub fn parse_index_schema<V: Borrow<Value>>(input: V) -> Result<IndexSchema> {
+   let invalid = |detail: String| QuarryError::InvalidRequest(format!("invalid index schema: {detail}"));
+   let mut schema: IndexSchema = serde_json::from_value(normalize_numbers(input.borrow())).map_err(|err| invalid(err.to_string()))?;
+   let mut problems: Vec<String> = Vec::new();
+
+   check_structure(&schema, &mut problems);
+
+   if !problems.is_empty() {
+      return Err(invalid(problems.join("; ")));
+   }
 
    finish_index_schema(&mut schema);
+   check_field_names(&schema, &mut problems);
+   check_permissions(&schema, &mut problems);
+   check_exact_variants(&schema, &mut problems);
+
+   for tie_break in &schema.tie_break {
+      require_fast_field(&schema, &tie_break.field, &["date", "number"], "tieBreak", &mut problems);
+   }
+
+   if let Some(recency) = &schema.adjustments.recency {
+      require_fast_field(&schema, &recency.field, &["date"], "recency", &mut problems);
+
+      if let Some(applies_to) = &recency.applies_to {
+         require_fast_field(&schema, &applies_to.field, &["keyword"], "recency appliesTo", &mut problems);
+      }
+   }
+
+   if !problems.is_empty() {
+      return Err(invalid(problems.join("; ")));
+   }
+
    Ok(schema)
+}
+
+/// A schema's hash: SHA-256 of its RFC 8785 canonical JSON, after defaults are filled in,
+/// so two spellings of the same schema hash alike. Written `sha256:` plus lowercase hex.
+pub fn get_schema_hash(schema: &IndexSchema) -> String {
+   get_canonical_hash_of(schema).expect("a parsed schema always serializes")
 }
 
 /// Fill in the defaults serde cannot express on its own, for a schema deserialized as
@@ -378,7 +698,7 @@ pub fn parse_index_schema(input: serde_json::Value) -> Result<IndexSchema> {
 pub fn finish_index_schema(schema: &mut IndexSchema) {
    for field in schema.fields.values_mut() {
       if let FieldDefinition::Vector(vector) = field {
-         if vector.rescore_dims == 0 {
+         if !vector.is_rescore_dims_given {
             vector.rescore_dims = vector.dims;
          }
       }
@@ -515,14 +835,18 @@ mod tests {
    #[test]
    fn fills_defaults_and_lists_variants() {
       let schema = parse_index_schema(serde_json::json!({
-            "fields": {
-                "title": { "kind": "text", "variants": { "loose": { "weight": 2 }, "exact": { "weight": 4, "exact": true } } },
-                "body": { "kind": "text", "unit": "child", "variants": { "pair": { "weight": 1, "pairsOf": "exact" }, "exact": { "weight": 1, "exact": true } } },
-                "vec": { "kind": "vector", "dims": 64 },
-                "when": { "kind": "date", "fast": true },
-            },
-        }))
-        .unwrap();
+          "fields": {
+              "title": { "kind": "text", "variants": { "loose": { "weight": 2 }, "exact": { "weight": 4, "exact": true } } },
+              "body": {
+                  "kind": "text",
+                  "unit": "child",
+                  "variants": { "pair": { "weight": 1, "pairsOf": "exact" }, "exact": { "weight": 1, "exact": true } },
+              },
+              "vec": { "kind": "vector", "dims": 64 },
+              "when": { "kind": "date", "fast": true },
+          },
+      }))
+      .unwrap();
 
       assert_eq!(list_text_field_variants(&schema), vec!["body.exact", "body.pair", "title.exact", "title.loose"]);
       assert_eq!(list_exact_variants(&schema).len(), 1);

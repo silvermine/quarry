@@ -2,16 +2,18 @@
 //! the keys in their fixed stored order.
 
 use indexmap::IndexMap;
-use serde::Deserialize;
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{Map, Value};
 
 /// An object's recorded length and checksum, from a manifest's object tables.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObjectRecord {
    pub bytes: u64,
    pub crc64nvme: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VectorFieldRecord {
    pub rows: u32,
@@ -21,17 +23,17 @@ pub struct VectorFieldRecord {
    pub binary: String,
    pub i8: String,
    pub rowmap: String,
-   #[serde(default)]
+   #[serde(default, skip_serializing_if = "Option::is_none")]
    pub partition_dir: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct FieldStats {
    pub tokens: u64,
    pub units: u64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DictionaryRef {
    pub index: String,
    pub blocks: String,
@@ -40,7 +42,7 @@ pub struct DictionaryRef {
 
 /// The document store: row groups of `rows_per_group` documents, concatenated in `rows`,
 /// at the byte offsets in `offsets`, so the manifest stays small however many groups.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DocstoreRef {
    pub rows_per_group: u32,
@@ -49,14 +51,14 @@ pub struct DocstoreRef {
    pub offsets: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudiencesRef {
    pub index: String,
    pub groups: String,
    pub strings: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SegmentKind {
    Base,
@@ -98,6 +100,98 @@ pub struct SegmentEntry {
    #[serde(default)]
    pub pair_words: Option<IndexMap<String, Vec<String>>>,
    pub objects: IndexMap<String, ObjectRecord>,
+}
+
+/// The keys a manifest reader validates, which it lists first when it carries an entry
+/// forward; every other key follows in its stored order.
+const PARSED_KEYS: [&str; 8] = ["id", "kind", "ordBase", "docCount", "childCount", "impactScale", "idmap", "objects"];
+
+/// A freshly written entry with its `source`, serialized in the writer's key order.
+struct WrittenEntry<'a> {
+   entry: &'a SegmentEntry,
+   source: Option<&'a Value>,
+}
+
+impl Serialize for WrittenEntry<'_> {
+   fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+      let entry = self.entry;
+      let mut map = serializer.serialize_map(None)?;
+
+      map.serialize_entry("id", &entry.id)?;
+      map.serialize_entry("kind", &entry.kind)?;
+      map.serialize_entry("ordBase", &entry.ord_base)?;
+      map.serialize_entry("docCount", &entry.doc_count)?;
+      map.serialize_entry("childCount", &entry.child_count)?;
+      map.serialize_entry("impactScale", &entry.impact_scale)?;
+      map.serialize_entry("fieldStats", &entry.field_stats)?;
+      map.serialize_entry("idmap", &entry.idmap)?;
+      map.serialize_entry("dict", &entry.dict)?;
+      map.serialize_entry("postings", &entry.postings)?;
+      map.serialize_entry("positions", &entry.positions)?;
+      map.serialize_entry("fast", &entry.fast)?;
+      map.serialize_entry("vectors", &entry.vectors)?;
+      map.serialize_entry("docstore", &entry.docstore)?;
+
+      if let Some(source) = self.source {
+         map.serialize_entry("source", source)?;
+      }
+
+      map.serialize_entry("objects", &entry.objects)?;
+
+      if let Some(children) = &entry.children {
+         map.serialize_entry("children", children)?;
+      }
+
+      if let Some(pair_words) = &entry.pair_words {
+         map.serialize_entry("pairWords", pair_words)?;
+      }
+
+      if let Some(audiences) = &entry.audiences {
+         map.serialize_entry("audiences", audiences)?;
+      }
+
+      if let Some(meta) = &entry.meta {
+         map.serialize_entry("meta", meta)?;
+      }
+
+      map.end()
+   }
+}
+
+/// Serializes in the order a segment writer adds the keys, without `source`.
+impl Serialize for SegmentEntry {
+   fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+      WrittenEntry { entry: self, source: None }.serialize(serializer)
+   }
+}
+
+/// The JSON of a freshly written segment entry, with its durable-only `source` (the
+/// `{ "rowGroups": [...] }` object) after `docstore`, as a segment writer orders them.
+pub fn get_segment_entry_json<S: Serialize>(entry: &SegmentEntry, source: Option<&S>) -> serde_json::Result<Value> {
+   let source = source.map(serde_json::to_value).transpose()?;
+
+   serde_json::to_value(WrittenEntry { entry, source: source.as_ref() })
+}
+
+/// The JSON of a stored segment entry carried into a new manifest. A manifest reader
+/// lists the keys it validates first, then the rest in stored order, so a carried entry
+/// is written in that order.
+pub fn get_carried_segment_json(stored: &Map<String, Value>) -> Map<String, Value> {
+   let mut carried = Map::new();
+
+   for key in PARSED_KEYS {
+      if let Some(value) = stored.get(key) {
+         carried.insert(key.to_string(), value.clone());
+      }
+   }
+
+   for (key, value) in stored {
+      if !carried.contains_key(key) {
+         carried.insert(key.clone(), value.clone());
+      }
+   }
+
+   carried
 }
 
 /// Get a document store row group's ordinal range by index, as `(from_ord, to_ord)`.

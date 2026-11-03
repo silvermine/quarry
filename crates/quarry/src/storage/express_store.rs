@@ -25,7 +25,7 @@ use time::OffsetDateTime;
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::errors::{QuarryError, Result};
-use crate::storage::blob_store::{BlobMetadata, BlobStore, ByteRange, ListOptions, ListResult};
+use crate::storage::blob_store::{BlobMetadata, BlobStore, ByteRange, ListOptions, ListResult, PutResult};
 use crate::storage::keys::assert_valid_key;
 use crate::storage::s3_blob_store::S3BlobStore;
 
@@ -221,5 +221,13 @@ impl BlobStore for ExpressStore {
 
    async fn list(&self, prefix: &str, options: ListOptions) -> Result<ListResult> {
       self.metadata.list(prefix, options).await
+   }
+
+   async fn put_if_absent(&self, key: &str, body: Bytes, crc64nvme: &str) -> Result<PutResult> {
+      self.metadata.put_if_absent(key, body, crc64nvme).await
+   }
+
+   async fn delete(&self, key: &str) -> Result<()> {
+      self.metadata.delete(key).await
    }
 }

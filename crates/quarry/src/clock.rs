@@ -7,6 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub trait Clock: Send + Sync {
    /// Milliseconds since the Unix epoch.
    fn now(&self) -> i64;
+
+   /// The same as `now`, under the name the writing modules use.
+   fn now_millis(&self) -> i64 {
+      self.now()
+   }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
