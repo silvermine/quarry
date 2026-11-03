@@ -187,22 +187,25 @@ scoring.
       fixed ranks.
    8. **Round four.** It reads the document-store rows for just the one page being
       returned, and responds with ranked hits, each carrying its absolute rank, its best
-      child for deep-linking, and its stored fields, plus a query record describing the
-      work done.
+      child for deep-linking, and its stored fields, plus counts of the storage reads it
+      made. **Planned, not built:** a [query record](observability.md#query-records)
+      describing the work done.
 
 Every arrow inside a round is issued in parallel, and a round with nothing to fetch costs
-nothing. A warm worker runs at most four dependent rounds against storage, and a cold one
-at most seven: three more to list the log, fetch the manifest, and fetch each segment's
-metadata (one object holding its dictionary index, vector directories, and other small
-structures) and dictionary blocks. On a warm worker with everything cached, every read
-except the vector ranges is a cache hit, and a query without a vector runs zero storage
-rounds. A worker never downloads anything wholesale, on the query path or in the
-background: workers are stateless and each one serves every index, so none can count on an
-index being cached, and a totally cold query reads only what it needs. That bounded, lazy
-cold path is what prevents cold storms.
+nothing. A query runs a small, fixed number of dependent rounds against storage (the
+bound is in [query execution](query.md#rounds)), and a cold worker adds rounds to list
+the log, fetch the manifest, fetch each segment's metadata (one object holding its
+dictionary index, vector directories, and other small structures), and fetch the
+dictionary blocks. On a warm worker with everything cached, every read except the vector
+ranges is a cache hit, and a query without a vector runs zero storage rounds. A worker
+never downloads anything wholesale, on the query path or in the background: workers are
+stateless and each one serves every index, so none can count on an index being cached, and
+a totally cold query reads only what it needs. That bounded, lazy cold path is what
+prevents cold storms.
 
-Because every read is idempotent against immutable data, failed reads are simply retried,
-and a slow read can be hedged by sending a duplicate and keeping whichever answers first.
+Because every read is idempotent against immutable data, failed reads are simply retried.
+**Planned, not built:** [hedging](query.md#hedged-reads) a slow read by sending a
+duplicate and keeping whichever answers first.
 
 ## The write path
 

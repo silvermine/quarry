@@ -70,8 +70,8 @@ compares the record's name with its own storage time, not with any worker's cloc
 ## 3. Dependent read rounds are bounded
 
 **The principle.** A query performs a small, fixed maximum number of sequential waits on
-storage, with everything inside a round issued in parallel: at most four for a warm
-worker, and at most seven for a cold one.
+storage, with everything inside a round issued in parallel. The bound, for warm and cold
+workers, is in [query execution](query.md#rounds).
 
 **Why.** Storage latency sits on the query path, so the number of dependent round trips,
 not the number of bytes, dominates latency. A bound on rounds bounds the worst-case query,

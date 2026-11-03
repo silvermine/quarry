@@ -57,7 +57,7 @@ ranking's plan, where it is that pair in one segment; its entry gives both sense
 | Claim (permission) | A searcher-side permission label (type, value, and attributes) that the caller derives from verified credentials and sends with the query | [Permissions](formats/permissions.md) |
 | Claim compilation | Translating the caller's claims through a segment's string table into hash maps keyed by (type ID, value ID) and by type ID, once per query | [Permissions](formats/permissions.md) |
 | Coalescing | Merging nearby byte ranges of one object into one larger read, because an extra request costs more than a few hundred extra kilobytes | [Query](query.md#the-cold-path) |
-| Cold worker | A query worker with nothing cached for an index, typically just started; it runs up to four extra rounds and never downloads anything wholesale, on the query path or in the background; it reads only what the query needs | [Query](query.md#the-cold-path) |
+| Cold worker | A query worker with nothing cached for an index, typically just started; it runs extra rounds to find the epoch and its directories ([the bound](query.md#rounds)) and never downloads anything wholesale, on the query path or in the background; it reads only what the query needs | [Query](query.md#the-cold-path) |
 | Collapse | Folding child entries into their parent document during collection, so results are always distinct documents | [Ranking](ranking.md) |
 | Collapse key | The schema setting that names what children fold into, with its aggregation (`max`) and breadth bonus | [Schema](schema.md) |
 | Collection record | The structured record a garbage collection returns | [Observability](observability.md) |
@@ -80,7 +80,7 @@ ranking's plan, where it is that pair in one segment; its entry gives both sense
 | `delete_where` | The transaction call that adds a filter delete | [Producers](producers.md#filter-deletes) |
 | Delete versions | The file `deletes/{ksuid}.bin` (`BSDV`) that remembers recent deletes and their versions, so a delayed older upsert cannot resurrect a deleted document | [Document store](formats/document-store.md) |
 | Delta segment | A small, self-contained segment over recently changed documents | [Builder](builder.md) |
-| Dependent round | One sequential wait on storage during a query, inside which all reads are parallel. A warm query runs at most four and a cold one at most seven | [Query](query.md) |
+| Dependent round | One sequential wait on storage during a query, inside which all reads are parallel. How many a query may run is in [query execution](query.md#rounds) | [Query](query.md) |
 | `depth` | How many documents each retrieval list keeps: the request's `depth`, by default max(100, `from` + `k`), at least `from` + `k` and at most 1,000, and echoed in the response. It sets θ's rank and the vector oversample; pages are stable only for one epoch, the same knobs, and one `depth` | [Query](query.md#depth) |
 | Dictionary index | The per-segment file `dict/index.bin` (`BSDX`) of each dictionary block's first and last term keys and byte range in `dict/blocks.bin`, so a lookup reads one small block; bundled into a delta segment's metadata, and its own object in a base segment | [Lexical](formats/lexical.md#dictionary-index-bsdx) |
 | Directory bucket | The S3 bucket type of S3 Express One Zone, used for the serving tier: single-digit-millisecond reads in one Availability Zone, but no key-ordered listing, which is why no protocol lists the serving tier | [Storage](storage.md#s3-adapter) |

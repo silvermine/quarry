@@ -627,18 +627,18 @@ window are reordered after phrase scoring anyway. Rank fusion produces many exac
 so this keeps a hybrid query from reading a row group for nearly every candidate in the
 window. Every such run's IDs load together, in one round, never run by run.
 
-A warm worker with everything cached runs zero rounds for a query without a vector; a
-vector query still reads its vector ranges in rounds 1 and 2. A cold worker runs at most
-eight: four to establish the epoch, its directories, and the dictionary blocks, and four
-for the query itself; a
-breadth bonus can add round 2B, and an exact match mode adds round E. All of a round's
-reads go to the serving tier except C1 and C2, which go to the durable tier, where the
-commit log lives.
+**The round bound.** A query runs at most four dependent rounds for the query itself (1,
+2, 3, and 4), and a cold worker at most four more first (C1 to C4) to establish the epoch,
+its directories, and the dictionary blocks: at most eight in all. Two conditional rounds
+can add one each: round 2B, with a breadth bonus, and round E, in an exact match mode. A
+warm worker with everything cached runs zero rounds for a query without a vector; a vector
+query still reads its vector ranges in rounds 1 and 2. All of a round's reads go to the
+serving tier except C1 and C2, which go to the durable tier, where the commit log lives.
 
-Rounds are a budget an implementation is held to. The testing helpers record each read
-with the round it belongs to, so a read-budget test can assert dependent rounds, requests,
-and bytes for a cold query and, for a query without a vector, zero reads for its warm
-repeat ([Testing](testing.md)).
+Rounds are a budget an implementation is held to. **Planned, not built:** testing helpers
+that record each read with the round it belongs to, so a read-budget test can assert
+dependent rounds, requests, and bytes for a cold query and, for a query without a vector,
+zero reads for its warm repeat ([Testing](testing.md#read-budget-tests)).
 
 ## Reading from storage
 

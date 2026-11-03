@@ -114,9 +114,19 @@ Q_i = \mathrm{clamp}\left(\mathrm{round}\left(\frac{127\, v_i}{\lVert v_{0..\mat
 That is, the leading `i8Dims` components, normalized over those components only. The
 arithmetic is fixed so that every builder and every query worker computes the same bytes:
 
-   * Every step is in `f64`. The norm is the square root of the sum of the squares of
-     components 0 to `i8Dims` − 1, summed in index order.
-   * `round` rounds half away from zero: 2.5 becomes 3, and −2.5 becomes −3.
+   * Every step is in `f64`, each `f32` component widened exactly. The norm is the square
+     root of the sum of the squares of components 0 to `i8Dims` − 1, each square the
+     product *v*ᵢ × *v*ᵢ, summed in index order.
+   * Each component is computed in exactly the order the formula is written: the product
+     127 × *v*ᵢ first, then that product divided by the norm, then `round`, then the
+     clamp. Normalizing first and multiplying by 127 after rounds differently, and is not
+     allowed.
+   * `round` gives the integer nearest its argument, and on a tie, an argument exactly
+     halfway between two integers, the one farther from zero: 2.5 becomes 3, and −2.5
+     becomes −3. It is exact on the `f64` value: round the magnitude to the nearest
+     integer, ties going up, and restore the sign. Computing ⌊*x* + 0.5⌋ in `f64` is not
+     the same, because the addition itself can round: 0.49999999999999994 + 0.5 is 1 in
+     `f64`, while `round` gives 0.
    * A vector whose leading components are all zero is stored as all zeros.
    * A vector with any non-finite component (NaN or ±∞) is rejected: producers' change
      files and query requests are both validated for it ([producers](../producers.md),

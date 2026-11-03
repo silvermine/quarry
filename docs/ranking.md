@@ -481,9 +481,9 @@ reads: read the probed rows' row map entries with their signatures, in the same 
      epoch and the request.
    * **The query signature** has bit *i* set when component *i* of the query vector is ≥
      0, the same rule the builder uses. **The int8 query** is the leading `rescoreDims`
-     components (the manifest stores the value as `i8Dims`), normalized over those
-     components, times 127, rounded half away from zero and clamped to −127…127, exactly
-     as the builder quantizes rows
+     components (the manifest stores the value as `i8Dims`), each multiplied by 127, then
+     divided by the norm of those components, then rounded half away from zero and
+     clamped to −127…127, in that order, exactly as the builder quantizes rows
      ([int8 rescore matrix](formats/vectors.md#int8-rescore-matrix-bsvq)). A query vector
      with a non-finite component (NaN or ±∞) is rejected.
    * **The default scan target** is 48,000 rows (`queryDefaults.vectorScanTarget`). For
@@ -591,10 +591,13 @@ guarantee when the searcher asks for it, by sorting documents into two tiers bef
 
 A text variant declared `exact` in the schema carries tokens in the searcher's own
 spelling (typically lowercased surface forms); a pair variant is exact when its source is.
-A document is an **exact match** when, for every exact variant the request sends tokens
-for, it holds every distinct token of that variant in that variant of some searched
-field, in the document itself or any of its children. Exact matching is a test of
-presence, so it never changes a score.
+A document is an **exact match** when every distinct token of every exact variant the
+request sends tokens for is present in that variant of at least one searched field, in
+the document itself or in any of its children. Each token is tested on its own: one
+token may be found in one field and another token in a different field, or in a
+different child, and the document still matches. The test uses only the tokens the
+request sent, so a pair variant's derived tokens never count toward it. Exact matching is
+a test of presence, so it never changes a score.
 
 ### Rules
 
