@@ -1,0 +1,24 @@
+[package]
+name = "quarry-lambda"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Function hosts for search, building, and stored rebuild tasks"
+
+[[bin]]
+name = "bootstrap"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+aws-config = { version = "1", default-features = false, features = [ "rustls", "rt-tokio", "behavior-version-latest" ] }
+aws-sdk-lambda = { version = "1", default-features = false, features = [ "rustls", "rt-tokio" ] }
+aws-sdk-s3 = { version = "1", default-features = false, features = [ "rustls", "rt-tokio" ] }
+futures = "0.3"
+lambda_runtime = "0.13"
+libc = "0.2"
+quarry = { path = "../quarry" }
+rustls = { version = "0.23", default-features = false, features = [ "ring", "std", "tls12" ] }
+serde = { version = "1", features = [ "derive" ] }
+serde_json = { version = "1", features = [ "preserve_order", "float_roundtrip" ] }
+tokio = { version = "1", features = [ "macros", "rt", "rt-multi-thread", "sync", "time" ] }
