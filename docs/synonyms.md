@@ -99,24 +99,41 @@ The compiled set is JSON:
 ## Configuring an index
 
 A producer stores a compiled set with `Producer::write_synonyms(index, set)`, which
-writes it to `indexes/{index}/synonyms/{sha256}.json` in the durable tier, named by its
-content, commits a transaction that selects it, and returns the hash. The set takes effect
-when a transaction selects it:
+writes it to `changes/{index}/synonyms/{sha256}.json` in the durable tier, beside the
+index's transactions, commits a transaction that selects it, and returns the hash. The
+name is the lowercase hexadecimal SHA-256 digest of the set's canonical JSON bytes, the
+hash being `sha256:` followed by that digest, so writing the same set again names the
+same object with the same bytes. Like every producer write, it lands under `changes/`;
+producers never write the index tree. The set takes effect when a transaction selects it:
 
    * `Transaction::set_synonyms(Some(hash))` selects a stored set, and
      `set_synonyms(None)` stops using one; the commit record carries the choice as
      `synonyms` ([Producers](producers.md)).
    * A replace selects a set the same way; a replace that selects nothing keeps the
      current set.
+   * Every other epoch keeps its parent's set: an epoch whose transactions neither set
+     nor clear the selection carries the parent's `synonyms` hash, and the set's entry in
+     its `objects` table, forward unchanged.
 
 A synonym change follows the same order and validation as a settings change
 ([Settings order](builder.md#settings-order)): it applies from the epoch that applies the
 transaction, and a transaction whose set does not exist or does not parse is rejected
-whole, its settings and operations included. The manifest records the set's hash as
-`synonyms` and lists the set in its `objects`, and the builder copies the set to the
-serving tier the first time an epoch names it. Garbage collection treats a set like any
-other data object: once no retained epoch names it and it is older than `orphanSeconds`,
-it is deleted ([Garbage collection](garbage-collection.md)).
+whole, its settings and operations included. The builder looks for the set in the index
+tree first, where an earlier epoch may already hold it, and then under `changes/`. The
+first epoch that names a set copies it to `indexes/{index}/synonyms/{sha256}.json` on the
+durable tier, then to the serving tier with the epoch's other new objects, before it
+commits; the manifest records the set's hash as `synonyms` and lists the index tree's
+copy in its `objects`.
+
+Each copy has its own lifetime. The index tree's copy is a builder object like any other:
+once no retained epoch names it and it is older than `orphanSeconds`, garbage collection
+deletes it ([data objects](garbage-collection.md#step-3-data-objects)). The producer's
+copy under `changes/` lives as long as the transactions that may still name it: the
+collector deletes it once it is older than `changeRetentionDays` and no commit record
+still stored names it
+([commit records](garbage-collection.md#step-5-commit-records-and-their-parts)). A
+producer that selects a set again after that writes it again with `write_synonyms`,
+which stores the same bytes under the same name.
 
 ## Query-time expansion
 

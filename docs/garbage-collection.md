@@ -5,7 +5,8 @@ Every epoch the [builder](builder.md) commits leaves behind objects that a later
 longer needs: segments a merge replaced, tombstone files a newer delta superseded,
 delete-versions files and state objects that were rewritten, objects a losing or crashed
 builder abandoned, the commit records and parts of transactions that have long since been
-applied, and the parts of transactions that were never committed. Garbage collection is
+applied, synonym sets no transaction still names, and the parts of transactions that were
+never committed. Garbage collection is
 the scheduled job that deletes them.
 
 Deleting is the one dangerous thing in an immutable system. A query worker may still be
@@ -179,6 +180,12 @@ Nothing at or after the cut is deleted, however old it is. That covers every pen
 commit record, since one pending against the newest epoch is in its window; the
 collection record reports the backlog instead: the number of pending commit records and
 the oldest one's age (`backlog`).
+
+**Synonym sets producers stored.** List `changes/{indexId}/synonyms/`. When some set
+there is older than `changeRetentionDays`, read the `synonyms` of every commit record
+this step keeps, and delete each such set that none of them names. A set a stored commit
+record names is kept however old it is, so a replay that re-reads the record still finds
+it; the index tree's copy of a set an epoch names is a data object of step 3.
 
 **Future-dated commit records.** A commit record named more than `skewToleranceSeconds`
 ahead of its own last-modified time (see [the window](builder.md#the-window)) can sort

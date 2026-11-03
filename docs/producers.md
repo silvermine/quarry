@@ -49,10 +49,11 @@ transaction, the index holds everything it said, in the index's own formats.
 
 Keeping the two trees apart has practical consequences:
 
-   * **Permissions split cleanly.** Producers write only `changes/`, and synonym sets
-     under `indexes/{indexId}/synonyms/`, which are named by their content hash and never
-     overwritten ([synonyms](synonyms.md#configuring-an-index)). Builders read
-     `changes/` and write `indexes/`. Query workers read only `indexes/`. A misbehaving
+   * **Permissions split cleanly.** Producers write only `changes/`: transactions, and
+     synonym sets under `changes/{indexId}/synonyms/`, which are named by their content
+     hash and never overwritten ([synonyms](synonyms.md#configuring-an-index)). Builders
+     read `changes/` and write `indexes/`, copying a synonym set into the index tree when
+     an epoch first names it. Query workers read only `indexes/`. A misbehaving
      producer cannot damage a published index. Producers do need read access to two
      folders of the index tree: `indexes/{indexId}/log/`, to read the live manifest's
      schema and settings (such as `lagSeconds` and `skewToleranceSeconds`, which set the
@@ -301,12 +302,14 @@ analysis upgrade, needs no resubmission.
 
 ## Storage format
 
-The library writes each transaction as parts plus one commit record:
+The library writes each transaction as parts plus one commit record, and each synonym set
+it stores beside them:
 
 ```text
 changes/{indexId}/parts/{beginKsuid}/00001.jsonl    written as operations are added; immutable
 changes/{indexId}/parts/{beginKsuid}/00002.jsonl
 changes/{indexId}/commits/{commitKsuid}.json        written once, last, by commit()
+changes/{indexId}/synonyms/{sha256}.json            a synonym set, by write_synonyms
 ```
 
 `{beginKsuid}` is a KSUID minted when the transaction begins, and `{commitKsuid}`, the

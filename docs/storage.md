@@ -53,6 +53,7 @@ The placeholders in keys are:
 | `{nnnn}` | A 4-digit zero-padded decimal sequence number within a segment, from `0000` |
 | `{field}` | A schema field name ([schema](schema.md)) |
 | `{part}` | A part number within a transaction, 5 zero-padded digits from `00001` |
+| `{sha256}` | The lowercase hexadecimal SHA-256 digest of a synonym set's canonical JSON bytes ([synonyms](synonyms.md#configuring-an-index)) |
 
 Every object a builder writes outside a segment is named by a fresh KSUID (a shared
 dictionary's two objects share one fresh folder), and every segment has a fresh KSUID as
@@ -70,9 +71,10 @@ changes/{indexId}/
    parts/{beginKsuid}/
       {part}.jsonl                           transaction parts: upserts and ID deletes, written as they fill
    commits/{commitKsuid}.json                commit records: written once, last, by commit()
+   synonyms/{sha256}.json                    synonym sets producers store, named by their content hash
 indexes/{indexId}/
    log/{epoch}.json                          commit log: epoch N's manifest
-   synonyms/{sha256}.json                    synonym sets, named by their content hash
+   synonyms/{sha256}.json                    synonym sets epochs name, copied from changes/ by builders
    rebuilds/{commitKsuid}/                   stored task outputs of a replace or large transaction
    claims/{epoch}-{attempt}.json             builder claims
    quarantine/{ksuid}-{ksuid}.json           rejection reports: the commit ID, then a fresh KSUID
@@ -116,6 +118,7 @@ each object is specified:
 | Objects | Specified in |
 | --- | --- |
 | Parts, commit records, quarantine reports | [Producers](producers.md) |
+| Synonym sets | [Synonyms](synonyms.md) |
 | Commit log, manifests, claims, state objects | [Builder](builder.md) and [manifest format](formats/manifest.md) |
 | Segment metadata | [Format conventions](formats/README.md#segment-metadata) |
 | Garbage-collection markers | [Garbage collection](garbage-collection.md) |
@@ -132,6 +135,7 @@ each object is specified:
 | --- | --- | --- | --- |
 | `changes/{indexId}/parts/` | Yes | No | Builders, garbage collection |
 | `changes/{indexId}/commits/` | Yes | No | Builders, garbage collection |
+| `changes/{indexId}/synonyms/` | Yes | No | Builders, garbage collection |
 | `indexes/{indexId}/log/` | Yes | No | Builders, query workers, garbage collection, producers |
 | `indexes/{indexId}/claims/` | Yes | No | Builders, garbage collection |
 | `indexes/{indexId}/quarantine/` | Yes | No | Producers and operators |
