@@ -137,16 +137,19 @@ referenced them, no marker lists them, and once they are older than `orphanSecon
 later epoch is committed, they meet every condition.
 
 **Rebuild job folders.** List `indexes/{indexId}/rebuilds/` with delimiter `/`. Each
-rolled-up prefix is one transaction's folder, `rebuilds/{commitKsuid}/`, holding one
-[job folder](builder.md#the-job-folder) per epoch the job was built on. Delete every
-object of a job folder `rebuilds/{commitKsuid}/{epoch}/` when either holds:
+rolled-up prefix is one transaction's folder, `rebuilds/{commitKsuid}/`, or the merges'
+folder, `rebuilds/merge/`, holding one [job folder](builder.md#the-job-folder) per epoch
+a job was built on. Delete every object of a job folder `rebuilds/{commitKsuid}/{epoch}/`
+or `rebuilds/merge/{epoch}/` when either holds:
 
    * **Built on an older epoch:** its epoch is older than the newest. Another epoch
-     committed first, and the job, if its transaction is still pending, continues in the
-     newest epoch's folder.
+     committed first, and the job, if its transaction is still pending or a merge is
+     still due, continues in the newest epoch's folder. A merge job's epoch stops being
+     the newest when the merge commits, or when another epoch commits first.
    * **Transaction handled:** its epoch is the newest, and the transaction is no longer
      pending against it: its commit record is in that epoch's `recent` or
-     `futureDated`, or before its [window](builder.md#the-window).
+     `futureDated`, or before its [window](builder.md#the-window). A merge job built on
+     the newest epoch is always still in progress.
 
 A job folder for an epoch newer than the run's snapshot of the log is never touched. No
 age condition applies, because nothing references a job folder: once the job is applied,

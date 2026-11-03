@@ -508,6 +508,8 @@ One builder invocation builds one index, and may commit several epochs before it
         [in progress](#jobs-in-progress), the builder continues it and starts no merge.
       * **A due merge.** Otherwise, if a merge trigger holds, the next epoch is a merge,
         even when transactions are pending, so sustained writes cannot starve merges.
+        While a merge's stored-task job is in progress, the builder continues it and
+        starts no delta.
       * **Pending transactions.** Otherwise, if transactions are pending, the next epoch
         is a delta: of a batch of them, or, when the first one alone exceeds the epoch
         caps, of that transaction alone (step 5). If no merge is due and nothing is
@@ -522,11 +524,13 @@ One builder invocation builds one index, and may commit several epochs before it
         of the segments' `docCount`).
 
       * **Merge suspension.** When `mergeFailureLimit` or more merge claims, for any
-        epoch, have [failed](#failed-claims) within the last 24 hours, merges are
-        suspended. While they are, deltas proceed, the build records report the stuck
-        merge (`merge.triggered`), and no merge is attempted until those claims age out or
-        an operator runs one. A merge that always fails therefore blocks deltas at most
-        `mergeFailureLimit` times a day.
+        epoch, have [failed](#failed-claims) within the last 24 hours, or when a task of
+        the merge job on epoch N has `mergeFailureLimit`
+        [failed attempts](#attempts-and-rejection), merges are suspended. While they are,
+        deltas proceed, the build records report the stuck merge (`merge.triggered`), and
+        no merge is attempted until those claims age out, the next epoch starts a new
+        merge job, or an operator runs one. A merge whose claims always fail therefore
+        blocks deltas at most `mergeFailureLimit` times a day.
 
    4. **Check the host, then claim.** A host declares which kinds it can run and how much
       time it has left.
@@ -550,8 +554,8 @@ One builder invocation builds one index, and may commit several epochs before it
         unclaimed.
 
       Then claim epoch N + 1, recording the kind (see [claims](#claims)). If the claim
-      fails, exit. A rebuild in the `serial` or `parallel` mode, and a delta of a
-      transaction over the caps, run their stored tasks first and claim only to commit
+      fails, exit. A rebuild or merge in the `serial` or `parallel` mode, and a delta of
+      a transaction over the caps, run their stored tasks first and claim only to commit
       (see [rebuild modes](#rebuild-modes)).
 
    5. **Build the epoch's content.**
@@ -611,7 +615,8 @@ One builder invocation builds one index, and may commit several epochs before it
         the same segment writer as a rebuild, so every impact and statistic is computed
         from scratch. Vector rows are copied, not recomputed: a row's sign signature and
         int8 rescore components depend only on its own vector, so the copy is exact, and
-        only the partitioning is redone.
+        only the partitioning is redone. It runs in the configured
+        [rebuild mode](#rebuild-modes), as a rebuild does.
       * **Delta:** take pending transactions in commit order, always at least one whole
         transaction, adding transactions while the totals of their parts' `operations`
         and `bytes`, from the commit records, stay within `maxOpsPerEpoch` and
@@ -744,9 +749,11 @@ file-system watcher, or a poller) wake builders, and a slow scheduled sweep wake
 index in every mode (see [run modes](run-modes.md)). Parts being written wake nothing.
 Notifications are only hints; a builder always lists the window behind the watermark, so a
 lost notification delays a build and a duplicated one wastes an invocation, but neither
-loses or repeats a transaction. Deltas within the epoch caps fit a function host; a
-deployment runs merges, rebuilds, and transactions over the caps wherever they fit within
-`maxMergeSeconds`, such as a container task the sweep starts.
+loses or repeats a transaction. Deltas within the epoch caps fit a function host. Merges,
+rebuilds, and transactions over the caps run on a host that can hold one for
+`maxMergeSeconds`, such as a container task the sweep starts, or as stored tasks on a
+function host whose coordinator yields between stages (see
+[rebuild modes](#rebuild-modes)).
 
 ### Bounded memory
 
@@ -808,9 +815,9 @@ pass 4   write: collect winning documents in order until they reach max_segment_
 
 A function host limits how long one invocation runs, and a rebuild of a large index takes
 longer than that: each slice of `max_segment_units` units takes about the same time to
-write whatever the index's size, so a rebuild's time grows with its number of slices. A
-replace is how a rebuild is requested, and the builder option `rebuild_mode` picks how its
-rebuild fits the host:
+write whatever the index's size, so a rebuild's time grows with its number of slices, and
+so does a merge's. A replace is how a rebuild is requested, and the builder option
+`rebuild_mode` picks how its rebuild, and every merge, fits the host:
 
 | Mode | How the rebuild runs | Use it when |
 | --- | --- | --- |
@@ -820,22 +827,36 @@ rebuild fits the host:
 
 Every mode builds the same index: the same documents in the same segments, at the same
 ordinals, scored with the same statistics, so a deployment can change modes between
-rebuilds, or in the middle of one.
+rebuilds, or in the middle of one. A merge in any mode writes the segments one pass over
+epoch N's segments would: the same documents in each, and, given the same segment
+identifiers, which are fresh KSUIDs and also seed the vector partitioning, the same
+bytes.
 
 A delta of a transaction over the epoch caps uses the same stored tasks, always as in
 `parallel` mode, and skips the statistics and pairs stages (see
 [bounded memory](#bounded-memory)): its write tasks write delta segments, and its commit
 commits a delta epoch.
 
+A merge uses the same stored tasks without the scan stage, because it takes every live
+document of epoch N and has no version rule to apply. Its statistics tasks, one per
+segment of epoch N, also list each live document's ordinal and units, and the plan cuts
+slices from those lists. Its write tasks write base segments at epoch N's salt, and its
+commit commits a merge epoch, carrying the parent's state object and delete versions. A
+host that cannot merge in one process runs the tasks of a merge in `single` mode as in
+`parallel` mode.
+
 ```text
 scan        one task per 64 parts: list every operation's ID, version, kind, position,
                and units; for a rebuild, one task per segment of epoch N also lists
-               the survivors
+               the survivors; a merge has no scan
 plan        once every scan is stored: pick each document's winning upsert (the version
                rule, then the delete versions), and cut slices where the running unit
-               count reaches max_segment_units, in part and operation order
+               count reaches max_segment_units, in part and operation order; for a
+               merge, once every statistics task is stored, cut every live document,
+               in segment and ordinal order
 statistics  one task per 64 parts, and per segment's survivors: count the range's winning
-               documents (pass 2)
+               documents (pass 2); for a merge, one task per segment of epoch N counts
+               and lists its live documents
 pairs       only with a pair variant: once the summed statistics choose the common words,
                one task per 64 parts, and per segment's survivors, counts the range's
                pair terms (pass 3)
@@ -872,22 +893,25 @@ commit      once every slice is written: claim the epoch and commit it, adopting
    * **Every invocation advances.** An invocation runs at least one task that no other
      runner holds, so a serial rebuild never stalls, as long as one task fits within the
      host's limit; the budget leaves room for the longest task, a slice's write.
-   * **Merges run in one invocation.** A merge still streams in a single invocation; an
-     index too large to merge within a host's limit should be rebuilt instead.
+   * **Merges span invocations too.** A merge's tasks resume across invocations like a
+     rebuild's, so a host with a time limit can merge an index of any size, as long as
+     one slice's write fits within that limit.
 
 #### The job folder
 
 A job's stored outputs live under one folder per transaction and base epoch:
 `indexes/{indexId}/rebuilds/{commitKsuid}/{epoch}/`, where `{commitKsuid}` is the
 transaction's commit ID and `{epoch}` is epoch N, the epoch the job builds on, in the
-12-digit form of the commit log. A job that starts over on a new epoch writes a new
-folder, so no output computed against one epoch is ever read against another. The folder
-holds, durable tier only:
+12-digit form of the commit log. A merge has no transaction, so its job's folder is
+`indexes/{indexId}/rebuilds/merge/{epoch}/`, named by the epoch it merges; `merge` can
+never be a commit ID, so the two never meet. A job that starts over on a new epoch writes
+a new folder, so no output computed against one epoch is ever read against another. The
+folder holds, durable tier only:
 
 ```text
 scan/{nnnnnn}.json           a scan task's operations, or one segment's survivors
 plan.json                    the plan: the winners and the slices
-statistics/{nnnnnn}.json     a statistics task's counts
+statistics/{nnnnnn}.json     a statistics task's counts, and for a merge its live documents
 pair-words.json              the common words chosen from the summed statistics
 pairs/{nnnnnn}.json          a pairs task's counts
 counts.json                  the summed counts the write tasks use
@@ -899,15 +923,16 @@ attempts/{task}/{nnn}.json   one task attempt; {task} is the task's output key l
 Each counting stage (scan, statistics, and pairs) has one task per 64 parts, task *i*
 covering parts 64*i* + 1 to 64*i* + 64 (or to the last part), and, for a rebuild, one
 more per segment of epoch N, numbered after those, for the survivors of the segment at
-that position in epoch N's `segments`. Write task *j* writes slice *j*. `{salt}` is the
-term-key salt in decimal, and `{nnn}` an attempt number, 3 zero-padded digits from `000`.
-Every object is JSON, written once with create with confirmation:
+that position in epoch N's `segments`. A merge has no parts, so its statistics and pairs
+task *i* covers the segment at position *i*. Write task *j* writes slice *j*. `{salt}` is
+the term-key salt in decimal, and `{nnn}` an attempt number, 3 zero-padded digits from
+`000`. Every object is JSON, written once with create with confirmation:
 
 | Output | Contents |
 | --- | --- |
 | Scan | One array per operation in the range, in part and operation order: `[id, version, isUpsert, part, index, units]`, with `version` as a decimal string, `part` and `index` the operation's part number and zero-based line, and `units` the upsert's document plus its children (0 for a delete). A survivor task lists its segment's survivors the same way, as upserts in ordinal order, with `part` the number of parts plus 1 plus the segment's position and `index` the survivor's segment-local ordinal, so survivors sort after every operation, segment by segment |
-| Plan | `documentCount`, the winning documents; `winners`, each part number's winning line indexes, ascending; and `slices`, each with `ordBase` and the `[part, index]` positions `start` (first winner) and `end` (after the last) |
-| Statistics, pairs | The range's corpus counts: document and child counts, each text variant's total length and non-empty units, and each term's document frequency (pair terms only, for pairs) |
+| Plan | `documentCount`, the winning documents; `winners`, each part number's winning line indexes, ascending, empty for a merge, whose every live document wins; and `slices`, each with `ordBase` and the `[part, index]` positions `start` (first winner) and `end` (after the last), a merge's segment at position *i* standing as part *i* + 1 and its documents' ordinals as indexes |
+| Statistics, pairs | The range's corpus counts: document and child counts, each text variant's total length and non-empty units, and each term's document frequency (pair terms only, for pairs); for a merge's statistics, also `live`, each live document of the segment as `[ordinal, units]`, in ordinal order |
 | Pair words | The common words of each pair variant, keyed by field variant, each list sorted |
 | Counts | The sum of every statistics and pairs output, in the same form |
 | Write | `{ "collision": true }` when the slice found a term-key collision at that salt; otherwise `collision` false, `entry`, the segment entry, `keys`, every object key the segment wrote, and `termKeyCollisions` |
@@ -934,9 +959,11 @@ When any task of a job has `mergeFailureLimit` failed attempts, the job is rejec
 next builder to take it claims epoch N + 1, writes a quarantine report with reason
 `build failure`, and commits an `advance` epoch that records the transaction in `recent`,
 as for a replace whose rebuild claims fail (step 3) or a transaction over the caps whose
-attempts fail (step 5). A task that always runs out of memory or time therefore stops
-blocking the index after `mergeFailureLimit` tries, and is reported, instead of freezing
-it.
+attempts fail (step 5). A merge has no transaction to reject: once a task of the merge job
+on epoch N has `mergeFailureLimit` failed attempts, merges are suspended (step 3) and
+deltas proceed; the next epoch they commit starts a new merge job in a new folder. A task
+that always runs out of memory or time therefore stops blocking the index after
+`mergeFailureLimit` tries, and is reported, instead of freezing it.
 
 #### Jobs in progress
 
@@ -947,6 +974,13 @@ transaction is a replace or a transaction over the caps, it lists
 `rebuilds/{commitKsuid}/{epoch}/` with a limit of one key. While the job is in progress,
 the builder starts no delta and no merge; it continues the job, or exits when its host
 cannot run the job's tasks.
+
+A merge job is in progress while its folder for the newest epoch N holds any object and
+merges are not suspended. A builder that finds a merge due lists
+`rebuilds/merge/{epoch}/`, which also tells it whether a task has failed too often. While
+the merge job is in progress, the builder starts no delta, unless a replace is first in
+line, whose rebuild replaces every segment anyway; it continues the job, or exits when its
+host cannot run the job's tasks.
 
 #### Resuming across invocations
 
@@ -1007,7 +1041,11 @@ The policy has three triggers, each a [setting](#settings):
 A merge is just the builder's next epoch: its input is the current epoch's live documents,
 read back from the segments' source rows, instead of transactions, and it claims and
 commits exactly like a delta, so it reuses the builder wholesale, inherits the durability
-order, and never races a delta. It recomputes vector partitions with fresh k-means (see
+order, and never races a delta. It runs in the configured
+[rebuild mode](#rebuild-modes): in one invocation, or as stored tasks that resume across
+invocations and claim the epoch only to commit, so an index too large to merge within one
+function invocation still merges on a function host. Every mode writes the same
+segments. It recomputes vector partitions with fresh k-means (see
 [vectors](formats/vectors.md)), which rebalances them as the corpus drifts, and recomputes
 the statistics, which also removes the approximation that tombstoned documents leave in
 the field-length averages. And it writes a new shared dictionary that covers every
@@ -1174,9 +1212,11 @@ ahead of pending deltas, so deltas would stall. After `mergeFailureLimit` merge 
 fail within 24 hours, merges are suspended: deltas proceed, build records report the stuck
 merge, and no merge is attempted until those claims age out or an operator runs one (step
 3). Deltas are blocked at most `mergeFailureLimit` times a day, each for at most a merge
-lease. Function hosts stop building deltas once the epoch has 2 × `mergeDeltaCount` delta
-segments (back-pressure), so while merges stay suspended, only merge-capable hosts keep
-the index fresh.
+lease. A merge run as stored tasks fails in a task instead, before any claim: once one
+task has `mergeFailureLimit` failed attempts, merges are suspended the same way, until the
+next epoch starts a new merge job. Hosts that cannot merge at all stop building deltas
+once the epoch has 2 × `mergeDeltaCount` delta segments (back-pressure), so while merges
+stay suspended, only merge-capable hosts keep the index fresh.
 
 **Deltas keep a merge waiting.** Function hosts woken by a steady stream of transactions
 claim one delta epoch after another. A merge-capable host that finds a delta claim held

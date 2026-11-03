@@ -108,11 +108,11 @@ the same kind of program.
 
 | Entry point | Local host (`quarry` command-line tool) | Remote host (`quarry-lambda`) |
 | --- | --- | --- |
-| `search` | `quarry serve`, an HTTP development server, and `quarry query`, which runs one query from the command line | A Lambda function behind a function URL or another HTTP front end |
-| `get` | `quarry serve`, and `quarry get <index> <id>…` | The same function as `search` |
-| `build` | `quarry build <index>`, which builds one index once, or `quarry build --watch`, which runs the file-system watcher (or, against remote storage, the poller) plus the sweep and builds every index it is woken for | A Lambda function triggered by commit-record notifications and the scheduled sweep, for deltas within the epoch caps. A replace too long to rebuild in one invocation runs in the `serial` or `parallel` [rebuild mode](builder.md#rebuild-modes) on the same functions: an invocation that returns `inProgress` is started again at once, and the sweep resumes any job left behind; merges, and transactions over the epoch caps, run wherever they fit within `maxMergeSeconds`, such as a container task the sweep starts |
-| `run_rebuild_task` | `quarry build --rebuild-workers <n>`, which runs that many tasks at once | A function that the build function's `run_rebuild_tasks` hook invokes once per task, so a stage's tasks run on many instances at once |
-| `gc` | `quarry gc <index>`, which also sweeps the serving tier | A scheduled Lambda function, one run of which each day also sweeps the serving tier ([data objects](garbage-collection.md#step-3-data-objects)) |
+| `search` | `quarry query`, which runs one query from the command line. **Planned, not built:** `quarry serve`, an HTTP development server | A Lambda function invoked with a [query event](#the-query-host). It does not read a function URL's HTTP event, so any HTTP front end is the deployment's own, and invokes the function |
+| `get` | `quarry get <index> <id>…`. **Planned, not built:** `quarry serve` | The same function as `search` |
+| `build` | `quarry build <index>`, which builds one index once, or `quarry build --watch`, which runs the file-system watcher (or, against remote storage, the poller) plus the sweep and builds every index it is woken for | A Lambda function triggered by commit-record notifications and the scheduled sweep, for deltas within the epoch caps. A replace's rebuild, a merge, and a transaction over the epoch caps, which can take longer than one invocation, run as stored tasks in the `serial` or `parallel` [rebuild mode](builder.md#rebuild-modes) on the same functions: an invocation that returns `inProgress` or fails with [`QuarryYield`](#the-build-host) is started again at once by whatever runs the function, and the sweep resumes any job left behind |
+| `run_rebuild_task` | `quarry build --rebuild-mode parallel --rebuild-workers <n>`, which runs that many tasks at once in child processes | A function that the build function's `run_rebuild_tasks` hook invokes once per task, so a stage's tasks run on many instances at once |
+| `gc` | `quarry gc <index>`, which also sweeps the serving tier | **Planned, not built:** a scheduled Lambda function, one run of which each day also sweeps the serving tier ([data objects](garbage-collection.md#step-3-data-objects)). `quarry-lambda` has no gc host; until it does, a deployment's own program calls `Engine::gc_with` |
 | `rollback` | `quarry rollback <index> <epoch>`, which runs the [rollback](builder.md#rollback) builder job to restore that epoch | An operator-invoked build function call, which must run within `maxDeltaSeconds` |
 
 A rollback that finds the next epoch's claim held, for example by a merge in progress,
@@ -131,26 +131,29 @@ delta of a transaction over the epoch caps has `maxMergeSeconds` (default 3600, 
      claim and the commit after it.
    * **Merges, rebuilds, and transactions over the caps run where they fit.** They can
      take longer than a function allows. A deployment runs them on a host with at least
-     `maxMergeSeconds` available, such as a container task.
+     `maxMergeSeconds` available, such as a container task, or as stored tasks on a
+     function host whose coordinator yields between stages.
 
 **The capability check.** Before a builder claims an epoch, the host declares which kinds
 of build it can run and how much time it has left. If the host cannot run the chosen kind
 within that kind's limit, the builder runs a delta instead when transactions within the
-epoch caps are pending ahead of any replace or transaction over the caps, and otherwise
-exits without claiming. A host that can, such as a container task started by the sweep,
-runs the merge, the rebuild, or the transaction over the caps, and if a delta claim is
-held for the next epoch, it waits for that delta rather than exiting. A host that cannot
-run merges stops building deltas once the epoch has 2 × `mergeDeltaCount` delta
-segments, so deltas cannot pile up without bound while no merge-capable host runs. This
-is step 4 of the [builder loop](builder.md#the-builder-loop). It means a function host
-never claims work it cannot finish, a due merge never blocks deltas on a host that cannot
-run it, and a stream of deltas never starves a merge.
+epoch caps are pending ahead of any replace or transaction over the caps, and no merge
+job is in progress, and otherwise exits without claiming. A host that can, such as a
+container task started by the sweep, runs the merge, the rebuild, or the transaction
+over the caps, and if a delta claim is held for the next epoch, it waits for that delta
+rather than exiting. A host that cannot run merges at all stops building deltas once the
+epoch has 2 × `mergeDeltaCount` delta segments, so deltas cannot pile up without bound
+while no merge-capable host runs. This is step 4 of the
+[builder loop](builder.md#the-builder-loop). It means a function host never claims work
+it cannot finish, a due merge never blocks deltas on a host that cannot run it, and a
+stream of deltas never starves a merge.
 
-A host declares merges apart from the other merge-class work. A merge runs in one
-process, so it needs a host that can hold one for `maxMergeSeconds`; a replace or a
-transaction over the caps runs as stored tasks that resume across invocations, so a
-function host whose coordinator yields between stages can run those but not merges. Such
-a host gets the same back pressure as one that runs no merges at all.
+A host also declares whether it can merge in one process, which needs a host that can
+hold a merge for `maxMergeSeconds`. A function host whose coordinator yields between
+stages cannot, so it runs its merges as stored tasks that resume across invocations, as
+it runs a replace's rebuild or a transaction over the caps, in the `parallel`
+[rebuild mode](builder.md#rebuild-modes) when the builder's mode is `single`. It can
+therefore merge an index of any size, and gets no back pressure.
 
 ## The safety allow list
 
