@@ -39,6 +39,7 @@ sha2 = "0.10"
 thiserror = "1"
 time = { version = "0.3", features = [ "formatting", "parsing", "macros" ] }
 tokio = { version = "1", features = [ "fs", "io-util", "macros", "rt", "rt-multi-thread", "sync", "time" ] }
+unicode-normalization = "0.1.26"
 
 [dev-dependencies]
 tokio = { version = "1", features = [ "full" ] }

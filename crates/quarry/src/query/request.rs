@@ -3,12 +3,12 @@
 
 use std::collections::HashSet;
 
-use base64::Engine as _;
 use indexmap::IndexMap;
 use serde::Deserialize;
 
 use crate::errors::{QuarryError, Result};
 pub use crate::formats::permissions::Claim;
+use crate::producer::format::decode_lenient_base64;
 use crate::schema::index_schema::{list_exact_variants, FieldDefinition, IndexSchema};
 pub use crate::schema::index_schema::{CommonWords, MatchMode, PhraseMode};
 
@@ -270,7 +270,7 @@ fn assert_request_values(request: &SearchRequest) -> Result<()> {
 
 fn decode_vector(base64: &str, dims: u32) -> Result<Vec<f32>> {
    let dims = dims as usize;
-   let bytes = decode_base64(base64);
+   let bytes = decode_lenient_base64(base64);
 
    if bytes.len() != dims * 4 {
       return Err(invalid(format!("query vector must be {dims} float32 values")));
@@ -283,33 +283,6 @@ fn decode_vector(base64: &str, dims: u32) -> Result<Vec<f32>> {
    }
 
    Ok(values)
-}
-
-/// Decode base64 leniently: either alphabet, padding optional, and characters outside the
-/// alphabet skipped rather than rejected.
-fn decode_base64(text: &str) -> Vec<u8> {
-   let cleaned: String = text
-      .chars()
-      .take_while(|character| *character != '=')
-      .filter_map(|character| match character {
-         'A'..='Z' | 'a'..='z' | '0'..='9' | '+' | '/' => Some(character),
-         '-' => Some('+'),
-         '_' => Some('/'),
-         _ => None,
-      })
-      .collect();
-
-   let engine = base64::engine::GeneralPurpose::new(
-      &base64::alphabet::STANDARD,
-      base64::engine::GeneralPurposeConfig::new()
-         .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone)
-         .with_decode_allow_trailing_bits(true),
-   );
-
-   // A lone trailing character carries no whole byte, so it is dropped.
-   let usable = if cleaned.len() % 4 == 1 { &cleaned[..cleaned.len() - 1] } else { &cleaned[..] };
-
-   engine.decode(usable).unwrap_or_default()
 }
 
 /// Parse a date bound as `Date.parse` does for the forms filters use: a `YYYY-MM-DD`
