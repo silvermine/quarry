@@ -1,0 +1,695 @@
+# Query execution
+
+A query worker answers a search by reading a few small blocks of an immutable index from
+storage, scoring and merging what it finds, and returning one page of ranked documents.
+This document specifies everything a worker does between receiving a request and returning
+hits: how it decides which index version to read (the reader protocol), what a request and
+response look like, how documents are fetched by ID, the dependent rounds of reads a query
+makes, how workers cache what they read, and how they guard against slow storage. Lexical
+and vector retrieval, the collector, scoring, fusion, phrase rescoring, recency, pins, and
+final ordering are specified in [Ranking](ranking.md).
+
+Terms such as epoch, manifest, segment, ordinal, and impact are defined in the
+[glossary](glossary.md). The formats a query reads are specified under
+[formats](formats/README.md).
+
+## How a query works
+
+A query worker owns no data. Everything it needs lives in storage as immutable blocks, and
+the worker's memory holds only caches of blocks it has already read. That one fact shapes
+the whole query path.
+
+Because storage sits on the query path, the cost that matters most is not bytes or
+processor time but **dependent rounds**: points where the worker must wait for one read to
+return before it knows what to read next. A read from the serving tier takes a few
+milliseconds; ten reads issued at once also take a few milliseconds; ten reads issued one
+after another take ten times as long. Quarry's formats are therefore laid out so that a
+query needs only a small, fixed number of dependent rounds, and everything inside a round
+is issued in parallel.
+
+A query runs like this:
+
+   1. **Pick the version.** The worker uses the newest epoch it knows about, checking the
+      commit log for a newer one at most once per refresh interval. Every later read in
+      the query comes from that one epoch, so a query never sees half of one version and
+      half of another.
+   2. **Plan, in memory.** The worker already holds the manifest, the term dictionary
+      index and blocks, and the vector partition directory. It turns the query's tokens
+      into term keys, looks up where each posting list lives and how much it could
+      possibly contribute to a score, compiles the caller's permission claims, and ranks
+      the vector partitions by how close they are to the query vector.
+   3. **Round 1.** It fetches, all at once, the short posting lists in full, just the
+      heads of long ones, the data it needs to decide which documents the caller may see,
+      and the nearest vector partitions.
+   4. **Round 2.** It fetches the parts of long posting lists that can still change the
+      result, and the precise vectors of the best vector candidates.
+   5. **Round 3**, only for queries of two or more tokens: it fetches position data for
+      the top candidates to check for phrases and for query words that appear close
+      together.
+   6. **Score and merge.** It ranks the keyword candidates and the vector candidates
+      separately, merges the two lists by rank, adds phrase and recency adjustments,
+      sorts, and then places any pinned results at their ranks.
+   7. **Round 4.** It fetches display data (title, address, and other stored fields) for
+      the one page of results it returns.
+
+On a warm worker, every one of those reads is a cache hit except the vector reads, which
+are never cached, and a query without a vector is pure computation. On a cold worker (a
+new instance with empty caches) the same pipeline runs, plus up to four rounds at the
+start to fetch the commit log listing, the manifest, each segment's metadata (its vector
+directories and other small structures), and the dictionary blocks the query's terms
+need.
+Nothing is ever downloaded wholesale on the query path: a cold worker reads
+exactly the ranges the query needs, and nothing more.
+
+```text
+                     ┌─────────────────────────────────────────────────────┐
+ cold only           │ C1 list log   C2 manifest   C3 segment metadata     │
+                     │                             C4 dictionary blocks    │
+                     └─────────────────────────────────────────────────────┘
+ CPU                   plan terms, compile claims, rank partitions
+                     ┌──────────────────────────┐ ┌────────────────────────┐
+ round 1             │ short lists, list heads, │ │ probed binary ranges   │
+                     │ visibility data          │ │ and their row map      │
+                     └──────────────────────────┘ └────────────────────────┘
+ CPU                   accumulate impacts, set θ,  Hamming scan
+                     ┌──────────────────────────┐ ┌────────────────────────┐
+ round 2             │ blocks that can matter   │ │ int8 rescore rows      │
+                     └──────────────────────────┘ └────────────────────────┘
+ CPU                   collect, check eligibility, rescore, fuse
+                     ┌─────────────────────────────────────────────────────┐
+ round 3 (phrases)   │ position groups for the rescore window              │
+                     └─────────────────────────────────────────────────────┘
+ CPU                   phrase bonus, recency, final order, pins
+                     ┌─────────────────────────────────────────────────────┐
+ round 4             │ document store rows for the returned page           │
+                     └─────────────────────────────────────────────────────┘
+```
+
+*Figure 1. One query, round by round. Boxes side by side are fetched in parallel; on a
+warm worker every box except the vector reads is a cache hit and costs nothing.*
+
+## Serving model
+
+Quarry's query side is two library entry points: `search(indexId, request)`, which returns
+hits and a query record ([Observability](observability.md)), and
+`get(index, ids, epoch, claims)`, which returns documents by ID ([get by ID](#get-by-id)).
+
+Search and get are a **trusted internal library API**. The program that calls them
+authenticates its own callers and derives each call's `claims` and `pins` itself; the
+engine takes both as given. An HTTP or other network API for outside callers is a
+separate layer, which does that authentication before it calls the library.
+
+Hosts wrap the entry points: locally,
+`quarry serve` (an HTTP development server) and `quarry query` (one query from the command
+line); remotely, the Lambda search host in `@silvermine/quarry/lambda`, behind a function
+URL or another HTTP front end. [Run modes](run-modes.md) describes the hosts.
+
+Because no worker owns any data, there is nothing to balance, pin, or warm by hand:
+
+   * **Any worker can answer any query for any index.** The platform routes requests
+     however it likes. There is no shard placement, no routing table, and no replica to
+     keep in sync.
+   * **A new worker is useful immediately.** Its first query reads more blocks than a warm
+     worker's would, and is slower, but it is never wrong. A burst of traffic that starts
+     many workers at once causes no "cold storm", because none of them has to load or copy
+     an index before answering.
+   * **Losing a worker loses nothing.** Replacing workers mid-burst is just new workers
+     making the same reads.
+   * **Idle costs nothing.** When traffic stops, workers disappear. Only storage is
+     billed.
+   * **Caches change speed, never capability.** A warm worker is faster than a cold one,
+     but both return the same results for the same request against the same epoch.
+   * **Regional failover is traffic arriving elsewhere.** Each region runs its own
+     complete copy of the pipeline and the block store; a region's workers never depend on
+     another region.
+
+The compute substrate is a deployment decision, not an architectural commitment. The
+engine binds to the `BlobStore` interface ([Storage](storage.md)), not to a platform, so
+the same library runs in pay-per-request functions, in containers, or on a laptop.
+Pay-per-request functions fit spiky traffic that often falls to zero; container or
+always-on platforms become cheaper per unit of compute when traffic is high and steady.
+
+The one platform-shaped behavior in the query path is the cold path described below.
+Query workers are stateless and each one serves every index, so a worker can never count
+on any index being cached. A totally cold query therefore reads only what it needs from
+object storage, by ranged reads, which bounds the slowest first-query experience without
+reserving warm capacity anywhere.
+
+## Caches, cold workers, and warm workers
+
+### The caches
+
+Each worker keeps two in-process caches, and may keep a third on local disk. All are pure
+accelerators: correctness never depends on any of them, and a worker that loses them
+answers every query correctly, only more slowly.
+
+   * **The raw-block cache** is a byte-budgeted least-recently-used (LRU) map from a
+     block's identity (object key and byte range) to its bytes, sized to roughly half the
+     worker's memory.
+   * **The parsed-object cache** holds the decoded form of blocks that need decoding, such
+     as decompressed document store row groups and parsed string tables, so a worker does
+     not re-decompress or re-parse the same data on every query. The rule is general: for
+     immutable data, cache the most-processed form you will reuse.
+   * **The disk cache**, when configured, keeps small reads in local files, so a worker's
+     later queries skip those reads even after they leave memory
+     ([the disk cache](#the-disk-cache)).
+
+No cache needs invalidation. Every block is immutable and lives in an immutable
+segment whose identifier is part of its key ([Storage](storage.md)), so a cached copy of a
+block is correct forever. The only thing that changes over time is which epoch is newest,
+and that decision never comes from a cache of blocks: it comes from the commit log, under
+the reader protocol below.
+
+A worker that serves several large indexes evicts by least-recent use across all of them,
+unless it keeps its memory for the indexes it serves most
+([hot indexes](#memory-for-the-most-queried-indexes)). The cost of thrashing is latency,
+never correctness.
+
+```text
+block request
+   │
+   ▼
+parsed-object cache ──hit──────────────────────────────► use the parsed object
+   │ miss
+   ▼
+raw-block cache ──hit──────────────────────► parse, cache the parsed form ──► use it
+   │ miss                                          ▲
+   ▼                                               │
+ranged read from the serving tier ──ok──► insert bytes into the raw-block cache
+   │ error or timeout                              ▲
+   ▼                                               │
+ranged read from the durable tier ──ok─────────────┘
+```
+
+*Figure 2. The block read path. When a disk cache is configured, each tier's reads pass
+through it first. Every cache is keyed by immutable names, so none ever needs
+invalidating.*
+
+### The disk cache
+
+Memory is the scarcest thing a worker has: one worker serves every index, and its memory
+cannot hold them all. A function host usually also gives each instance some ephemeral
+local storage, which outlives a single request and costs little. The disk cache puts it to
+use. A deployment configures it with `diskCache` in the engine's options: `directory`, the
+folder to keep files in, such as the host's ephemeral storage; `maxBytes`, the most bytes
+it keeps; and `maxObjectBytes`, the largest read it keeps (4 MiB by default).
+
+   * **It keeps small reads.** A whole read, or a ranged read, of at most `maxObjectBytes`
+     is kept as a file named by the SHA-256 hash of its key and byte range, and a later
+     read of the same key and range is served from that file. Larger reads pass through,
+     so a vector matrix range or a large posting block never fills the disk.
+   * **It never delays a request.** The copy to disk starts after the read returns, so a
+     request never waits on it, and a failed copy only loses that entry.
+   * **It passes the rest through.** Listings, existence checks, and writes always go to
+     the store.
+   * **It evicts by least-recent use.** When the files pass `maxBytes`, the least recently
+     used are removed until they fit in 90% of it, so eviction is rare.
+   * **It survives the instance's next invocation.** On start it indexes the files a
+     previous invocation on the same host left behind, so a reused instance starts warm.
+
+The engine gives each tier its own folder, `{directory}/serving` and
+`{directory}/durable`. Caching reads this way is safe because every object a query reads
+is immutable ([Storage](storage.md)): a kept read is correct forever. The commit log
+listing, the only thing that changes, is a listing, which the cache never keeps.
+
+### Memory for the most queried indexes
+
+Least-recent use alone suits a worker whose queries spread evenly over its indexes. When
+one worker serves many indexes (an index per language, say) and traffic is uneven, a burst
+of queries for a rarely searched index evicts the data of a popular one, and the popular
+index's next queries pay cold reads again.
+
+`hotIndexes` in the engine's options sets how many indexes keep memory. The engine keeps
+an exponentially decayed count of queries per index, whose weight halves every 10
+minutes, so it follows recent traffic. The in-process cache keeps a newly loaded object
+only when its key belongs to one of the `hotIndexes` most queried indexes; keys outside
+`indexes/` are always kept. Objects of other indexes are used for the query that loaded
+them but not kept in memory; the disk cache, when configured, still keeps them, so those
+indexes' queries stay fast without displacing the popular ones. Without `hotIndexes`,
+every index shares the in-process cache by least-recent use.
+
+### What a worker keeps warm
+
+The structures a query touches for every request are small and stay cached on a busy
+worker: the manifest, each segment's [metadata](formats/README.md#segment-metadata) (the
+child map, permission index and string table, row group offsets, and partition
+directories, plus a delta segment's dictionary index), the epoch's shared dictionary
+index, the dictionary blocks for common terms, the tombstone bitmaps,
+and the filter columns.
+Posting lists are cached as they are read. Vector data is not: every vector query reads
+its probed signature ranges, their row map entries, and its rescore rows by ranged reads,
+and no worker ever loads a whole matrix or row map.
+
+A worker also keeps the visibility bitset it computed for each claim set it has served,
+keyed by the segment's permission index and the request's claims, compared as sets. A
+document's visibility depends on nothing else, so a later request with the same claims
+on the same segment reads no permission groups. A worker keeps bitsets for at most 16
+claim sets per segment, one bit per document each. Nothing relies on that reuse: a query
+that finds no bitset computes its own from the groups its claims name
+([Permissions](formats/permissions.md#computing-visibility)).
+
+### The cold path
+
+A cold worker runs the same algorithm as a warm one. It reads only what the query needs,
+by ranged reads, and never downloads a whole structure before answering:
+
+   * It lists the commit log (round C1), reads the newest manifest (C2), reads each
+     segment's [metadata](formats/README.md#segment-metadata) and the epoch's
+     [shared dictionary](formats/lexical.md#shared-dictionary-bssd) index (C3), and then
+     reads the dictionary blocks for the query's term keys (C4). A key takes one
+     ranged read of one shared block for all the base segments together, plus one block
+     read in each delta segment. The metadata is one read per segment, and it carries the
+     partition directories, the child map, the permission index and string table, the row
+     group offsets, and a delta segment's dictionary index, so no later round reads any
+     of them.
+   * In round 1 it reads only the permission groups the claims name
+     ([Permissions](formats/permissions.md#computing-visibility)), with the filter columns
+     and tombstones it needs.
+   * In round 1 and round 2 it reads exactly the posting ranges and vector ranges the
+     algorithms in [Ranking](ranking.md) select. The row map entries of the probed rows
+     are read with the probed signature ranges, never the whole row map. Vector reads are
+     coalesced: probed ranges of the binary signature matrix that lie at most 64 KiB
+     apart are merged into one read, as are probed row map ranges at most 8 KiB apart and
+     int8 rescore rows at most 32 KiB apart. Each gap balances two costs. Every byte a
+     read returns shares the worker's one network link, so an unneeded kilobyte delays
+     every other transfer. Every request costs the worker processor time to sign, send,
+     and receive, and a function host's processor is slow enough that a cold query's
+     hundreds of requests are a large part of its time. Rescore rows are scattered and
+     each is large, so merging them saves many requests for bytes the link carries
+     quickly; row map entries are small, so a narrow gap already merges most of them.
+     The binary matrix keeps a wide gap because probed partitions are long runs of rows,
+     so its gaps are few. Each request also has a price, which the merging lowers.
+   * It never loads a whole vector matrix or row map, on the query path or in the
+     background.
+
+Coalescing changes which reads happen, never what a query returns: a cold worker and a
+warm worker produce identical results for the same request against the same epoch
+([Ranking](ranking.md#determinism-and-exactness)).
+
+### Picking up a new epoch
+
+When the reader protocol finds a newer epoch, the worker fetches that epoch's manifest and
+nothing else up front. Most of a new epoch's segments are segments the worker has already
+cached (an epoch that adds a delta segment still references the existing base), so the
+next queries read only the new delta's blocks and the new tombstone files. A new epoch
+never causes a re-download of the base.
+
+## Reader protocol
+
+### The idea
+
+An index's versions are the entries of its commit log,
+`indexes/{indexId}/log/{epoch}.json`, and the newest entry is the live epoch
+([Builder](builder.md)). There is no mutable "current version" pointer. A worker learns
+about new epochs by listing the log after the entry it already has. Listing on every query
+would add a durable-tier round trip to every query, so a worker lists at most once per
+refresh interval and otherwise trusts what it last saw.
+
+That gives Quarry its whole consistency model: a worker's view of an index is at most one
+refresh interval stale, and within one query the view is perfectly consistent, because the
+query reads one epoch's manifest and nothing else. A worker that cannot reach the log
+keeps serving its last epoch only for a bounded time, which keeps this safe when storage
+misbehaves. **Planned, not built:** a second guard, in which a worker that finds a block
+missing (because garbage collection removed an old epoch) moves to the newest epoch and
+tries again.
+
+### Rules
+
+`refreshSeconds` is the index's refresh interval, read from the cached manifest's
+`settings` (default 60, allowed 1–900; [Builder](builder.md) lists every setting). For
+each index, a worker caches the newest epoch it has seen, that epoch's manifest, and the
+time it last confirmed that epoch was newest.
+
+   1. **Choose the epoch.** If the cached epoch was confirmed less than `refreshSeconds`
+      ago, use it. Otherwise, list `log/` on the durable tier, starting after the cached
+      epoch's key (from the beginning of `log/` when no epoch is cached), and take the
+      newest entry. Each list request has its own 2-second timeout, and the worker reads
+      at most two pages: the first, and one continuation from its `nextStartAfter`
+      ([Storage](storage.md)). If the listing returns nothing after the cached epoch, the
+      cached epoch is still the newest; either way, record the confirmation time.
+   2. **If the listing fails** (an error, a request's 2-second timeout, or a second page
+      that is still truncated), keep serving the cached epoch and retry the listing on the
+      next query. A worker may do this for at most 15 minutes past the cached epoch's
+      refresh time, that is, until 15 minutes after the moment the listing first became
+      due. After that, it fails the index's queries rather than serve an epoch that
+      garbage collection may already have deleted. A worker with no cached epoch has
+      nothing to fall back on and fails the query.
+   3. **Get the manifest.** If the chosen epoch's manifest is not cached, get
+      `log/{epoch}.json` from the durable tier. Manifests never change, so a cached
+      manifest is valid for as long as its log entry exists.
+   4. **Pin the epoch for the query.** Resolve every later read in the query through that
+      one manifest. A query never mixes epochs.
+   5. **Recover from a missing block.** **Planned, not built:** this step. Today a block
+      read that returns NotFound from both tiers fails the query with NotFound, and the
+      engine neither re-lists nor retries. As designed, if a block read in an unpinned
+      query returns NotFound, the epoch has been collected underneath the worker. The
+      worker re-lists the log (as in step 1, ignoring the refresh interval) and retries
+      the whole query once on the newest epoch. If the retry also fails, the query fails.
+
+An empty log means the index does not exist; the query fails with an index-not-found
+error.
+
+Listings stay short because garbage collection keeps the log short. The retention set,
+the log entries garbage collection keeps, is capped at the newest 1,000 entries, one
+listing page, in addition to the `rollbackSeconds` limit
+([Garbage collection](garbage-collection.md)). A cold worker's listing from the beginning
+of `log/` therefore fits in one page plus the entries committed since the last collection,
+and a warm worker's listing, which starts after its cached epoch, usually returns a
+handful of entries. A busy index trades rollback horizon for these cheap listings: once
+1,000 newer entries exist, an epoch leaves the retention set even if it is younger than
+`rollbackSeconds`.
+
+The 15-minute limit is what the retention and garbage-collection settings are built
+around. A superseded epoch stays restorable for `rollbackSeconds` (within the 1,000-entry
+cap), whose floor is `refreshSeconds` + 960 seconds, and garbage collection's grace period
+before deleting the objects of a removed epoch is `maxMergeSeconds` + `refreshSeconds` +
+960 seconds ([Garbage collection](garbage-collection.md)). The grace period covers a
+worker that is one refresh interval plus the 15-minute stale limit behind, with a minute
+of margin, however the epoch left the retention set, so a worker serving a stale epoch
+within the limit never finds that epoch's objects deleted under it.
+
+### Pinned epochs
+
+A request may pin an epoch by number (the request's `epoch`, below), so that a caller
+paging through results across several requests sees one consistent version. A pinned epoch
+is honored while its log entry, `log/{epoch}.json`, exists. Garbage collection deletes the
+entry in its first run after the epoch leaves the retention set
+([Garbage collection](garbage-collection.md)).
+
+A pinned request skips step 1's listing and uses its epoch's cached manifest, or else
+reads `log/{epoch}.json`. A missing entry fails the request with NotFound, the same error
+as a missing index, and so does a block read of collected objects.
+
+**Planned, not built:** the `head` check and HTTP 410 below. The engine makes no `head`
+request for a pinned epoch and has no distinct error for one that is gone. As designed:
+
+   * A worker checks that a pinned epoch's log entry still exists with a metadata request
+     (`head`) on `log/{epoch}.json`, at most once per refresh interval per pinned epoch. A
+     pinned request skips step 1's listing entirely.
+   * If the log entry no longer exists, the request gets HTTP 410 Gone.
+   * If the entry exists but any block read in the query returns NotFound, the request
+     also gets HTTP 410 Gone. That can happen only when garbage collection removed the
+     epoch after the worker's last check. A pinned query is never silently retried on a
+     different epoch.
+
+A caller that receives 410 starts its paging over without a pin, or with the epoch
+reported in a fresh response.
+
+### Errors
+
+The reader protocol and request validation produce these failures. The library reports
+them as `QuarryError` values: `InvalidRequest` for an invalid request, `NotFound` for a
+missing index, entry, or block, and `Other` for a failed listing. The HTTP status is the
+mapping for an HTTP host to use. **Planned, not built:** an HTTP host. The [Lambda query
+host](run-modes.md#the-query-host) reports any of these as a function failure with the
+error type `QuarryError`.
+
+| Condition | HTTP status |
+| --- | --- |
+| The request is invalid (see the request rules below) | 400 Bad Request |
+| The index's log is empty | 404 Not Found |
+| A pinned epoch's log entry is gone, or a pinned query's block read returned NotFound | **Planned, not built:** 410 Gone. Today this is the same `NotFound` as a missing index, which an HTTP host would map to 404 |
+| The log could not be listed and no epoch is usable (none cached, or the 15-minute limit passed) | 503 Service Unavailable |
+| An unpinned query failed again after its one retry on the newest epoch | **Planned, not built:** 503 Service Unavailable. Today there is no retry, and a missing block fails the query with `NotFound` |
+
+These statuses are the recommended mapping. **Planned, not built:** 410 as a status that
+callers can rely on.
+
+## Request
+
+A request names one index and carries the query in the form the engine needs. The engine
+never analyzes text or computes embeddings: the program that calls `search` analyzes the
+query's text into tokens (the same way producers analyzed the documents) and embeds it
+into a vector first ([Producers](producers.md)).
+
+```jsonc
+{
+   "index": "articles",
+   "epoch": null,                                   // or an epoch number, to pin one
+   "tokens": { "exact": [ "solar", "panels" ], "loose": [ "solar", "panel" ] },
+   "fields": [ "title", "content" ],
+   "boosts": { "title.exact": 5.0 },
+   "vector": { "field": "chunkVector", "f32": "<base64 of 1,024 little-endian float32 values>" },
+   "filters": [ { "field": "site", "anyOf": [ "web" ] }, { "field": "publicationDate", "gte": "2020-01-01" } ],
+   "claims": [ { "type": "role", "value": "member", "attributes": { "region": "r1" } } ],
+   "phrase": { "enabled": true, "window": 100, "weight": 0.032, "mode": "proximity" },
+   "match": "loose",
+   "fusion": { "rrfK": 60, "lexicalWeight": 1.0, "vectorWeight": 1.0 },
+   "vectorScanTarget": 48000,
+   "pins": [ { "id": "doc-777", "rank": 1 } ],
+   "k": 10,
+   "from": 0,
+   "depth": 100
+}
+```
+
+| Field | Meaning | Default |
+| --- | --- | --- |
+| `index` | The index identifier, `[a-z0-9-]{1,64}` | Required |
+| `epoch` | An epoch number to pin, or `null` for the newest epoch | `null` |
+| `tokens` | Query tokens keyed by variant name. Each variant's tokens apply to every searched field that declares that variant, in order (order matters for phrases). A pair variant takes no tokens of its own: its pair tokens come from its source variant's ([Ranking](ranking.md#pair-terms)) | No lexical retrieval |
+| `fields` | The text fields to search | Every `text` field in the schema |
+| `boosts` | Weights keyed by field variant (`{field}.{variant}`); a boost replaces that variant's schema weight for this query | The schema's weights |
+| `vector` | `field`, a vector field in the schema, and `f32`, base64 of exactly that field's `dims` little-endian float32 values | No vector retrieval |
+| `filters` | Conditions every returned document must meet, combined with AND | None |
+| `claims` | The caller's permission claims ([Permissions](formats/permissions.md)) | None |
+| `phrase.enabled` | Whether to run the phrase rescore | `true` |
+| `phrase.window` | How many top fused candidates the phrase rescore examines | `queryDefaults.rescoreWindow` |
+| `phrase.weight` | The largest phrase bonus: in `adjacent` mode, the bonus for a document in which every adjacent query pair occurs as a phrase | `queryDefaults.phraseWeight` |
+| `phrase.mode` | `adjacent` rewards query neighbors that appear as neighbors in the typed order; `proximity` rewards every pair of query tokens by how close together it appears, in either order ([Ranking](ranking.md#phrase-rescore)) | `queryDefaults.phraseMode` |
+| `synonyms.enabled` | Whether the epoch's [synonym set](synonyms.md) adds alternatives for the request's tokens | `true` |
+| `synonyms.weight` | The multiplier on a synonym term's weight, from 0 to 1 ([Synonyms](synonyms.md#scoring)) | `queryDefaults.synonymWeight` |
+| `commonWords` | `score` scores every term; `pairs` leaves the most common words that the query's pair terms cover to those pairs ([Ranking](ranking.md#leaving-common-words-to-their-pairs)) | `queryDefaults.commonWords` |
+| `commonWordsShare` | In `pairs` mode, the share of a segment's units above which a covered word is left out, from 0 to 1 | `queryDefaults.commonWordsShare` |
+| `match` | `loose` ranks by score alone; `exactFirst` puts documents holding every typed word, in an `exact` variant, ahead of the rest; `exact` searches only `exact` variants, ignoring the vector ([Ranking](ranking.md#exact-matching)) | `queryDefaults.match` |
+| `fusion.rrfK` | The reciprocal rank fusion constant | `queryDefaults.rrfK` |
+| `fusion.lexicalWeight`, `fusion.vectorWeight` | Per-list multipliers in fusion | 1.0 each |
+| `vectorScanTarget` | The minimum number of vector rows to scan, the recall and latency dial | `queryDefaults.vectorScanTarget` |
+| `pins` | Curated documents to place at fixed ranks: `id` and 1-based `rank` | None |
+| `k` | Hits to return | `queryDefaults.k` |
+| `from` | Hits to skip, for paging | 0 |
+| `depth` | How many documents each retrieval list keeps; see [depth](#depth) | max(100, `from` + `k`) |
+
+Every omitted knob takes its value from the schema's `queryDefaults`
+([Schema](schema.md)). The stock defaults are `k` 10, `rescoreWindow` 100, `rrfK` 60,
+`vectorScanTarget` 48,000, `phraseWeight` 0.032, and `phraseMode` `proximity`.
+
+**Request rules.** A request that breaks any of these rules is rejected as invalid; the
+engine never clamps or ignores an out-of-range value.
+
+   * `k` is an integer of at least 1, `from` an integer of at least 0, and `from + k` may
+     not exceed 1,000.
+   * `depth` is an integer of at least `from + k` and at most 1,000.
+   * A request needs `tokens`, `vector`, or both. With only one, the other list is empty
+     and fusion ranks by that list alone.
+   * Every field in `fields`, `boosts`, `vector`, and `filters` must exist in the schema
+     with a suitable kind; a vector's length must match the field's `dims`. Every field in
+     `filters` must be declared `fast: true`.
+   * **Ranges.** Every boost is finite and greater than 0. `fusion.rrfK`,
+     `fusion.lexicalWeight`, `fusion.vectorWeight`, and `phrase.weight` are finite and at
+     least 0. `phrase.window` is an integer from 1 to 1,000. `phrase.mode` is `adjacent`
+     or `proximity`. `vectorScanTarget` is an integer of at least 0. Every component of
+     the query vector is finite (not NaN or ±∞).
+   * **Exact modes.** A `match` of `exactFirst` or `exact` needs tokens for at least one
+     variant the schema declares `exact`.
+   * Within one variant, the scoring plan uses each distinct token once; repeated tokens
+     still count in the `adjacent` phrase check, which uses the token sequence as given.
+     Pair terms and the `proximity` phrase check use distinct tokens.
+   * **Filters.** A `keyword` field takes `anyOf`, an array of strings; a document passes
+     when any of its values is in the array. A `date` or `number` field takes any of `gt`,
+     `gte`, `lt`, and `lte`; dates are ISO 8601 as in upsert operations
+     ([Producers](producers.md)). A document with no value for a filtered field fails that
+     filter.
+   * **Claims are trusted input.** The API layer derives them from the caller's verified
+     credentials, never from request parameters an end user controls. A claim has a
+     `type`, a `value`, and `attributes` mapping attribute names to strings
+     ([Permissions](formats/permissions.md)).
+   * **Pins come from the API layer.** It supplies them from its own curation data, never
+     from end-user input. Each pin's `rank` is an integer from 1 to 1,000, and a request
+     names each pinned `id` at most once; pins may share a rank
+     ([Ranking](ranking.md#final-order-pins-and-paging)).
+
+### Depth
+
+The **depth** of a query is how many documents each retrieval list keeps. The lexical
+skipping threshold is measured at that depth, the vector oversample is up to 8 × `depth`
+rows, and only the first `depth` documents of each list are fused ([Ranking](ranking.md)).
+A request may set `depth`; by default it is max(100, `from` + `k`). The response echoes
+the depth the query used.
+
+Results are stable across pages only for the same epoch, the same knobs, and the same
+depth. With the default, page 2 of a query is computed from the same candidate lists as
+page 1 whenever both fit within 100 results, but a page that reaches past rank 100 raises
+the default depth and can reorder earlier ranks. A caller that pages therefore sends one
+explicit `depth`, at least the `from` + `k` of the deepest page it will fetch, on every
+page, along with the pinned epoch.
+
+## Response
+
+```json
+{
+   "index": "articles",
+   "epoch": 42,
+   "depth": 100,
+   "hits": [
+      {
+         "rank": 1,
+         "id": "doc-48112",
+         "score": 0.0325,
+         "lexical": { "rank": 1, "score": 6.84 },
+         "vector": { "rank": 2, "score": 0.812 },
+         "bestChild": { "key": "p12", "anchor": "#p12" },
+         "stored": { "title": "Solar Panels on Every Roof", "url": "https://example.org/doc-48112" }
+      }
+   ],
+   "candidates": 2417,
+   "reads": { "requests": 3, "bytes": 412331, "cacheHits": 41 },
+   "timingsMs": { "total": 38, "lexical": 9, "vector": 27, "docstore": 2 }
+}
+```
+
+The values above are illustrative.
+
+| Field | Meaning |
+| --- | --- |
+| `epoch` | The epoch the query read; a caller pins it to page consistently |
+| `depth` | The depth the query used, the request's or the default; a caller keeps it constant to page consistently |
+| `hits[].rank` | The hit's absolute 1-based rank, counting `from`: the first hit of a request with `from` 20 has rank 21 |
+| `hits[].id` | The document's ID |
+| `hits[].score` | The final score: fused, plus any phrase bonus, times any recency factor |
+| `hits[].lexical`, `hits[].vector` | The document's rank and score in each retrieval list; omitted for a list the document is not in |
+| `hits[].bestChild` | The child that best matched (`key` and `anchor` from the document store), for deep-linking; omitted when the match was on the document itself |
+| `hits[].stored` | The schema's `stored` fields from the document store |
+| `candidates` | Distinct eligible documents across both retrieval lists before paging |
+| `reads` | Storage requests, bytes, and cache hits for this query; the query record has the per-round breakdown |
+| `timingsMs` | Wall time in total and per phase |
+
+Because ranks are absolute, a caller that searches several indexes can merge their results
+by rank. A pinned document's `score` is its organic score, or 0 if it was not among the
+candidates; its `rank` is the pinned rank.
+
+## Get by ID
+
+`get(index, ids, epoch: Option<u64>, claims)` fetches documents by ID. For each ID that is
+eligible in the epoch, it returns the document's stored fields (the schema's `stored`
+fields, as a search hit's `stored` holds them) and its version; it omits every other ID.
+The result names the epoch it read. An ID is eligible when the document:
+
+   * exists in the epoch;
+   * is not tombstoned; and
+   * is visible to `claims`, by the same [permission predicate](formats/permissions.md)
+     a search applies.
+
+An ID that fails any of these is simply absent, so a caller cannot tell a document it may
+not see from one that does not exist. `epoch` pins an epoch as a search request's
+`epoch` does, and `None` reads the newest; a get follows the
+[reader protocol](#reader-protocol), including its [errors](#errors), exactly as a search
+does. Like search, get is part of the trusted query API: its `claims` come from the
+calling program ([serving model](#serving-model)).
+
+A get reads what a search reads for its pins and its page: the document ID map entries
+for the IDs, their segments' tombstones, and the permission groups the claims name, in one
+round, then the document store row groups that hold the eligible documents, in a second.
+A cold worker first runs rounds C1 to C3; a get needs no dictionary blocks.
+
+## Rounds
+
+A query runs in dependent rounds. Everything inside a round runs in parallel, and a round
+with nothing to fetch costs nothing.
+
+| Round | Fetches | Only when |
+| --- | --- | --- |
+| C1 | Commit log listing (durable tier) | The cached epoch was confirmed longer ago than the refresh interval |
+| C2 | Manifest (durable tier) | The epoch's manifest is not cached |
+| C3 | Each segment's metadata (`meta.bin`: partition directories, child map, permission index and string table, row group offsets, and a delta's dictionary index), the shared dictionary index, and the synonym set | Not cached |
+| C4 | The dictionary blocks for the query's term keys: one shared block per key, plus one block per key in each delta segment | Not cached |
+| 1 | Posting lists of up to 32 KiB in full, and heads of longer lists (every list in full when the query does no skipping); visibility data (the permission groups the claims name, filter columns, and tombstones); document ID map entries for pins; probed partition ranges of the binary signature matrix and their row map entries | Not cached |
+| 2 | Blocks of blocked lists that can still matter (none when the query does no skipping); int8 rows of vector candidates | Not cached |
+| 2B | Child-unit blocks still unread for candidates that can reach θ | The breadth-bonus cap is greater than 0 and round 2 pruned such blocks |
+| E | Posting blocks of each exact token that can hold a candidate's units, when not already fetched | `match` is `exactFirst` or `exact` |
+| 3 | Position groups (and their posting blocks, when not already fetched) for candidates in the phrase window; for a child-unit field, the group holding the best child, or every group whose block intersects the child range of a document with no best child | Phrase rescore is on and some positions-enabled variant has two or more query tokens (two or more distinct ones in `proximity` mode) |
+| 4 | Document store row groups for the returned page, one ranged read of `doc/rows.bin` each | Not cached |
+
+The request's depth sets how much rounds 1 and 2 fetch: θ is the depth-th best score, so a
+deeper query prunes fewer blocks, and the vector oversample, and with it the int8 rows
+fetched in round 2, is up to 8 × `depth` rows. A query does no skipping when its plan has
+more than 4,000 terms; it then reads every posting list whole in round 1, and round 2
+fetches only vector rows ([Ranking](ranking.md#rounds-1-and-2)).
+
+The final order breaks its last ties by document ID
+([Ranking](ranking.md#final-order-pins-and-paging)), which comes from the document store.
+Only tied runs (candidates equal on everything before the ID) that start within the
+returned ranks need their IDs, plus the one tied run, if any, that straddles the edge of
+the phrase window: it decides which candidates the window holds, while runs inside the
+window are reordered after phrase scoring anyway. Rank fusion produces many exact ties,
+so this keeps a hybrid query from reading a row group for nearly every candidate in the
+window. Every such run's IDs load together, in one round, never run by run.
+
+A warm worker with everything cached runs zero rounds for a query without a vector; a
+vector query still reads its vector ranges in rounds 1 and 2. A cold worker runs at most
+eight: four to establish the epoch, its directories, and the dictionary blocks, and four
+for the query itself; a
+breadth bonus can add round 2B, and an exact match mode adds round E. All of a round's
+reads go to the serving tier except C1 and C2, which go to the durable tier, where the
+commit log lives.
+
+Rounds are a budget an implementation is held to. The testing helpers record each read
+with the round it belongs to, so a read-budget test can assert dependent rounds, requests,
+and bytes for a cold query and, for a query without a vector, zero reads for its warm
+repeat ([Testing](testing.md)).
+
+## Reading from storage
+
+### Tier fallback and retries
+
+Every block read goes to the serving tier first. If the serving tier returns an error or
+times out, the worker reads the same key and range from the durable tier, which holds a
+copy of every segment and tombstone object ([Architecture](architecture.md)). The query is
+slower, not wrong. Ordinary retries with backoff apply to transient errors on either tier.
+
+NotFound is not a transient error. On the serving tier it falls back to the durable tier
+like any other failure, because the object may be missing only from the mirror; NotFound
+from the durable tier means the object is gone, and the query fails with NotFound.
+**Planned, not built:** the reader protocol's [missing-block rule](#rules) in that case.
+
+### Every read is idempotent
+
+A block read asks for bytes of an object that never changes, under a name that is never
+reused. Reading it twice, from either tier, at any time while it exists, returns the same
+bytes. Nothing on the query path writes anything. So any read can be repeated, duplicated,
+or abandoned without coordination, and a query that is retried from the start reproduces
+the same result against the same epoch.
+
+### Hedged reads
+
+**Planned, not built:** hedged reads. No read is duplicated today, so a query waits for
+its slowest read. This section is the design.
+
+Object storage has a long latency tail: most reads return quickly, and a few take many
+times longer. A query waits for the slowest read in each round, so with dozens of reads
+per round, the tail sets the query's latency.
+
+The designated tool against the tail is the **hedged read**: when a read has not returned
+within a hedge delay, the worker sends a duplicate of the same read, uses whichever
+response arrives first, and abandons the other. Hedging is safe only because every read is
+idempotent: duplicates cannot conflict, and either response is correct.
+
+   * A hedge goes to the same tier as the original. Falling back to the durable tier is
+     for failures, not for slowness.
+   * The hedge delay should sit near a high percentile of the tier's observed latency for
+     reads of that size, so hedges stay a small fraction of requests. An implementation
+     tracks the distribution per tier and derives the delay from it; it does not hard-code
+     one.
+   * A worker hedges each read at most once. Hedges are ordinary requests and appear in
+     the query record's per-round request counts.
+
+## Observability
+
+**Planned, not built:** a query record. Today the response's [`reads`](#response) is all a
+query reports. As designed, every query returns a query record with per-round requests,
+bytes, raw-block and parsed-object cache hits, and wall time; segments and files touched;
+terms planned, looked up, and found; posting lists read whole and heads read,
+blocks fetched and pruned, and terms treated as non-essential; vector partitions probed,
+rows scanned, and rows rescored; candidates by list and eligibility outcome; phrase window
+and position groups fetched; per-phase times; and whether the worker was cold.
+[Observability](observability.md) specifies the record.

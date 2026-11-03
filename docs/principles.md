@@ -1,0 +1,307 @@
+# Principles
+
+Quarry's design follows a short list of principles. Each one came from a design goal (see
+the [overview](overview.md#goals)) and was then applied consistently, so most specific
+decisions in these documents are a principle applied to a particular case. When a new
+question comes up, these principles are how to answer it.
+
+Each principle below is stated, then justified, then followed by what it rules out. A
+principle that rules nothing out is not a principle, so the last part matters as much as
+the first.
+
+## 1. Blocks are immutable, and create-if-absent is the only coordination primitive
+
+**The principle.** Every object Quarry writes is written once, with create-if-absent, and
+never changed. Publishing a new index version means creating the next-numbered commit-log
+entry, and exactly one writer can create it. Builder claims, gc markers, and every other
+coordinating file use the same primitive.
+
+**Why.** Immutability makes every copy of a block valid forever, so caches need no
+invalidation, and readers can never observe a half-updated structure. Create-if-absent is
+provided by every storage backend worth targeting: S3 offers it as a conditional
+`PutObject` with `If-None-Match: *`, and a local POSIX file system offers it as a
+temporary file linked into place with `link(2)`, which fails atomically when the name is
+taken. Sequentially numbered log entries turn that primitive into mutual exclusion: two
+builders racing for epoch *N* + 1 cannot both win. A write whose response is lost is
+resolved by comparing the stored object's checksum with the writer's own
+([create with confirmation](storage.md)), so even retries are unambiguous.
+
+**What it rules out.**
+
+   * A mutable head pointer advanced by compare-and-swap. It needs ETags that local disks
+     do not have, and a mutable pointer is exactly the kind of object no cache may hold.
+   * Locks, leases, or a coordination service as the thing that makes commits safe. Claims
+     exist, but only to avoid duplicate work; a builder whose claim expired can still
+     finish and simply loses at commit.
+   * Time-sortable names for commit entries. Two writers mint two different names and both
+     succeed; ordering is not exclusion.
+   * Overwriting any object, ever. A deployment's S3 bucket policy should deny any
+     `PutObject` without `If-None-Match`.
+
+## 2. Storage is the only shared state
+
+**The principle.** Producers, builders, query workers, and the garbage collector
+communicate only through storage. Compute processes own nothing and hold nothing that
+cannot be rebuilt from storage.
+
+**Why.** If any answer can be reconstructed from storage alone, then shard placement,
+replica management, warm-up orchestration, and failover copying all disappear. Any worker
+can answer any query for any index, a new worker is useful immediately, and losing a
+worker loses nothing. It also makes every run mode identical in behavior: two directories
+on a laptop and two S3 buckets in the cloud expose the same primitives, so the same code
+coordinates the same way in both. Every age that matters for safety (claim ages, build
+deadlines, and garbage-collection ages) is a worker's own clock minus a storage
+last-modified time, so no two workers ever compare their clocks with each other. A
+worker's skew from the storage clock is absorbed by a margin: the 300 seconds in every
+builder lease, and the collector's grace period and `orphanSeconds`, which tolerate
+minutes of skew. Even the check that a commit record is not named too far in the future
+compares the record's name with its own storage time, not with any worker's clock.
+
+**What it rules out.**
+
+   * Queues, databases, or caches as coordination or correctness mechanisms. A
+     notification is a hint that wakes a builder; the truth is always a listing of
+     storage.
+   * Correctness decisions based on any cache. Caches are pure accelerators; which epoch
+     to read always comes from the commit log.
+   * Workers that own a shard, a partition, or an index.
+   * Comparing two processes' wall clocks to decide anything safety-critical.
+
+## 3. Dependent read rounds are bounded
+
+**The principle.** A query performs a small, fixed maximum number of sequential waits on
+storage, with everything inside a round issued in parallel: at most four for a warm
+worker, and at most seven for a cold one.
+
+**Why.** Storage latency sits on the query path, so the number of dependent round trips,
+not the number of bytes, dominates latency. A bound on rounds bounds the worst-case query,
+including a brand-new worker's first query, which is what makes a cold burst survivable.
+Block size, posting layout, the split between list heads and blocks, vector partitioning,
+and the lazy document store all exist to keep the round count fixed and each round's
+requests few. When many small ranges of one object are needed, the reader coalesces them,
+because an extra request costs more than a few hundred extra kilobytes.
+
+**What it rules out.**
+
+   * Graph-based vector indexes such as HNSW, whose search is a long chain of dependent
+     pointer hops: the worst access pattern against remote storage.
+   * Formats that require reading one structure to discover where the next is, more than
+     the specified rounds allow.
+   * Downloading an index, or any large structure, wholesale on the query path, or in the
+     background. Workers are stateless and each one serves every index, so a worker can
+     never count on any index being cached, and a totally cold query reads only what it
+     needs.
+
+## 4. Results are exact; skipping and prefilters never change answers
+
+**The principle.** Every optimization that avoids work must be provably unable to change
+the result. Term skipping, block-max pruning, and the permission index make
+queries cheaper, never different.
+
+**Why.** An optimization that sometimes changes answers makes relevance untestable and
+bugs invisible: a missing result looks like ranking, not like a defect. Quarry's skipping
+uses stored score ceilings that are true upper bounds (a term's maximum impact and a
+block's maximum impact), sums every score in one fixed order, and prunes only when a
+ceiling is safely below a floor θ that counts only documents that can actually be
+returned, with a margin that absorbs floating-point rounding. A skipped block therefore
+provably holds nothing that could enter the result depth. Where no such proof exists,
+Quarry does not skip: a query with a breadth bonus, or with a plan of more than 4,000
+terms, scores every posting.
+The permission index reads only the audiences a searcher's claims could satisfy, so
+everything it skips is invisible to that searcher anyway. Final ordering uses stable
+tie-breakers down to the document ID, so a given epoch and request always produce the same
+page, and paging with one epoch, the same knobs, and one `depth` never repeats or skips a
+document.
+
+The one deliberately approximate stage is vector retrieval, which is approximate
+nearest-neighbor search by nature. Even there, the approximation is a stated, tunable dial
+(`vectorScanTarget`) with deterministic tie-breaking, and the binary stage only nominates
+candidates; int8 rescoring orders them.
+
+**What it rules out.**
+
+   * Heuristic early termination ("stop after the first thousand matches").
+   * Truncating a chunk-ranked list and then collapsing, which can return fewer than *k*
+     distinct documents. Collapse happens during collection.
+   * Ranking by Hamming distance alone.
+   * Result order that depends on the order in which reads arrive.
+
+## 5. Permissions are exact, never approximated
+
+**The principle.** Every candidate document is checked against the searcher's claims with
+the exact permission predicate, inside the collector, before it can enter a result list. A
+document is never hidden from someone entitled to see it, and never shown to someone who
+is not.
+
+**Why.** Access control is a correctness property, not a relevance property. Pre-flattened
+approximations, such as expanding audiences into role lists or filtering after ranking,
+either leak documents or quietly hide them. Applying the exact rule to every candidate is
+affordable because the builder compiles each distinct audience once into a compact binary
+record with dictionary-encoded strings, grouped by type and value with a bitmap of the
+documents that carry it. The query compiles the caller's claims once into a hash map,
+evaluates the rule once per distinct audience in the groups its claims name, and unions
+the satisfied audiences' bitmaps, so each candidate's check is a single bit test. The
+predicate is pluggable: Quarry ships the `subset-match` predicate, and a deployment with a
+different permission grammar supplies its own over its own stored format. A deployment
+should property-test its predicate against its own reference implementation, so the two
+cannot drift apart silently.
+
+**What it rules out.**
+
+   * Filtering permissions after the top results are chosen, which can return fewer
+     results than requested or leak counts.
+   * Lossy permission encodings, and approximate permission filters that can exclude an
+     allowed document.
+   * Engine-side interpretation of claim lifetimes. Expiry belongs to claims on the
+     caller's side: an application stops issuing or sending an expired claim. Audiences
+     have only `exact` and `anyOf` attributes.
+   * Taking claims from request parameters an end user controls. Claims are trusted input
+     that the calling service derives from verified credentials.
+
+## 6. Analysis and embedding live outside the engine
+
+**The principle.** Quarry receives finished tokens and finished vectors. Producers analyze
+and embed documents before writing them in a transaction, and the query caller analyzes
+and embeds the query before searching.
+
+**Why.** Text analysis is language-specific and changes on its own schedule, and embedding
+models change faster still. Keeping both outside the engine keeps Quarry a general
+storage, retrieval, and ranking product, lets each deployment choose its own analysis and
+model, and means an analysis upgrade is a replace, not an engine release. Quarry still
+helps detect drift: commit records may carry opaque analysis fingerprints, and the builder
+counts mismatches against the manifest's, which tells a deployment its index needs a
+rebuild.
+
+**What it rules out.**
+
+   * Tokenizers, stemmers, or embedding clients inside the engine, or as required
+     dependencies.
+   * Engine-side interpretation of deployment rules about documents, such as default
+     audiences.
+   * Any query-time path in which the engine calls a model.
+
+## 7. The core is cloud-agnostic, behind small interfaces
+
+**The principle.** The engine core depends on two interfaces and nothing else: a
+`BlobStore` with five operations (get, whole or a byte range; metadata lookup;
+create-if-absent; listing; and delete), and a clock. AWS appears only in adapters and
+hosts. **Planned, not built:** a change source and a metrics sink as two more interfaces
+([storage](storage.md#the-interfaces-the-core-depends-on)).
+
+**Why.** A small storage surface is easy to implement correctly, easy to emulate, and easy
+to test. It is what lets the same engine run on a laptop with two directories, on a laptop
+against real S3, and in Lambda, and what keeps the storage tier swappable if a backend's
+latency or pricing changes. Every service the engine depends on is one more thing to
+emulate locally and operate remotely, so the core depends on none.
+
+**What it rules out.**
+
+   * AWS SDK calls, or any cloud SDK, in the core. The S3 adapter treats the AWS SDK as an
+     optional peer dependency.
+   * Engine features that need storage operations beyond the five, such as overwrite,
+     compare-and-swap, or server-side queries.
+   * Coordinating through a cloud queue, such as an SQS FIFO queue per index.
+
+## 8. Local mode is first-class, and it is where performance is guarded
+
+**The principle.** Local mode is a complete deployment, not a mock. Wall-clock latency is
+validated remotely. **Planned, not built:** asserting read budgets, measured in dependent
+rounds, requests, and bytes, in local tests for cold and warm queries
+([testing](testing.md#read-budget-tests)).
+
+**Why.** If the engine can be developed, debugged, and tested without deploying, it gets
+developed and tested more. Counting reads is deterministic and meaningful on any machine,
+while a laptop's network distance from the cloud makes its latency numbers meaningless. A
+counting store records every read with its key, range, size, and query round, so a test
+can start a fresh engine with empty caches, run real queries against a built index, and
+fail when a change adds a round or a request. A latency store adds tier delays so local
+wall time approximates the remote shape, and a fixed clock with seeded random sources
+makes builds byte-reproducible, so a format change shows up as a diff. The local
+file-system adapter keeps the remote mode's "mirror before commit" ordering under test.
+
+**What it rules out.**
+
+   * Features that work only in the cloud, or only with a cloud emulator.
+   * Performance testing that relies only on timing.
+   * Non-deterministic builds, such as an unseeded random number generator in partition
+     reseeding.
+
+## 9. Rebuilds are routine
+
+**The principle.** A full rebuild of an index is an ordinary, safe, frequent operation,
+used to create an index, change its schema, or re-index after an analysis or embedding
+change.
+
+**Why.** If rebuilds are cheap and safe, everything baked into the stored bytes can be
+changed without fear, and formats can stay simple because they never need in-place
+migration. A producer requests a rebuild with a replace: a transaction that replaces
+every document of the index and, optionally, its schema, committed like any other and
+built as a fresh base. A replace deletes every document older than its replace version,
+and the highest version wins whatever order transactions are applied in, so changes other
+transactions commit while a long replace is being written, at versions at or above the
+replace version, survive it, and nothing is lost or duplicated. Rebuilds carry recent
+delete versions forward, so a delayed upsert cannot resurrect a deleted document. A
+rolled-back replace is never re-applied, and a rejected one, which is invalid or failed
+too often, is recorded by an advance epoch so it is never retried. Rollback itself is one
+commit of an earlier manifest.
+
+**What it rules out.**
+
+   * In-place migration of stored formats.
+   * Downtime, or a second index swapped in by hand, to change a schema.
+   * Settings changes that would silently invalidate stored data. Anything baked into the
+     bytes changes only through a rebuild.
+
+## 10. Configuration over engine changes
+
+**The principle.** Everything that varies between corpora is declared per index in the
+schema and settings: fields and their kinds, token variants and their weights, vector
+dimensions and partitioning, the permission predicate and attributes, the collapse key and
+aggregation, tie-break fields, recency adjustments, query defaults, and merge thresholds.
+A new use case is a new schema, not a fork.
+
+**Why.** One engine can then serve many indexes and many teams, and relevance is tuned the
+way it is on a hosted engine. The schema is explicit about the two classes of tunable.
+Build-time parameters (BM25 `k1` and `b`, a field's kind, unit, or variants, and
+`rescoreDims`) are baked into impacts and stored rows, so changing them requires a
+rebuild. Query-time parameters (fields, boosts, filters, the phrase window, weight, and
+mode, fusion weights and the RRF constant, the vector scan target, the depth, and the
+page) ride on each request and cost nothing to change. Schema weights and `queryDefaults`
+are defaults for those query-time parameters, and the builder never multiplies a weight
+into impacts, so a request can override any of them for free. Changing a stored default
+is a schema change, though: it changes the `schemaHash` and takes a replace. Every
+setting has a default and an allowed range, and the builder quarantines a change that
+violates one.
+
+**What it rules out.**
+
+   * Corpus-specific behavior in engine code, such as hard-coded fields or ranking
+     constants.
+   * Unvalidated settings, or settings with no default.
+   * Blurring the line between build-time and query-time parameters.
+
+## 11. Observability is part of the contract
+
+**The principle.** Every search, build, and garbage collection returns one structured
+record of what it did, with fixed field names, as part of the core's output. Where records
+go is the host's decision.
+
+**Planned, not built:** a record for each search, and the read-budget tests. Builds and
+garbage collections return their records today; a search returns only its read counts
+([observability](observability.md)).
+
+**Why.** A serverless engine has no long-running process to inspect, so its own accounting
+is the only view of its behavior. Records count reads and bytes per dependent round, cache
+hits, segments and files touched, terms and blocks skipped, vector partitions probed,
+candidates before and after eligibility, conflicts, quarantines, and time per phase. The
+same records drive the read-budget tests and production alarms, so a test failure and an
+alarm describe a regression in the same terms. Garbage collection reports late commit
+records and the oldest pending commit's age, so problems that would otherwise be silent,
+such as a producer that stalls past its write deadline, become visible.
+
+**What it rules out.**
+
+   * Metrics bolted on in hosts, with names that differ between local and remote.
+   * Silent failure modes: skipped files, lost commits, and stuck merges are always
+     counted.
+   * A core that depends on a particular metrics or logging service.
