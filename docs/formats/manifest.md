@@ -319,6 +319,7 @@ manifest's size independent of write traffic.
 | `lastRebuild` | The commit ID of the replace this epoch's base descends from |
 | `rebuildFloor` | A replace whose commit ID is at or below this is never applied; a replay that reaches one rejects it with reason `rolled back`. Optional, defaulting to `lastRebuild`. Raised by a rollback |
 | `settingsThrough` | The last commit record whose settings were applied. A transaction's settings apply only when its commit record's name sorts after this |
+| `dropped` | **Planned, not built:** this field. The state object has no `dropped` today; a [build record](../observability.md#build-records)'s `droppedSurvivors` lists these IDs. As designed, only in a `rebuild` epoch's state object, and only when the replace changed the schema and some survivors did not validate against it: their document IDs, in ascending UTF-8 byte order. Optional, empty when omitted; never carried to a later state object ([the builder loop](../builder.md#the-builder-loop), step 5) |
 
 Every kind of epoch except a merge writes a new state object; a merge names its parent's.
 The window predicate, and so which commit records `recent` and `futureDated` keep, is

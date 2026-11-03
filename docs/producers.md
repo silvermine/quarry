@@ -178,7 +178,7 @@ replace that creates an index can select it with `set_synonyms`.
 | Status | Meaning |
 | --- | --- |
 | `Pending` | Committed, and not yet built into an epoch |
-| `Applied { epoch }` | Built into that epoch. Query workers see it within the index's `refreshSeconds` |
+| `Applied { epoch }` | Built into that epoch. Query workers see it within the index's `refreshSeconds`. **Planned, not built:** a `dropped` list of the IDs of the documents a schema-changing [replace](#replace) dropped because they do not validate against its schema, read from that epoch's state object and empty for every other transaction. Today those IDs are only in the build's record, as [`droppedSurvivors`](observability.md#build-records) |
 | `Rejected { report }` | The builder rejected the whole transaction; `report` is its [quarantine report](#quarantine) |
 
 ### Validation
@@ -246,6 +246,11 @@ and replaces too.
      one transaction, by upsert or delete, is a validation error at the second write. Two
      bodies for one document must never share a version, and a default version would make
      them share one.
+   * **Ties.** When the builder decides two operations on one document at the same
+     version in one batch, a delete beats an upsert, and between two upserts the later
+     commit wins. Against a version already stored, an operation must be strictly
+     greater to apply, so a tie with an earlier batch's result changes nothing
+     ([the version rule](builder.md#the-version-rule)).
 
 A producer that changes a document gives the change a higher version than any it sent
 before for that document.
@@ -297,8 +302,13 @@ exporting, so the replace version predates every change the export might miss.
 A replace that changes the schema changes what every later transaction must validate
 against. A transaction committed after the replace under the old schema is rejected with a
 `schemaHash` mismatch, and its producer writes it again under the new schema once the
-replace's epoch is live. A replace that keeps the same schema, such as one after an
-analysis upgrade, needs no resubmission.
+replace's epoch is live. A survivor, a document another transaction wrote at or above the
+replace version, that does not validate against the new schema is dropped from the
+rebuilt index rather than failing the replace, and its ID is listed in the build record's
+[`droppedSurvivors`](observability.md#build-records), so its producer can send it again
+under the new schema. **Planned, not built:** also listing it in the replace's
+[status](#status). A replace that keeps the same schema, such as one after an analysis
+upgrade, needs no resubmission.
 
 ## Storage format
 

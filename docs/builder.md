@@ -181,7 +181,7 @@ index starts from the defaults.
 | `maxMergeSeconds` | 3600 | 60–21600 | A merge, a rebuild, or a delta of a transaction over the epoch caps must commit within this long of claiming |
 | `orphanSeconds` | 7200 | At least twice the larger of `maxDeltaSeconds` and `maxMergeSeconds` | Age at which unreferenced objects may be deleted |
 | `maxTransactionSeconds` | 86400 | 600–604800 | How long a transaction may stay open: a commit record whose commit time is more than this after its begin time is rejected, and the parts of a transaction never committed may be deleted once its begin time is older than this plus `orphanSeconds` |
-| `changeRetentionDays` | 7 | A whole number of days whose length in seconds is at least the larger of `rollbackSeconds` and `maxTransactionSeconds`, plus `lagSeconds` | How long applied commit records, their parts, and delete versions are kept |
+| `changeRetentionDays` | 7 | A whole number of days whose length in seconds is at least max(`rollbackSeconds`, `maxTransactionSeconds`) + `lagSeconds` | How long applied commit records, their parts, and delete versions are kept |
 | `maxOpsPerEpoch` | 50000 | 1000–1000000 | Operation cap for the transactions one delta epoch batches; it never splits a transaction |
 | `maxBytesPerEpoch` | 268435456 | 16777216–4294967296 | Part byte cap for the transactions one delta epoch batches (256 MB by default; 16 MB to 4 GB); it never splits a transaction |
 | `mergeDeltaCount` | 8 | 2–64 | Merge when the epoch has more delta segments than this |
@@ -218,14 +218,13 @@ The reasons behind the constraints:
      has `maxTransactionSeconds` to commit, and its commit record has `orphanSeconds` more
      to land before collection may delete its parts. A commit record that lands later
      still is rejected, naming the missing part; it is never applied in part.
-   * **`changeRetentionDays` covers the larger of `rollbackSeconds` and
-     `maxTransactionSeconds`, plus `lagSeconds`.** A rollback restores an older
-     watermark, and the next build re-applies every transaction in the restored window.
-     A transaction may commit up to `maxTransactionSeconds` after it began, and its
-     upserts, versioned by default at its begin time, must still meet every delete
-     recorded since. Garbage collection never deletes a commit record or its parts inside
-     a remaining epoch's window, and the retention period keeps delete versions long
-     enough for both.
+   * **`changeRetentionDays` × 86,400 ≥ max(`rollbackSeconds`,
+     `maxTransactionSeconds`) + `lagSeconds`.** A rollback restores an older watermark,
+     and the next build re-applies every transaction in the restored window. A transaction
+     may commit up to `maxTransactionSeconds` after it began, and its upserts, versioned
+     by default at its begin time, must still meet every delete recorded since. Garbage
+     collection never deletes a commit record or its parts inside a remaining epoch's
+     window, and the retention period keeps delete versions long enough for both.
    * **`lagSeconds` only grows through an ordinary transaction.** A shorter window could
      skip a commit record a producer is still writing under the old, longer promise. A
      replace carries the index's whole content from the source, which already reflects
@@ -428,9 +427,9 @@ version: the version in its live ID-map entry (see
 delete versions. An operation applies only when its version is strictly greater than the
 stored version, so a duplicate transaction or a replayed one applies nothing. A
 transaction holds at most one operation per document. Among operations on the same
-document in the transactions of one batch, the highest version wins; at equal versions a
-delete wins, and among upserts at equal versions the one whose commit record has the
-greatest name wins. Then:
+document in the transactions of one batch, the highest version wins. At equal versions a
+delete beats an upsert, and between two upserts the later commit wins: the one whose
+commit record has the greatest name. Then:
 
    * An applied upsert tombstones the document's old ordinal, if it has one, and adds the
      new version to the delta segment.
@@ -582,16 +581,21 @@ One builder invocation builds one index, and may commit several epochs before it
         above the replace version; the builder reads them back from their segments'
         [source rows](formats/document-store.md#source-rows), as a merge does, and
         analyzes them under the replace's schema. A survivor that does not validate
-        against a new schema rejects the replace. The replace's upserts then apply by the
-        version rule, against the survivors and the carried-forward delete versions, so
-        no document is left in whose version is not greater than its delete version. The
-        builder builds the base segments from the result, streaming the parts and the
-        survivors as [bounded memory](#bounded-memory) describes, in the configured
-        [rebuild mode](#rebuild-modes). The epoch sets `kind` = `rebuild`, the replace's
-        schema and analysis fingerprints, the settings described in
+        against a new schema is dropped: the rebuild leaves it out of the new base, as if
+        it had never survived, and lists its ID in the build record's `droppedSurvivors`,
+        so its producer can send it again under the new schema. **Planned, not built:**
+        also listing it in the new state object's `dropped`, which the replace's
+        [status](producers.md#status) would report. The replace's upserts then apply by
+        the version rule, against the remaining survivors and the carried-forward delete
+        versions, so no document is left in whose version is not greater than its delete
+        version. The builder builds the base segments from the result, streaming the
+        parts and the survivors as [bounded memory](#bounded-memory) describes, in the
+        configured [rebuild mode](#rebuild-modes). The epoch sets `kind` = `rebuild`, the
+        replace's schema and analysis fingerprints, the settings described in
         [settings](#settings), and a new state object with the watermark, `recent`,
         `futureDated`, and `settingsThrough` updated as for a delta, and `lastRebuild` =
-        the replace's commit ID. It carries the previous epoch's delete versions forward
+        the replace's commit ID. It carries the
+        previous epoch's delete versions forward
         and adds the replace's own, so a delayed upsert of a document deleted before the
         replace, or older than the replace version, cannot bring it back. Operation caps
         do not apply.
