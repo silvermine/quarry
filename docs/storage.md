@@ -138,11 +138,16 @@ each object is specified:
 | `indexes/{indexId}/gc/` | Yes | No | Garbage collection, builders |
 | `indexes/{indexId}/state/` | Yes | No | Builders, garbage collection |
 | `indexes/{indexId}/deletes/` | Yes | No | Builders |
+| `indexes/{indexId}/rebuilds/` | Yes | No | Builders, garbage collection |
 | `indexes/{indexId}/tombstones/` | Yes | Yes | Query workers, builders |
+| `indexes/{indexId}/shared/` | Yes | Yes | Query workers, builders |
+| `indexes/{indexId}/synonyms/` | Yes | Yes | Query workers, builders |
 | `indexes/{indexId}/segments/` | Yes | Yes | Query workers, builders |
 
-The durable tier holds every key. The serving tier holds only segments (minus their source
-rows, which only merges read) and tombstones, the objects queries read block by block.
+The durable tier holds every key. The serving tier holds only what queries read: segments
+(minus their source rows, which only merges read) and the epochs'
+[objects outside segments](formats/manifest.md#objects-outside-segments) marked for it,
+which are the tombstones, the shared dictionaries, and the synonym sets.
 Query workers read the commit log and manifests from the durable tier: a reader lists the
 log at most once per refresh interval and caches each manifest forever, because manifests
 never change ([query](query.md)). If the serving tier is unavailable, the same reads can
@@ -178,7 +183,7 @@ every protocol listing happens on the durable tier. The one listing of the servi
 garbage collection's daily sweep for stray copies, which needs every key but no order
 ([garbage collection](garbage-collection.md#step-3-data-objects)). Conditional writes and
 change notifications are also only needed on the durable tier, which is why everything
-except segments and tombstones lives there alone.
+except the objects queries read lives there alone.
 
 ## Integrity
 
@@ -196,23 +201,23 @@ truncated block is detected rather than served.
    * **Recorded.** The engine computes every object's checksum and passes it to the store
      on create. The manifest's object tables record each object's byte length and
      checksum: one table per segment for the segment's files, and one top-level table for
-     the epoch's files outside segments, such as tombstone and delete-versions files
-     ([manifest format](formats/manifest.md)).
+     the epoch's [objects outside segments](formats/manifest.md#objects-outside-segments)
+     (its delete versions, state object, tombstone files, shared dictionary index and
+     blocks, and synonym set).
    * **Whole reads.** A reader that fetches a whole object verifies its length and
      checksum against the manifest's object table and rejects a mismatch as corruption.
    * **Ranged reads.** A checksum cannot cover part of an object, so a ranged reader
      verifies structure instead: the range must lie inside the recorded length, and the
      bytes must decode to exactly their stated size. For example, a posting list that does
      not end where its dictionary entry says it ends is corrupt.
-   * **Mirror verification.** When the builder copies segment and tombstone objects to the
-     serving tier, it compares each serving copy's checksum, from `head`, with the durable
-     original's before it commits the epoch. A mismatch fails the build; nothing is
-     published.
+   * **Mirror verification.** When the builder copies segment objects and the serving-tier
+     objects outside segments to the serving tier, it compares each serving copy's
+     checksum, from `head`, with the durable original's before it commits the epoch. A
+     mismatch fails the build; nothing is published.
 
-The manifest's top-level table also lists the epoch's state object. A transaction's
-commit record lists each of its parts with its length and checksum, and the builder
-verifies every part against that entry as it reads it; a missing or truncated part
-rejects the transaction ([producers](producers.md#integrity)). Objects that no object
+A transaction's commit record lists each of its parts with its length and checksum, and
+the builder verifies every part against that entry as it reads it; a missing or truncated
+part rejects the transaction ([producers](producers.md#integrity)). Objects that no object
 table or commit record lists (commit records, claims, quarantine reports,
 garbage-collection markers, and the manifests themselves) are protected by the store's
 checksum check on create. Their readers parse them as JSON and reject malformed content.

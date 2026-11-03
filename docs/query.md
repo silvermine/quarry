@@ -645,8 +645,9 @@ repeat ([Testing](testing.md)).
 
 Every block read goes to the serving tier first. If the serving tier returns an error or
 times out, the worker reads the same key and range from the durable tier, which holds a
-copy of every segment and tombstone object ([Architecture](architecture.md)). The query is
-slower, not wrong. Ordinary retries with backoff apply to transient errors on either tier.
+copy of every object the serving tier holds ([Architecture](architecture.md)). The query
+is slower, not wrong. Ordinary retries with backoff apply to transient errors on either
+tier.
 
 NotFound is not a transient error. On the serving tier it falls back to the durable tier
 like any other failure, because the object may be missing only from the mirror; NotFound

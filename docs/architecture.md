@@ -21,6 +21,7 @@ and the [principles](principles.md) explain the rules behind them.
    │  Producers  ├───────────────►│                 Durable tier                  │
    │  (outside)  │                │  changes/  log/  claims/  state/  segments/   │
    └─────────────┘                │  tombstones/  deletes/  quarantine/  gc/      │
+                                  │  shared/  synonyms/  rebuilds/                │
                                   └─────▲─────────────────▲─────────────────▲─────┘
                                         │ read, write     │ list log,       │ list, delete,
    ┌─────────────┐                      │                 │ get manifests   │ write markers
@@ -36,7 +37,7 @@ and the [principles](principles.md) explain the rules behind them.
           ▼                                               ▼                 ▼
    ┌────────────────────────────────────────────────────────────────────────────────┐
    │                                  Serving tier                                  │
-   │                             segments/  tombstones/                             │
+   │                   segments/  tombstones/  shared/  synonyms/                   │
    └────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -83,11 +84,12 @@ authoritative copy of every block, and producers can regenerate everything from 
 documents, so losing the zone means re-mirroring files, not losing data. Compute cannot
 choose its zone, so some reads cross zones.
 
-The serving tier holds only `indexes/{indexId}/segments/` and
-`indexes/{indexId}/tombstones/`. No protocol lists it, because S3 directory buckets do not
-return listings in key order. The serving tier needs get, metadata lookup,
-create-if-absent, and delete, plus a complete listing in any order, which only garbage
-collection's daily sweep for stray copies uses.
+The serving tier holds only what queries read: `indexes/{indexId}/segments/` (without
+their source rows), `tombstones/`, `shared/`, and `synonyms/`
+([which tier holds what](storage.md#which-tier-holds-what)). No protocol lists it,
+because S3 directory buckets do not return listings in key order. The serving tier needs
+get, metadata lookup, create-if-absent, and delete, plus a complete listing in any order,
+which only garbage collection's daily sweep for stray copies uses.
 
 ### Durable tier
 
@@ -106,8 +108,8 @@ plays three roles:
      read fails or times out, the same read goes to the durable tier: slower, not wrong.
 
 The publication order ties the tiers together. A builder writes every new object to the
-durable tier first, copies the segment and tombstone objects to the serving tier and
-verifies each copy's checksum against the original, and only then creates the next
+durable tier first, copies the objects queries read to the serving tier and verifies
+each copy's checksum against the original, and only then creates the next
 commit-log entry. A partially mirrored epoch is therefore never visible to readers. That
 copy is the only orchestration difference between the tiers.
 

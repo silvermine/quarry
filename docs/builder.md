@@ -100,10 +100,10 @@ builder: list log ─► list pending commit records ─► claim epoch N + 1
          read the parts each commit record lists, by key, and verify them
                    │
                    ▼
-         write segments, tombstones, delete versions, state (durable tier)
+         write segments and the epoch's other new objects (durable tier)
                    │
                    ▼
-         copy segments and tombstones to serving tier, verify checksums
+         copy what queries read to serving tier, verify checksums
                    │
                    ▼
          create log/{N+1}.json if absent ── exists? ──► abandon, start over
@@ -678,23 +678,29 @@ One builder invocation builds one index, and may commit several epochs before it
       applied upserts to the delta segment, record delete versions, and count losers as
       stale.
 
-   7. **Write and mirror.** Write the new segment objects, tombstone files under
-      `tombstones/{ksuid}/{segmentId}.roar`, a new delete-versions file under
-      `deletes/{ksuid}.bin` whenever recorded deletes changed, and a new state object
-      under `state/{ksuid}.json` whenever the state changed, to the durable tier with
-      create with confirmation. Each is named by a fresh KSUID (the segment identifier, or
+   7. **Write and mirror.** The epoch's objects are its segments' files and its
+      [objects outside segments](formats/manifest.md#objects-outside-segments), one list
+      that this step, the manifest's `objects` table, and garbage collection share. Write
+      the new ones to the durable tier with create with confirmation: the new segment
+      objects, tombstone files under `tombstones/{ksuid}/{segmentId}.roar`, a new
+      delete-versions file under `deletes/{ksuid}.bin` whenever recorded deletes changed,
+      a new state object under `state/{ksuid}.json` whenever the state changed, and, for
+      a rebuild or merge, the shared dictionary under `shared/{ksuid}/`. Each is named by
+      a fresh KSUID (the segment identifier, or
       the tombstone folder, delete-versions, state, and shared dictionary names), so no
       two attempts at an epoch ever share a name, and a losing attempt's objects never
       collide with a winner's. A create that still reports `exists` after confirmation,
       meaning the name holds bytes this attempt did not write, abandons the epoch, as in
       step 8. The delete-versions file keeps only entries younger than
-      `changeRetentionDays`. Then, checking the deadline before each copy, copy the
-      segment and tombstone objects to the serving tier and verify that each copy's
-      checksum matches the durable original; a mismatch abandons the epoch.
-      Delete-versions files and state objects stay on the durable tier only, because only
-      builders and the collector read them. Any epoch other than a rebuild or merge
-      names its parent's [shared dictionary](formats/lexical.md#shared-dictionary-bssd)
-      unchanged.
+      `changeRetentionDays`. Then, checking the deadline before each copy, copy to the
+      serving tier every new segment object except the source rows under `src/`, and
+      every object of the list marked for the serving tier that the parent epoch does not
+      name (new tombstone files, a new shared dictionary, and a synonym set the epoch is
+      the first to name), and verify that each copy's checksum matches the durable
+      original; a mismatch abandons the epoch. Source rows, delete-versions files, and
+      state objects stay on the durable tier only, because only builders and the
+      collector read them. Any epoch other than a rebuild or merge names its parent's
+      [shared dictionary](formats/lexical.md#shared-dictionary-bssd) unchanged.
 
    8. **Commit.** If the deadline has passed (more than the kind's build limit since the
       claim's last-modified time), abandon the epoch. Otherwise create `log/{N+1}.json`

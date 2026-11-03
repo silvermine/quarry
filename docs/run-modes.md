@@ -21,8 +21,9 @@ same commit protocol. That is the point: what is tested locally is what runs rem
 | Remote | `remote` | S3 Standard (durable) and S3 Express One Zone (serving), through the S3 adapter | S3 event notifications, plus the scheduled sweep | Production |
 
 The durable tier holds everything: transactions' parts and commit records, the commit
-log, claims, segments, and tombstones. The serving tier holds only the segments and
-tombstones that queries read ([storage](storage.md#which-tier-holds-what)). The builder
+log, claims, segments, and tombstones. The serving tier holds only what queries read:
+segments, tombstones, shared dictionaries, and synonym sets
+([storage](storage.md#which-tier-holds-what)). The builder
 copies those objects across, and verifies each checksum, before it commits; that copy is
 the only orchestration difference between the tiers. Locally it is a copy between two
 directories, which keeps the remote mode's "mirror before commit" ordering under test.

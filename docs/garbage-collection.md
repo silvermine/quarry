@@ -76,7 +76,10 @@ effective settings, and then delete the epoch's log entry.
       "segments/2Ia7Lk3oK0yJ6m1VnQx8pT5sRbE/post/0000.bin",
       "tombstones/2Ib0Ab1cD2eF3gH4iJ5kL6mN7oP/2Ia7Lk3oK0yJ6m1VnQx8pT5sRbE.roar",
       "deletes/2Ib0Zz9yX8wV7uT6sR5qP4oN3mL.bin",
-      "state/2Ib0Zz9yX8wV7uT6sR5qP4oN3mL.json"
+      "state/2Ib0Zz9yX8wV7uT6sR5qP4oN3mL.json",
+      "shared/2Ia9Yk1mQ7cB3d5XwKr4fT8sLaD/dict-index.bin",
+      "shared/2Ia9Yk1mQ7cB3d5XwKr4fT8sLaD/dict-blocks.bin",
+      "synonyms/4f0a….json"
    ],
    "settings": { "refreshSeconds": 60, "maxMergeSeconds": 3600, "orphanSeconds": 7200, "maxTransactionSeconds": 86400 }
 }
@@ -86,7 +89,7 @@ effective settings, and then delete the epoch's log entry.
 | --- | --- |
 | `epoch` | The epoch number |
 | `builder` | The epoch's manifest's `builder`, so builders can still tell whose claim committed the epoch after its entry is gone ([failed claims](builder.md#failed-claims)) |
-| `objects` | Every object key the manifest references, relative to `indexes/{indexId}/`: every object of every segment it lists, every tombstone file, the delete-versions file, and the state object |
+| `objects` | Every object key the manifest references, relative to `indexes/{indexId}/`: every object of every segment it lists, and every one of the epoch's [objects outside segments](formats/manifest.md#objects-outside-segments) (its delete versions, state object, tombstone files, shared dictionary index and blocks, and synonym set) |
 | `settings` | The epoch's effective values, defaults included, of the settings steps 3 and 6 use, so later runs can honor the epoch's limits after its manifest is gone |
 
 Every run that deletes an epoch's log entry writes a new marker for it first, even if an
@@ -105,7 +108,10 @@ keeps the log short, so a cold listing of it is one or two pages.
 List the durable tier's `indexes/{indexId}/segments/`, `shared/`, `tombstones/`,
 `deletes/`, `state/`, and `synonyms/`. Delete every object that meets all four conditions:
 
-   * **Unreferenced:** no log entry remaining after step 2 references it.
+   * **Unreferenced:** no log entry remaining after step 2 references it. An entry
+     references exactly its segments' files and its
+     [objects outside segments](formats/manifest.md#objects-outside-segments), the same
+     set a marker records.
    * **Old:** it is older than `orphanSeconds`.
    * **Not marked:** no marker younger than the grace period lists it, and no stored
      write output of a rebuild still in progress lists it

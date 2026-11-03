@@ -104,11 +104,14 @@ for a hypothetical index of news articles.
          "childCount": 210                           // children of those documents
       }
    },
-   "objects": {
+   "objects": {                                      // every object outside segments
       "deletes/2Ib1Zq0aB4cD8e2XzLr5hY7uNaF.bin": { "bytes": 2416, "crc64nvme": "AAECAwQFBgc=" },
       "state/2Ib1Zq0aB4cD8e2XzLr5hY7uNaF.json": { "bytes": 611, "crc64nvme": "B3k9pQ2rT0s=" },
+      "tombstones/2Ib1Zq0aB4cD8e2XzLr5hY7uNaF/2Ia7Lk3oK0yJ6m1VnQx8pT5sRbE.roar":
+         { "bytes": 320, "crc64nvme": "dG9tYnN0b24=" },
       "shared/2Ib0Wq3nH8dE5f9YzMs2iA4vLcK/dict-index.bin": { "bytes": 66016, "crc64nvme": "c2hhcmVkaWQ=" },
-      "shared/2Ib0Wq3nH8dE5f9YzMs2iA4vLcK/dict-blocks.bin": { "bytes": 179437568, "crc64nvme": "YmxvY2tzMDA=" }
+      "shared/2Ib0Wq3nH8dE5f9YzMs2iA4vLcK/dict-blocks.bin": { "bytes": 179437568, "crc64nvme": "YmxvY2tzMDA=" },
+      "synonyms/4f0a….json": { "bytes": 18211, "crc64nvme": "c3lub255bXM=" }
    },
    "sharedDictionary": {                             // from the merge that committed epoch 40
       "index": "shared/2Ib0Wq3nH8dE5f9YzMs2iA4vLcK/dict-index.bin",
@@ -118,8 +121,10 @@ for a hypothetical index of news articles.
 }
 ```
 
-The example abbreviates lists and tables, and shows the delta segment with only its
-required keys; a real manifest lists every object.
+The example abbreviates lists and the segments' tables, and shows the delta segment with
+only its required keys; a real manifest lists every object. Its top-level `objects` table
+is complete: one entry for each of the epoch's
+[objects outside segments](#objects-outside-segments).
 
 ## Keys
 
@@ -145,7 +150,7 @@ required keys; a real manifest lists every object.
 | `deletes` | The [delete versions](document-store.md#delete-versions-bsdv) file for this epoch, which remembers recent ID deletes and filter deletes |
 | `segments` | Segment entries in ascending `ordBase` order |
 | `tombstones` | Tombstone files, keyed by segment identifier |
-| `objects` | Length and checksum of every object this epoch references outside its segments |
+| `objects` | Length (`bytes`) and checksum (`crc64nvme`) of each of the epoch's [objects outside segments](#objects-outside-segments), keyed by its path, and of nothing else |
 | `sharedDictionary` | The epoch's [shared dictionary](lexical.md#shared-dictionary-bssd): `index` and `blocks`, the keys of its two objects (listed in `objects`), which lie in one `shared/{ksuid}/` folder named by a fresh KSUID, and `segments`, the IDs of the segments it covers, which number its entries. A rebuild or merge writes one for its segments; any other epoch keeps its parent's. Absent when the epoch has no segments |
 
 ### `stats`
@@ -188,6 +193,36 @@ Each entry in `tombstones` is keyed by a segment identifier and holds `key` (the
 segment), and `childCount` (the number of children those documents have). A segment
 without an entry has no tombstones.
 
+### Objects outside segments
+
+An epoch references objects of two kinds: the files of its segments, each listed in its
+segment entry's `objects` table, and the objects below, which belong to no segment. This
+table is the one list of the second kind. An epoch has each object the manifest key in
+its row names, and no others:
+
+| Object | Key | Named by | Serving tier |
+| --- | --- | --- | --- |
+| Delete versions | `deletes/{ksuid}.bin` | `deletes` | No |
+| State object | `state/{ksuid}.json` | `state` | No |
+| Tombstone files | `tombstones/{ksuid}/{segmentId}.roar` | Each `tombstones` entry's `key` | Yes |
+| Shared dictionary index | `shared/{ksuid}/dict-index.bin` | `sharedDictionary.index` | Yes |
+| Shared dictionary blocks | `shared/{ksuid}/dict-blocks.bin` | `sharedDictionary.blocks` | Yes |
+| Synonym set | `synonyms/{hex}.json` | `synonyms` | Yes |
+
+This list, together with the segments' tables, is what every protocol means by the
+epoch's objects:
+
+   * The top-level `objects` table records the length and checksum of every object in the
+     list, and readers verify against it ([integrity](README.md#integrity)).
+   * The builder writes the list's new objects to the durable tier, and copies those
+     marked for the serving tier there, with the segments' objects
+     ([the builder loop](../builder.md#the-builder-loop), step 7). The serving-tier
+     objects are the ones queries read; only builders and garbage collection read the
+     others.
+   * Garbage collection treats exactly these objects, with every segment's files, as what
+     an epoch references, and a gc marker records the same set
+     ([garbage collection](../garbage-collection.md#step-2-log-entries)).
+
 ## Manifest rules
 
    * Every top-level key in the example is required except `settings`, `analysis`,
@@ -206,10 +241,10 @@ without an entry has no tombstones.
      4 GB ([the builder](../builder.md#the-builder-loop), step 5), or when a rebuild
      exceeded the builder's memory bound
      ([bounded memory](../builder.md#bounded-memory)); they come first, before any delta.
-   * The top-level `objects` table covers the epoch's files outside segments (the
-     delete-versions file, the tombstone files, and the state object). Each segment's
-     `objects` table covers that segment's files. Together they record the length and
-     checksum of every object the epoch references ([integrity](README.md#integrity)).
+   * The top-level `objects` table covers exactly the epoch's
+     [objects outside segments](#objects-outside-segments). Each segment's `objects` table
+     covers that segment's files. Together they record the length and checksum of every
+     object the epoch references ([integrity](README.md#integrity)).
    * Whenever a reader reads a binary file's header, it checks the header against the
      manifest: the magic must be the code for the structure the manifest names, the format
      version must be one the reader supports, and the record count must equal the count

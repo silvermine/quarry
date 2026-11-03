@@ -245,7 +245,7 @@ committed transactions there into new epochs. The [producers](producers.md) and
       quarantined with a report, and treated as applied, so a bad transaction never stalls
       the index.
    6. **Mirror.** It writes every new object to the durable tier first, then copies the
-      segment and tombstone objects to the serving tier and verifies each copy's checksum.
+      objects queries read to the serving tier and verifies each copy's checksum.
    7. **Commit.** It creates commit-log entry *N* + 1 with create-if-absent. If another
       builder already created it, this builder abandons its objects for garbage collection
       and starts over on top of the winner. Otherwise the new epoch is live, and query
