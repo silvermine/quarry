@@ -1,9 +1,8 @@
-# Node
+# Rust
+/target/
+
+# Node (documentation and commit-message standards only)
 node_modules/
-dist/
-*.tsbuildinfo
-coverage/
-*.log
 
 # IDE
 .vscode/

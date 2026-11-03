@@ -1,8 +1,20 @@
 # Quarry
 
-A serverless search engine that keeps its index as immutable blocks in object storage.
+A serverless hybrid search engine that keeps its index as immutable blocks in object
+storage.
 
-Quarry is in early development. Documentation and code are on their way.
+Quarry is in early development. The [documentation](docs/README.md) specifies the engine;
+the Rust workspace in `crates/` implements it. What the documents specify but the code
+does not do yet is marked **Planned, not built:** and listed in the
+[overview](docs/overview.md#planned-not-built).
+
+## Developing
+
+```bash
+cargo build --workspace
+cargo test --workspace
+npm ci && npm run standards   # documentation and commit-message standards
+```
 
 ## License
 

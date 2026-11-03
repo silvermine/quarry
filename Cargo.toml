@@ -1,0 +1,14 @@
+[workspace]
+members = [ "crates/*" ]
+resolver = "2"
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/silvermine/quarry"
+rust-version = "1.85"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

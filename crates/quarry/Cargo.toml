@@ -1,0 +1,11 @@
+[package]
+name = "quarry"
+description = "A serverless hybrid search engine that keeps its index as immutable blocks in object storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"

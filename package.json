@@ -1,28 +1,13 @@
 {
-   "name": "@silvermine/quarry",
+   "name": "@silvermine/quarry-standards",
+   "private": true,
    "version": "0.0.0",
-   "description": "A serverless search engine that keeps its index as immutable blocks in object storage.",
-   "type": "module",
-   "exports": {
-      ".": {
-         "types": "./dist/index.d.ts",
-         "import": "./dist/index.js"
-      }
-   },
-   "files": [
-      "dist"
-   ],
+   "description": "Documentation and commit-message standards for the Quarry repository; the engine itself is a Cargo workspace.",
    "scripts": {
-      "build": "tsc -p tsconfig.build.json",
-      "prepare": "npm run build",
       "check-node-version": "check-node-version --npm 11.11.0 --print",
       "commitlint": "commitlint --from ${COMMITLINT_FROM:-HEAD~1} --to ${COMMITLINT_TO:-HEAD}",
-      "eslint": "eslint .",
       "markdownlint": "markdownlint-cli2",
-      "type-check": "tsc --noEmit --pretty",
-      "standards": "npm run markdownlint && npm run eslint && npm run type-check && npm run commitlint",
-      "test": "vitest run",
-      "test:watch": "vitest"
+      "standards": "npm run markdownlint && npm run commitlint"
    },
    "author": "Jeremy Thomerson",
    "license": "MIT",
@@ -34,25 +19,11 @@
       "url": "https://github.com/silvermine/quarry/issues"
    },
    "homepage": "https://github.com/silvermine/quarry#readme",
-   "keywords": [
-      "search",
-      "search engine",
-      "serverless",
-      "s3",
-      "full-text search",
-      "vector search"
-   ],
    "engines": {
       "node": ">=24"
    },
    "devDependencies": {
-      "@silvermine/eslint-config": "github:silvermine/eslint-config-silvermine#5963c813825daa330c0000588c2228d3c9f84cb1",
       "@silvermine/standardization": "2.2.3",
-      "@silvermine/typescript-config": "1.1.0",
-      "@types/node": "24.19.2",
-      "check-node-version": "4.2.1",
-      "eslint": "8.57.1",
-      "typescript": "5.9.3",
-      "vitest": "3.2.7"
+      "check-node-version": "4.2.1"
    }
 }
