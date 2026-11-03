@@ -42,4 +42,4 @@ tokio = { version = "1", features = [ "fs", "io-util", "macros", "rt", "rt-multi
 unicode-normalization = "0.1.26"
 
 [dev-dependencies]
-tokio = { version = "1", features = [ "full" ] }
+tokio = { version = "1", features = ["full", "test-util"] }
