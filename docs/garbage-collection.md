@@ -115,8 +115,8 @@ List the durable tier's `indexes/{indexId}/segments/`, `shared/`, `tombstones/`,
      set a marker records.
    * **Old:** it is older than `orphanSeconds`.
    * **Not marked:** no marker younger than the grace period lists it, and no stored
-     write output of a rebuild still in progress lists it
-     ([rebuild modes](builder.md#rebuild-modes)).
+     write output of a stored-task job still
+     [in progress](builder.md#jobs-in-progress) lists it.
    * **Superseded:** the newest log entry's last-modified time is later than the object's.
 
 The **grace period** is `maxMergeSeconds` plus `refreshSeconds` plus 960 seconds.
@@ -135,6 +135,24 @@ durable copy is still there for the next run to find and finish.
 This step also removes objects abandoned by losing or crashed builders: no log entry ever
 referenced them, no marker lists them, and once they are older than `orphanSeconds` and a
 later epoch is committed, they meet every condition.
+
+**Rebuild job folders.** List `indexes/{indexId}/rebuilds/` with delimiter `/`. Each
+rolled-up prefix is one transaction's folder, `rebuilds/{commitKsuid}/`, holding one
+[job folder](builder.md#the-job-folder) per epoch the job was built on. Delete every
+object of a job folder `rebuilds/{commitKsuid}/{epoch}/` when either holds:
+
+   * **Built on an older epoch:** its epoch is older than the newest. Another epoch
+     committed first, and the job, if its transaction is still pending, continues in the
+     newest epoch's folder.
+   * **Transaction handled:** its epoch is the newest, and the transaction is no longer
+     pending against it: its commit record is in that epoch's `recent` or
+     `futureDated`, or before its [window](builder.md#the-window).
+
+A job folder for an epoch newer than the run's snapshot of the log is never touched. No
+age condition applies, because nothing references a job folder: once the job is applied,
+its segments are referenced by the log entry that committed them, and once it is
+superseded or rejected, its segments are unreferenced objects like any other, deleted by
+the conditions above.
 
 Then delete markers older than a day. A day outlasts every grace period (below), and keeps
 each marker's `builder` available for as long as builders count failed claims.

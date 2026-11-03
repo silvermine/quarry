@@ -86,13 +86,14 @@ a function allows (below).
 
 ## Hosts
 
-The core exposes five entry points, and a host is a thin wrapper that calls them:
+The core exposes six entry points, and a host is a thin wrapper that calls them:
 
 | Entry point | Does | Returns |
 | --- | --- | --- |
 | `search(indexId, request)` | Runs one query ([query](query.md)) | Hits and a query record |
 | `get(indexId, ids, epoch, claims)` | Reads documents by ID ([get by ID](query.md#get-by-id)) | Each visible document's stored fields and version |
 | `build(indexId)` | Runs the [builder loop](builder.md#the-builder-loop) until no transaction is pending and no merge is due | One build record per epoch it committed or attempted |
+| `runRebuildTask(task)` | Runs one stored task of a rebuild or of a transaction over the epoch caps, and stores its output ([rebuild modes](builder.md#rebuild-modes)) | Nothing; the output is in storage |
 | `gc(indexId)` | Runs [garbage collection](garbage-collection.md) for one index | A collection record |
 | `rollback(indexId, epoch)` | Commits a [rollback](builder.md#rollback) to an epoch in the retention set | A build record with kind `rollback` |
 
@@ -106,7 +107,8 @@ the same kind of program.
 | --- | --- | --- |
 | `search` | `quarry serve`, an HTTP development server, and `quarry query`, which runs one query from the command line | A Lambda function behind a function URL or another HTTP front end |
 | `get` | `quarry serve`, and `quarry get <index> <id>…` | The same function as `search` |
-| `build` | `quarry build <index>`, which builds one index once, or `quarry build --watch`, which runs the file-system watcher (or, against remote storage, the poller) plus the sweep and builds every index it is woken for | A Lambda function triggered by commit-record notifications and the scheduled sweep, for deltas within the epoch caps. A replace too long to rebuild in one invocation runs in the `serial` or `parallel` [rebuild mode](builder.md#rebuild-modes) on the same functions; merges, and transactions over the epoch caps, run wherever they fit within `maxMergeSeconds`, such as a container task the sweep starts |
+| `build` | `quarry build <index>`, which builds one index once, or `quarry build --watch`, which runs the file-system watcher (or, against remote storage, the poller) plus the sweep and builds every index it is woken for | A Lambda function triggered by commit-record notifications and the scheduled sweep, for deltas within the epoch caps. A replace too long to rebuild in one invocation runs in the `serial` or `parallel` [rebuild mode](builder.md#rebuild-modes) on the same functions: an invocation that returns `inProgress` is started again at once, and the sweep resumes any job left behind; merges, and transactions over the epoch caps, run wherever they fit within `maxMergeSeconds`, such as a container task the sweep starts |
+| `runRebuildTask` | `quarry build --rebuild-workers <n>`, which runs that many tasks at once | A function that the build function's `runRebuildTasks` hook invokes once per task, so a stage's tasks run on many instances at once |
 | `gc` | `quarry gc <index>`, which also sweeps the serving tier | A scheduled Lambda function, one run of which each day also sweeps the serving tier ([data objects](garbage-collection.md#step-3-data-objects)) |
 | `rollback` | `quarry rollback <index> <epoch>`, which runs the [rollback](builder.md#rollback) builder job to restore that epoch | An operator-invoked build function call, which must run within `maxDeltaSeconds` |
 
@@ -140,6 +142,12 @@ segments, so deltas cannot pile up without bound while no merge-capable host run
 is step 4 of the [builder loop](builder.md#the-builder-loop). It means a function host
 never claims work it cannot finish, a due merge never blocks deltas on a host that cannot
 run it, and a stream of deltas never starves a merge.
+
+A host declares merges apart from the other merge-class work. A merge runs in one
+process, so it needs a host that can hold one for `maxMergeSeconds`; a replace or a
+transaction over the caps runs as stored tasks that resume across invocations, so a
+function host whose coordinator yields between stages can run those but not merges. Such
+a host gets the same back pressure as one that runs no merges at all.
 
 ## The safety allow list
 

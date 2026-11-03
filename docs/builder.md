@@ -503,8 +503,10 @@ One builder invocation builds one index, and may commit several epochs before it
 
       * **A replace first in line.** If the first pending transaction is a replace, the
         next epoch is a rebuild of it. If `mergeFailureLimit` or more rebuild claims
-        naming it have [failed](#failed-claims), the builder rejects it instead of
-        building it (step 5).
+        naming it have [failed](#failed-claims), or, in a stored-task mode, any task of
+        its job has `mergeFailureLimit` [failed attempts](#attempts-and-rejection), the
+        builder rejects it instead of building it (step 5). While a stored-task job is
+        [in progress](#jobs-in-progress), the builder continues it and starts no merge.
       * **A due merge.** Otherwise, if a merge trigger holds, the next epoch is a merge,
         even when transactions are pending, so sustained writes cannot starve merges.
       * **Pending transactions.** Otherwise, if transactions are pending, the next epoch
@@ -633,8 +635,10 @@ One builder invocation builds one index, and may commit several epochs before it
         a transaction. When `mergeFailureLimit` attempts with `maxTransactions` 1 and the
         same `first` have failed, the next attempt rejects that transaction with reason
         `build failure` and treats it as applied, so the index moves on. The same holds
-        for a transaction over the caps, whose attempts are delta claims naming it. The
-        next epoch starts again with full caps.
+        for a transaction over the caps, whose attempts are delta claims naming it, and
+        which is also rejected once any of its stored tasks has `mergeFailureLimit`
+        [failed attempts](#attempts-and-rejection). The next epoch starts again with full
+        caps.
 
       * For every kind, the builder recomputes the manifest's statistics from the segment
         entries, as [the manifest format](formats/manifest.md) specifies.
@@ -726,7 +730,8 @@ One builder invocation builds one index, and may commit several epochs before it
 
 Every attempted or committed epoch produces one build record (see
 [observability](observability.md)) with an outcome of `committed`, `nothingPending`,
-`claimHeld`, `commitLost`, `abandonedTimeout`, `backPressure`, or `failed`.
+`claimHeld`, `commitLost`, `abandonedTimeout`, `backPressure`, `inProgress` (a stored-task
+job stopped with tasks left; see [rebuild modes](#rebuild-modes)), or `failed`.
 
 ### Where builds run
 
@@ -825,43 +830,158 @@ scan        one task per 64 parts: list every operation's ID, version, kind, pos
 plan        once every scan is stored: pick each document's winning upsert (the version
                rule, then the delete versions), and cut slices where the running unit
                count reaches maxSegmentUnits, in part and operation order
-statistics  one task per 64 parts: count the range's winning documents (pass 2)
+statistics  one task per 64 parts, and per segment's survivors: count the range's winning
+               documents (pass 2)
 pairs       only with a pair variant: once the summed statistics choose the common words,
-               one task per 64 parts counts the range's pair terms (pass 3)
+               one task per 64 parts, and per segment's survivors, counts the range's
+               pair terms (pass 3)
 write       once every count is stored and summed: one task per slice writes its
                segment with the summed counts and the current salt, to both tiers
 commit      once every slice is written: claim the epoch and commit it, adopting the
-               slices' segments as they are, then delete the job's stored outputs
+               slices' segments as they are; garbage collection deletes the job's folder
 ```
 
    * **Tasks are idempotent.** A task's output is a function of the transaction, of the
-     epoch it is built on, and of earlier stages' outputs, stored with create-if-absent
-     under `indexes/{index}/rebuilds/{commitKsuid}/`, named by the transaction's commit
-     ID. A task that runs twice, on two workers, or
-     again after a crash, changes nothing; when two write tasks race, the first stored
-     output wins and the other's segment is never referenced.
+     epoch it is built on, and of earlier stages' outputs, stored with create-if-absent in
+     the job's folder ([the job folder](#the-job-folder)). A task that runs twice, on two
+     workers, or again after a crash, changes nothing; when two write tasks race, the
+     first stored output wins and the other's segment is never referenced.
    * **Counts sum.** Each counting task stores its range's counts, and the builder sums
      them. Sums do not depend on order, so the summed counts are the counts a single pass
      would make.
    * **No claim until the end.** Tasks run before any claim, because computing an output
      twice is harmless. Only the commit claims the epoch, so a rebuild of any length never
-     holds a claim past its deadline. While a job is in progress, the builder starts no
-     other epoch for the index; later transactions wait behind it in commit order, as
-     they must. The job reads the survivors, the delete versions, and the documents its
-     deletes match from epoch N, so it commits only as epoch N + 1; if another epoch
-     commits first, such as a rollback, the job starts over on the new epoch.
+     holds a claim past its deadline. While a job is
+     [in progress](#jobs-in-progress), the builder starts no other epoch for the index;
+     later transactions wait behind it in commit order, as they must. The job reads the
+     survivors, the delete versions, and the documents its deletes match from epoch N, so
+     it commits only as epoch N + 1; if another epoch commits first, such as a rollback,
+     the job starts over on the new epoch, in a new folder.
    * **Writes go to both tiers.** A write task copies its own segment's objects to the
      serving tier, so the commit copies nothing, however large the index.
    * **Collisions.** A write task that finds a term-key collision stores that fact instead
      of a segment; every slice is then written again with the next salt.
    * **Garbage collection keeps job segments.** A long serial rebuild can outlast
      `orphanSeconds`, so collection never deletes a segment object a stored write output
-     lists ([Garbage collection](garbage-collection.md)).
-   * **Every invocation advances.** An invocation runs at least one task, so a serial
-     rebuild never stalls, as long as one task fits within the host's limit; the budget
-     should leave room for the longest task, a slice's write.
+     of a job in progress lists, and deletes a job's folder only once the job is applied,
+     superseded, or rejected ([data objects](garbage-collection.md#step-3-data-objects)).
+   * **Every invocation advances.** An invocation runs at least one task that no other
+     runner holds, so a serial rebuild never stalls, as long as one task fits within the
+     host's limit; the budget leaves room for the longest task, a slice's write.
    * **Merges run in one invocation.** A merge still streams in a single invocation; an
      index too large to merge within a host's limit should be rebuilt instead.
+
+#### The job folder
+
+A job's stored outputs live under one folder per transaction and base epoch:
+`indexes/{indexId}/rebuilds/{commitKsuid}/{epoch}/`, where `{commitKsuid}` is the
+transaction's commit ID and `{epoch}` is epoch N, the epoch the job builds on, in the
+12-digit form of the commit log. A job that starts over on a new epoch writes a new
+folder, so no output computed against one epoch is ever read against another. The folder
+holds, durable tier only:
+
+```text
+scan/{nnnnnn}.json           a scan task's operations, or one segment's survivors
+plan.json                    the plan: the winners and the slices
+statistics/{nnnnnn}.json     a statistics task's counts
+pair-words.json              the common words chosen from the summed statistics
+pairs/{nnnnnn}.json          a pairs task's counts
+counts.json                  the summed counts the write tasks use
+write/{salt}/{nnnnnn}.json   a write task's result for one slice at one salt
+attempts/{task}/{nnn}.json   one task attempt; {task} is the task's output key less .json
+```
+
+`{nnnnnn}` is the task's number within its stage, 6 zero-padded digits from `000000`.
+Each counting stage (scan, statistics, and pairs) has one task per 64 parts, task *i*
+covering parts 64*i* + 1 to 64*i* + 64 (or to the last part), and, for a rebuild, one
+more per segment of epoch N, numbered after those, for the survivors of the segment at
+that position in epoch N's `segments`. Write task *j* writes slice *j*. `{salt}` is the
+term-key salt in decimal, and `{nnn}` an attempt number, 3 zero-padded digits from `000`.
+Every object is JSON, written once with create with confirmation:
+
+| Output | Contents |
+| --- | --- |
+| Scan | One array per operation in the range, in part and operation order: `[id, version, isUpsert, part, index, units]`, with `version` as a decimal string, `part` and `index` the operation's part number and zero-based line, and `units` the upsert's document plus its children (0 for a delete). A survivor task lists its segment's survivors the same way, as upserts in ordinal order, with `part` the number of parts plus 1 plus the segment's position and `index` the survivor's segment-local ordinal, so survivors sort after every operation, segment by segment |
+| Plan | `documentCount`, the winning documents; `winners`, each part number's winning line indexes, ascending; and `slices`, each with `ordBase` and the `[part, index]` positions `start` (first winner) and `end` (after the last) |
+| Statistics, pairs | The range's corpus counts: document and child counts, each text variant's total length and non-empty units, and each term's document frequency (pair terms only, for pairs) |
+| Pair words | The common words of each pair variant, keyed by field variant, each list sorted |
+| Counts | The sum of every statistics and pairs output, in the same form |
+| Write | `{ "collision": true }` when the slice found a term-key collision at that salt; otherwise `collision` false, `entry`, the segment entry, `keys`, every object key the segment wrote, and `termKeyCollisions` |
+| Attempt | `builder`, the runner's identifier; `nonce`, random hexadecimal, as in a claim; and `limitSeconds`, the time the runner had left when it started, at most `maxMergeSeconds` |
+
+The plan picks winners by the version rule over every scan output, in part and index
+order, then drops those the delete versions remove, then cuts slices where the running
+unit count reaches `maxSegmentUnits`; a single-invocation rebuild orders its documents
+the same way, which is what makes every mode build the same segments. Job
+outputs are internal to the builder: a job is always resumed by the implementation that
+started it, so their exact JSON is not part of the index format.
+
+#### Attempts and rejection
+
+Before a runner starts a task, it creates the task's next attempt marker, as a builder
+creates a claim: it lists `attempts/{task}/`, and if there is none it creates `000`, if
+the newest is younger than its lease it leaves the task to the runner holding it, and
+otherwise it creates the next number; a marker another runner created first means that
+runner holds the task. An attempt's lease is its `limitSeconds` plus 300 seconds, so it
+outlives every runner that respects its own deadline.
+
+An attempt has **failed** once its lease has passed and the task still has no output.
+When any task of a job has `mergeFailureLimit` failed attempts, the job is rejected: the
+next builder to take it claims epoch N + 1, writes a quarantine report with reason
+`build failure`, and commits an `advance` epoch that records the transaction in `recent`,
+as for a replace whose rebuild claims fail (step 3) or a transaction over the caps whose
+attempts fail (step 5). A task that always runs out of memory or time therefore stops
+blocking the index after `mergeFailureLimit` tries, and is reported, instead of freezing
+it.
+
+#### Jobs in progress
+
+A job is **in progress** while its folder for the newest epoch N holds any object and its
+transaction is still pending against epoch N, neither applied nor rejected. No claim marks
+it, so a builder learns of it from the folder: in step 3, when the first pending
+transaction is a replace or a transaction over the caps, it lists
+`rebuilds/{commitKsuid}/{epoch}/` with a limit of one key. While the job is in progress,
+the builder starts no delta and no merge; it continues the job, or exits when its host
+cannot run the job's tasks.
+
+#### Resuming across invocations
+
+A coordinator, the invocation driving a job, keeps nothing between invocations: each one
+reconstructs the job from its folder. It finds the earliest stage whose outputs are
+incomplete, checking each task's output with `head` and taking a stage it found complete
+as complete for the rest of the invocation, since outputs are never removed while the job
+is in progress. Between stages it does the cheap steps the finished stages allow (the
+plan, the pair words, the summed counts, and the next salt after a collision), each
+stored with create with confirmation, so two coordinators that race agree on the stored
+result. It then runs the stage's tasks that have no output and no attempt within its
+lease:
+
+   * **`serial`** runs them one at a time, in task order, starting tasks until
+     `rebuildBudgetMillis` has passed since the invocation began.
+   * **`parallel`** hands every one of them to the host's `runRebuildTasks` hook, which
+     runs each as `Engine.runRebuildTask` on any worker and returns once each has stored
+     its output or failed, or once the coordinator's budget has passed; the coordinator
+     then lists the stage again. Without the hook,
+     the coordinator runs counting tasks a few at a time and write tasks one at a time
+     itself.
+
+In either mode, when the budget passes with tasks left, or when every remaining task is
+held by another runner, the invocation stops and returns the build record outcome
+`inProgress`. The next invocation, which the host may start at once and the scheduled
+sweep always starts eventually, resumes from the folder. Once every slice's write output
+is stored at one salt, the coordinator claims epoch N + 1 and commits it, adopting the
+slices' segments as they are; the folder stays until garbage collection deletes it.
+
+#### Options
+
+`rebuildMode`, `rebuildBudgetMillis`, and `maxSegmentUnits` are builder options, set by
+the host, not index settings:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `rebuildMode` | `single` | How a rebuild fits the host (the table above) |
+| `rebuildBudgetMillis` | The host's remaining time when the invocation starts, minus 300,000; unlimited on a host with no time limit | How long a coordinator keeps starting tasks. The reserve covers the longest task, a slice's write, so the invocation ends within its host's limit |
+| `maxSegmentUnits` | 500,000 | The units (documents plus children) a write holds before it cuts a segment ([bounded memory](#bounded-memory)) |
 
 ## Merging
 
