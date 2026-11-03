@@ -32,26 +32,26 @@ list in key order; the serving tier is listed only by garbage collection's daily
 which needs no order.
 
 **Local.** Both tiers are directories on one machine, served by the file-system adapter
-from `@silvermine/quarry/store-fs`, which provides the same atomic create-if-absent as S3
-through `link(2)` ([file-system adapter](storage.md#file-system-adapter)). Every process
-that shares the directories must run on the same machine.
+in the `quarry` crate's `storage` module, which provides the same atomic create-if-absent
+as S3 through `link(2)` ([file-system adapter](storage.md#file-system-adapter)). Every
+process that shares the directories must run on the same machine.
 
-**Local against remote.** The local hosts below run with the S3 adapter from
-`@silvermine/quarry/store-s3` and the poller. This mode exists to test real S3 behavior
+**Local against remote.** The local hosts below run with the S3 adapter of the `quarry`
+crate's `s3` feature and the poller. This mode exists to test real S3 behavior
 (conditional writes, listing, checksums, and storage time) without deploying. It is
 guarded by an allow list (below).
 
-**Remote.** The Lambda hosts from `@silvermine/quarry/lambda` run with the S3 adapter. The
+**Remote.** The Lambda hosts from the `quarry-lambda` crate run with the S3 adapter. The
 durable tier is a general-purpose bucket and the serving tier is a directory bucket in the
 same region as the query workers.
 
 **Query workers on a function host.** One search function serves every index, and an
 instance's memory cannot hold them all. A function host usually gives each instance
 ephemeral local storage that lasts across its invocations, so the search host configures
-the engine's `diskCache` with a folder there, a `maxBytes` that leaves room for anything
+the engine's `disk_cache` with a folder there, a `max_bytes` that leaves room for anything
 else using that storage, and, when segment metadata or other small reads are larger than
-4 MiB, a larger `maxObjectBytes`. When the function serves many indexes with uneven
-traffic, such as one index per language, it also sets `hotIndexes` to the number of
+4 MiB, a larger `max_object_bytes`. When the function serves many indexes with uneven
+traffic, such as one index per language, it also sets `hot_indexes` to the number of
 indexes whose data should stay in memory, so a rarely searched index does not evict a
 popular one's. Both are optional, and neither changes results
 ([caches](query.md#caches-cold-workers-and-warm-workers)).
@@ -90,25 +90,28 @@ The core exposes six entry points, and a host is a thin wrapper that calls them:
 
 | Entry point | Does | Returns |
 | --- | --- | --- |
-| `search(indexId, request)` | Runs one query ([query](query.md)) | Hits and a query record |
-| `get(indexId, ids, epoch, claims)` | Reads documents by ID ([get by ID](query.md#get-by-id)) | Each visible document's stored fields and version |
-| `build(indexId)` | Runs the [builder loop](builder.md#the-builder-loop) until no transaction is pending and no merge is due | One build record per epoch it committed or attempted |
-| `runRebuildTask(task)` | Runs one stored task of a rebuild or of a transaction over the epoch caps, and stores its output ([rebuild modes](builder.md#rebuild-modes)) | Nothing; the output is in storage |
-| `gc(indexId)` | Runs [garbage collection](garbage-collection.md) for one index | A collection record |
-| `rollback(indexId, epoch)` | Commits a [rollback](builder.md#rollback) to an epoch in the retention set | A build record with kind `rollback` |
+| `search(index_id, request)` | Runs one query ([query](query.md)) | Hits and read counts. **Planned, not built:** a query record |
+| `get(index_id, ids, epoch, claims)` | Reads documents by ID ([get by ID](query.md#get-by-id)) | Each visible document's stored fields and version |
+| `build(index_id)` | Runs the [builder loop](builder.md#the-builder-loop) until no transaction is pending and no merge is due | One build record per epoch it committed or attempted |
+| `run_rebuild_task(task)` | Runs one stored task of a rebuild or of a transaction over the epoch caps, and stores its output ([rebuild modes](builder.md#rebuild-modes)) | Nothing; the output is in storage |
+| `gc(index_id)` | Runs [garbage collection](garbage-collection.md) for one index | A collection record |
+| `rollback(index_id, epoch)` | Commits a [rollback](builder.md#rollback) to an epoch in the retention set | A build record with kind `rollback` |
 
-Each host passes the records to a [`MetricsSink`](observability.md#sinks). Producers sit
-outside all of this: they commit transactions through the library's producer API, which
-writes parts and commit records through the same `BlobStore` interface
+**Planned, not built:** each host passing the records to a
+[`MetricsSink`](observability.md#sinks). Today the `quarry` command prints each record as
+JSON, and the Lambda build host logs and returns its records.
+
+Producers sit outside all of this: they commit transactions through the library's producer
+API, which writes parts and commit records through the same `BlobStore` interface
 ([producers](producers.md)), so a local test harness and a production ingest service are
 the same kind of program.
 
-| Entry point | Local host (`quarry` command-line tool) | Remote host (`@silvermine/quarry/lambda`) |
+| Entry point | Local host (`quarry` command-line tool) | Remote host (`quarry-lambda`) |
 | --- | --- | --- |
 | `search` | `quarry serve`, an HTTP development server, and `quarry query`, which runs one query from the command line | A Lambda function behind a function URL or another HTTP front end |
 | `get` | `quarry serve`, and `quarry get <index> <id>…` | The same function as `search` |
 | `build` | `quarry build <index>`, which builds one index once, or `quarry build --watch`, which runs the file-system watcher (or, against remote storage, the poller) plus the sweep and builds every index it is woken for | A Lambda function triggered by commit-record notifications and the scheduled sweep, for deltas within the epoch caps. A replace too long to rebuild in one invocation runs in the `serial` or `parallel` [rebuild mode](builder.md#rebuild-modes) on the same functions: an invocation that returns `inProgress` is started again at once, and the sweep resumes any job left behind; merges, and transactions over the epoch caps, run wherever they fit within `maxMergeSeconds`, such as a container task the sweep starts |
-| `runRebuildTask` | `quarry build --rebuild-workers <n>`, which runs that many tasks at once | A function that the build function's `runRebuildTasks` hook invokes once per task, so a stage's tasks run on many instances at once |
+| `run_rebuild_task` | `quarry build --rebuild-workers <n>`, which runs that many tasks at once | A function that the build function's `run_rebuild_tasks` hook invokes once per task, so a stage's tasks run on many instances at once |
 | `gc` | `quarry gc <index>`, which also sweeps the serving tier | A scheduled Lambda function, one run of which each day also sweeps the serving tier ([data objects](garbage-collection.md#step-3-data-objects)) |
 | `rollback` | `quarry rollback <index> <epoch>`, which runs the [rollback](builder.md#rollback) builder job to restore that epoch | An operator-invoked build function call, which must run within `maxDeltaSeconds` |
 

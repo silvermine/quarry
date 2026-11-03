@@ -294,7 +294,7 @@ back *L* + *S*.
    * **Listing.** A builder finds pending commit records by listing
      `changes/{indexId}/commits/`, starting after the greatest possible KSUID with
      timestamp W(*m*) − 1 (that timestamp followed by 16 bytes of `0xFF`), and following
-     `nextStartAfter` until the listing is complete.
+     `next_start_after` until the listing is complete.
    * **Future-dated commit records.** A commit record *c* is future-dated when ts(*c*) is
      more than *S* ahead of its own storage last-modified time, which the listing
      returns. The check uses storage time, not the builder's clock, so every builder
@@ -488,11 +488,11 @@ document wrongly deleted is restored by the producer's next upsert with a higher
 
 One builder invocation builds one index, and may commit several epochs before it exits.
 
-   1. **Read the log.** List `log/` on the durable tier, following `nextStartAfter` until
-      the listing is complete, and read the newest entry, epoch N, and its state object.
-      An empty log means the index does not exist yet; then only a replace can create it,
-      as epoch 1, and any other transaction pending before the first replace is rejected,
-      since there is no schema to validate it against.
+   1. **Read the log.** List `log/` on the durable tier, following `next_start_after`
+      until the listing is complete, and read the newest entry, epoch N, and its state
+      object. An empty log means the index does not exist yet; then only a replace can
+      create it, as epoch 1, and any other transaction pending before the first replace is
+      rejected, since there is no schema to validate it against.
 
    2. **List the pending transactions.** List the pending commit records (see
       [the watermark](#the-watermark)) and read each one. Commit records are small, and
@@ -760,8 +760,8 @@ pass 2   statistics: over the winning upserts that survive the delete versions, 
             variant's common words from those frequencies
 pass 3   pair statistics (only when the schema has a pair variant): count each pair term's
             document frequency and each pair variant's lengths, using those common words
-pass 4   write: collect winning documents in order until they reach maxSegmentUnits units
-            (documents plus children), write them as one base segment, and repeat
+pass 4   write: collect winning documents in order until they reach max_segment_units
+            units (documents plus children), write them as one base segment, and repeat
 ```
 
    * **Survivors stream too.** The survivors are read from epoch N's source rows one
@@ -775,9 +775,9 @@ pass 4   write: collect winning documents in order until they reach maxSegmentUn
      its own largest score, so the same document's score can differ from a one-segment
      build by up to the quantization step. Ranking statistics are unified; quantization
      is per segment, as it already is between a base and its deltas.
-   * **The bound is a host setting.** `maxSegmentUnits` is a builder option, not an index
-     setting, because it depends on the host's memory rather than on the index. A builder
-     with more memory writes fewer, larger segments of the same index. Units only
+   * **The bound is a host setting.** `max_segment_units` is a builder option, not an
+     index setting, because it depends on the host's memory rather than on the index. A
+     builder with more memory writes fewer, larger segments of the same index. Units only
      approximate what a write holds: its memory follows the segment's token occurrences
      and distinct terms, so a corpus of long passages, or one with a large vocabulary,
      needs a lower bound than one of short passages on the same host. The write keeps
@@ -803,16 +803,16 @@ pass 4   write: collect winning documents in order until they reach maxSegmentUn
 ### Rebuild modes
 
 A function host limits how long one invocation runs, and a rebuild of a large index takes
-longer than that: each slice of `maxSegmentUnits` units takes about the same time to write
-whatever the index's size, so a rebuild's time grows with its number of slices. A
-replace is how a rebuild is requested, and the builder option `rebuildMode` picks how
-its rebuild fits the host:
+longer than that: each slice of `max_segment_units` units takes about the same time to
+write whatever the index's size, so a rebuild's time grows with its number of slices. A
+replace is how a rebuild is requested, and the builder option `rebuild_mode` picks how its
+rebuild fits the host:
 
 | Mode | How the rebuild runs | Use it when |
 | --- | --- | --- |
 | `single` | The four passes in one invocation, holding nothing between passes but the counts (the default) | The host has no time limit, or the index rebuilds well within one |
-| `serial` | Stored tasks, one at a time; an invocation starts tasks until `rebuildBudgetMillis` has passed, then returns `inProgress`, and the next invocation continues | The host has a time limit and the rebuild can take as many invocations as it needs |
-| `parallel` | Stored tasks, every task of a stage at once, through the host's `runRebuildTasks` (each task runs as `Engine.runRebuildTask` on any worker); without that hook, counting tasks run a few at a time in the builder itself and write tasks one at a time, since each holds a slice in memory. The `quarry` command's `--rebuild-workers` option runs tasks in that many child processes | The rebuild should finish quickly, and the host can run many workers |
+| `serial` | Stored tasks, one at a time; an invocation starts tasks until `rebuild_budget_millis` has passed, then returns `inProgress`, and the next invocation continues | The host has a time limit and the rebuild can take as many invocations as it needs |
+| `parallel` | Stored tasks, every task of a stage at once, through the host's `run_rebuild_tasks` hook, a method of its `BuilderHost` (each task runs as `Engine::run_rebuild_task` on any worker); without that hook, counting tasks run a few at a time in the builder itself and write tasks one at a time, since each holds a slice in memory. The `quarry` command's `--rebuild-workers` option runs that many tasks at once | The rebuild should finish quickly, and the host can run many workers |
 
 Every mode builds the same index: the same documents in the same segments, at the same
 ordinals, scored with the same statistics, so a deployment can change modes between
@@ -829,7 +829,7 @@ scan        one task per 64 parts: list every operation's ID, version, kind, pos
                the survivors
 plan        once every scan is stored: pick each document's winning upsert (the version
                rule, then the delete versions), and cut slices where the running unit
-               count reaches maxSegmentUnits, in part and operation order
+               count reaches max_segment_units, in part and operation order
 statistics  one task per 64 parts, and per segment's survivors: count the range's winning
                documents (pass 2)
 pairs       only with a pair variant: once the summed statistics choose the common words,
@@ -911,7 +911,7 @@ Every object is JSON, written once with create with confirmation:
 
 The plan picks winners by the version rule over every scan output, in part and index
 order, then drops those the delete versions remove, then cuts slices where the running
-unit count reaches `maxSegmentUnits`; a single-invocation rebuild orders its documents
+unit count reaches `max_segment_units`; a single-invocation rebuild orders its documents
 the same way, which is what makes every mode build the same segments. Job
 outputs are internal to the builder: a job is always resumed by the implementation that
 started it, so their exact JSON is not part of the index format.
@@ -957,13 +957,12 @@ result. It then runs the stage's tasks that have no output and no attempt within
 lease:
 
    * **`serial`** runs them one at a time, in task order, starting tasks until
-     `rebuildBudgetMillis` has passed since the invocation began.
-   * **`parallel`** hands every one of them to the host's `runRebuildTasks` hook, which
-     runs each as `Engine.runRebuildTask` on any worker and returns once each has stored
-     its output or failed, or once the coordinator's budget has passed; the coordinator
-     then lists the stage again. Without the hook,
-     the coordinator runs counting tasks a few at a time and write tasks one at a time
-     itself.
+     `rebuild_budget_millis` has passed since the invocation began.
+   * **`parallel`** hands every one of them to the host's `run_rebuild_tasks` hook, which
+     runs each as `Engine::run_rebuild_task` on any worker and returns once each has
+     stored its output or failed, or once the coordinator's budget has passed; the
+     coordinator then lists the stage again. Without the hook, the coordinator runs
+     counting tasks a few at a time and write tasks one at a time itself.
 
 In either mode, when the budget passes with tasks left, or when every remaining task is
 held by another runner, the invocation stops and returns the build record outcome
@@ -974,14 +973,14 @@ slices' segments as they are; the folder stays until garbage collection deletes 
 
 #### Options
 
-`rebuildMode`, `rebuildBudgetMillis`, and `maxSegmentUnits` are builder options, set by
-the host, not index settings:
+`rebuild_mode`, `rebuild_budget_millis`, and `max_segment_units` are builder options, set
+by the host, not index settings:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `rebuildMode` | `single` | How a rebuild fits the host (the table above) |
-| `rebuildBudgetMillis` | The host's remaining time when the invocation starts, minus 300,000; unlimited on a host with no time limit | How long a coordinator keeps starting tasks. The reserve covers the longest task, a slice's write, so the invocation ends within its host's limit |
-| `maxSegmentUnits` | 500,000 | The units (documents plus children) a write holds before it cuts a segment ([bounded memory](#bounded-memory)) |
+| `rebuild_mode` | `single` | How a rebuild fits the host (the table above) |
+| `rebuild_budget_millis` | The host's remaining time when the invocation starts, minus 300,000; unlimited on a host with no time limit | How long a coordinator keeps starting tasks. The reserve covers the longest task, a slice's write, so the invocation ends within its host's limit |
+| `max_segment_units` | 500,000 | The units (documents plus children) a write holds before it cuts a segment ([bounded memory](#bounded-memory)) |
 
 ## Merging
 
@@ -1092,7 +1091,7 @@ and never publishes a manifest whose objects are gone. If nobody committed epoch
 meanwhile, no log entry is later than its objects, so garbage collection keeps them, and
 its late commit is valid.
 
-**A `putIfAbsent` response is lost.** The write succeeded, but the writer saw a timeout,
+**A `put_if_absent` response is lost.** The write succeeded, but the writer saw a timeout,
 and its retry reports `exists`. Create with confirmation compares the stored checksum with
 the writer's own body: a match means the writer created it, and it carries on
 ([storage](storage.md#create-with-confirmation)). This holds for claims (the nonce makes

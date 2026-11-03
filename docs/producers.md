@@ -550,7 +550,7 @@ A **delete** names the document and a version:
 | --- | --- |
 | `id` | Non-empty UTF-8 string of at most 512 bytes, unique within the index. It is the stable document key, and the final ranking tie-break compares it as bytes |
 | `op` | `"upsert"` or `"delete"` |
-| `version` | Integer from 0 to 2⁵³ − 1 that never decreases for a document, on the index's one version scale. Always present in a part: the library writes the caller's version or the transaction's begin time. Two different bodies for one document must never share a version. See [versions](#versions) and [the version rule](builder.md#the-version-rule) |
+| `version` | An integer that never decreases for a document, on the index's one version scale. The API takes it as a `u64`, and the index stores it as one; in a part or a commit record it is a JSON number, and, as an interchange rule, it must be from 0 to 2⁵³ − 1, the integers every JSON implementation reads exactly, so the library refuses a larger one. Always present in a part: the library writes the caller's version or the transaction's begin time. Two different bodies for one document must never share a version. See [versions](#versions) and [the version rule](builder.md#the-version-rule) |
 | Text fields | An object keyed by variant name. Each value is the array of that variant's tokens in order, so a token's index in the array is its position (used by phrase scoring). A [pair variant](ranking.md#pair-terms) is never sent: the builder derives its tokens from its source variant |
 | `keyword` fields | Always an array of strings, even for one value |
 | `date` fields | An ISO 8601 date (`YYYY-MM-DD`, meaning midnight UTC) or a date-time with an offset; stored as milliseconds since the Unix epoch, UTC |

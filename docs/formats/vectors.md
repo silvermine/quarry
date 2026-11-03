@@ -28,8 +28,8 @@ number: is it positive or negative? That shrinks each vector 32-fold (1,024 numb
 
 Comparing two signatures is cheap: the Hamming distance, the number of bits where they
 differ, is an exclusive-or (XOR) followed by a population count (popcount, counting the
-1-bits in a word). Processors do this at memory speed, and even a software popcount in a
-scripting runtime scans signatures quickly. That makes signatures a good prefilter.
+1-bits in a word), and processors do both at memory speed. That makes signatures a good
+prefilter.
 
 Sign-bit quantization is a published, well-characterized technique, and how much ranking
 quality it retains depends on the embedding model. That is exactly why Quarry never ranks

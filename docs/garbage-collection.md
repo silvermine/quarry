@@ -19,10 +19,10 @@ and it protects anything a running job could still need by the largest limit any
 could be running under. [The safety argument](#the-safety-argument) at the end shows why
 no reader or builder can lose an object it still needs.
 
-A collection run handles one index. It is the `gc(indexId)` entry point, run by
-`quarry gc <index>` locally or by a scheduled function remotely (see
-[run modes](run-modes.md)), and it returns one collection record (see
-[observability](observability.md)).
+A collection run handles one index. It is the `gc(index_id)` entry point, run by
+`quarry gc <index>` locally (see [run modes](run-modes.md)), and it returns one collection
+record (see [observability](observability.md)). **Planned, not built:** a scheduled
+Lambda function that runs it remotely; until then a deployment's own program calls it.
 
 ## Clocks and ages
 

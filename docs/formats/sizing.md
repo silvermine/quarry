@@ -126,5 +126,5 @@ Posting data dominates memory, and the scan target and the int8 dimension count 
 main levers on the bytes a vector query reads. A worker serving several large indexes
 evicts least-recently-used blocks; the cost of thrashing is latency, never correctness,
 because every block is immutable and can be fetched again. A [disk
-cache](../query.md#the-disk-cache) keeps only reads up to its `maxObjectBytes`, 4 MiB by
+cache](../query.md#the-disk-cache) keeps only reads up to its `max_object_bytes`, 4 MiB by
 default, so it keeps the segment metadata of a segment this size.

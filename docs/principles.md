@@ -196,8 +196,8 @@ emulate locally and operate remotely, so the core depends on none.
 
 **What it rules out.**
 
-   * AWS SDK calls, or any cloud SDK, in the core. The S3 adapter treats the AWS SDK as an
-     optional peer dependency.
+   * AWS SDK calls, or any cloud SDK, in the core. Only the S3 adapter uses the AWS SDK,
+     and it compiles only with the `quarry` crate's `s3` feature.
    * Engine features that need storage operations beyond the five, such as overwrite,
      compare-and-swap, or server-side queries.
    * Coordinating through a cloud queue, such as an SQS FIFO queue per index.

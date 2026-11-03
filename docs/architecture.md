@@ -132,7 +132,7 @@ and the first few are just slower.
      tables, manifests, and similar structures. A worker therefore never re-decompresses
      or re-parses the same data on every query. The rule generalizes: for immutable data,
      cache the most-processed form you will reuse.
-   * **The disk cache**, when the engine is given `diskCache`, keeps small reads (up to
+   * **The disk cache**, when the engine is given `disk_cache`, keeps small reads (up to
      4 MiB by default) as local files, such as on a function host's ephemeral storage, so
      an instance's later queries skip those reads even after memory has let them go. It
      copies a read to disk after the read returns, so no request waits on it, and on start
@@ -173,7 +173,7 @@ dictionary blocks. A worker never loads a whole vector matrix or row
 map: query workers are stateless and each one serves every index, so a worker can never
 count on any index being cached, and every query reads only the vector ranges it needs.
 A worker serving several large indexes evicts by least-recent use, unless the
-engine is given `hotIndexes`: then memory keeps only the objects of the most queried
+engine is given `hot_indexes`: then memory keeps only the objects of the most queried
 indexes, and the others' objects serve their query and are let go, so a rarely searched
 index never evicts a popular one's data ([hot
 indexes](query.md#memory-for-the-most-queried-indexes)). The cost of thrashing is latency,
@@ -267,24 +267,24 @@ clear which one is meant:
 When unqualified, "merge" in these documents means segment compaction, and "fusion" means
 rank fusion.
 
-## Package layout
+## Crate layout
 
-Quarry is one npm package, `@silvermine/quarry`, with subpath exports that keep optional
-dependencies out of the core:
+Quarry is a Rust library and the hosts built on it, crates of one Cargo workspace. A Cargo
+feature keeps the cloud SDK out of every build that does not need it:
 
-| Import path | Contents |
+| Crate | Contents |
 | --- | --- |
-| `@silvermine/quarry` | The core: formats, manifest and commit log, query, build, gc, cache, metrics, and the four interfaces |
-| `@silvermine/quarry/producer` | The producer API (`Producer` and `Transaction`): validation against the live schema, parts and commit records, replaces, synonym sets, and transaction status |
-| `@silvermine/quarry/store-fs` | File-system `BlobStore` and file-system watcher change source |
-| `@silvermine/quarry/store-s3` | S3 `BlobStore`, and the S3-notification and poller change sources (the AWS SDK is an optional peer dependency) |
-| `@silvermine/quarry/testing` | Counting store, latency store, fixed clock, and read-budget helpers |
-| `@silvermine/quarry/lambda` | Lambda hosts for search, build, and gc |
+| `quarry` | The library. Its core: formats, manifest and commit log, query, build, gc, cache, metrics, and the `BlobStore` and `Clock` interfaces. Its `producer` module, the producer API (`Producer` and `Transaction`): validation against the live schema, parts and commit records, replaces, synonym sets, and transaction status. Its `storage` module's file-system `BlobStore`. Its `testing` module: in-memory store, counting store, latency store, and fixed clock |
+| `quarry` with feature `s3` | The S3 and S3 Express One Zone `BlobStore` adapters: everything in the library that needs the AWS SDK. The feature is on by default; a build without it, such as a local-only tool, compiles no cloud SDK at all |
+| `quarry-cli` | The `quarry` command-line tool, including the file-system watcher, the poller, and the sweep behind `quarry build --watch` |
+| `quarry-lambda` | [Lambda hosts](run-modes.md#lambda-hosts) for search, build, and stored rebuild tasks. **Planned, not built:** a gc host |
+| `quarry-bench` | A development tool, not published: runs the requests in golden files over a local index, checks that each returns exactly the golden hits, and compares wall and processor time with the times the golden run recorded ([testing](testing.md#golden-tests)) |
 
-The command-line tool is `quarry`: `quarry serve` (a development HTTP server),
-`quarry query` (one query), `quarry build` and `quarry build --watch`, `quarry gc`, and
-`quarry rollback` (restore an earlier epoch). The [run modes](run-modes.md) document
-describes the hosts.
+The command-line tool is `quarry`: `quarry query` (one query), `quarry get` (documents by
+ID), `quarry build` and `quarry build --watch`, `quarry gc`, `quarry rollback` (restore an
+earlier epoch), and `quarry load` and `quarry write` (commit documents from JSON Lines
+files). The [run modes](run-modes.md#the-command-line-tool) document describes its options
+and the hosts. **Planned, not built:** `quarry serve`, a development HTTP server.
 
 ### The core's interfaces
 
@@ -293,9 +293,9 @@ never imports a cloud SDK. The table also lists the two planned ones:
 
 | Interface | Contract | Specified in |
 | --- | --- | --- |
-| `BlobStore` | Five operations: get (whole or a byte range), metadata lookup (`head`), create-if-absent (`putIfAbsent`), listing (ordered and paged after a key on the durable tier), and delete, with atomic creates, strong consistency, checksums, and storage-side timestamps | [Storage](storage.md) |
-| Change source | Calls back with an index identifier when an index may have new input | [Run modes](run-modes.md) |
-| Metrics sink | Receives each query, build, and collection record | [Observability](observability.md) |
+| `BlobStore` | Five operations: get (whole or a byte range), metadata lookup (`head`), create-if-absent (`put_if_absent`), listing (ordered and paged after a key on the durable tier), and delete, with atomic creates, strong consistency, checksums, and storage-side timestamps | [Storage](storage.md) |
+| Change source | **Planned, not built:** as an interface. Calls back with an index identifier when an index may have new input | [Storage](storage.md#changesource) and [run modes](run-modes.md#change-sources) |
+| Metrics sink | **Planned, not built:** receives each query, build, and collection record | [Storage](storage.md#metricssink) and [observability](observability.md#sinks) |
 | Clock | Returns the current time in milliseconds since the Unix epoch | [Testing](testing.md) |
 
 The engine takes a durable store, a serving store, and a clock. Waking builders belongs to
@@ -315,6 +315,7 @@ the build host, not the core.
 | `storage` | The `BlobStore` interface, storage keys, and the disk cache | [Storage](storage.md) and [query](query.md#the-disk-cache) |
 | `metrics` | The query, build, and collection record types and their per-round accounting | [Observability](observability.md) |
 
-The adapters in `store-fs` and `store-s3` implement `BlobStore` and the change sources,
-and the producer library shares the core's `formats` for KSUIDs, parts, and commit
-records, so a producer and a builder can never disagree about a name or a line.
+The file-system adapter and, with the `s3` feature, the S3 adapters implement `BlobStore`
+and the change sources, and the `producer` module shares the core's `formats` for KSUIDs,
+parts, and commit records, so a producer and a builder can never disagree about a name or
+a line.

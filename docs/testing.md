@@ -4,16 +4,21 @@ Quarry's performance comes from reading few, small, predictable objects: a bound
 of dependent storage rounds per query, and a known set of blocks in each. That property
 can regress silently. A change that adds one extra round, or fetches a whole posting file
 where it used to fetch a block, still returns correct results; it is just slower in
-production. So Quarry tests the reads themselves, locally and deterministically, instead
-of relying on latency measurements that a laptop cannot make meaningfully.
+production. So the plan is to test the reads themselves, locally and deterministically,
+instead of relying on latency measurements that a laptop cannot make meaningfully.
 
-The tools for this ship in `@silvermine/quarry/testing`: a counting store, a latency
-store, a fixed clock, and read-budget helpers. They work because the engine reaches
+The tools for this ship in the `quarry` crate's `testing` module: an in-memory store, a
+counting store, a latency store, and a fixed clock. They work because the engine reaches
 storage only through the [`BlobStore` interface](storage.md#blobstore) and time only
 through the [`Clock` interface](storage.md#clock), so a test can wrap or replace both
 without touching the engine. Wall-clock latency is still validated, but only remotely,
-from the same region as the buckets
-([run modes](run-modes.md#where-performance-is-checked)).
+from the same region as the buckets ([run
+modes](run-modes.md#where-performance-is-checked)).
+
+**Planned, not built:** [read-budget tests](#read-budget-tests) and their helpers. No test
+uses the counting store or the latency store yet; the suite uses the in-memory store and
+the fixed clock. [What the suite covers](#what-the-suite-covers) describes the tests that
+exist.
 
 ## Counting store
 
@@ -172,14 +177,15 @@ commit. The design:
      contents and check the bytes match exactly. This pins the formats independently of
      the builder, so an independent implementation can be checked against the same
      fixtures.
-   * **Concurrency.** Tests race many concurrent `putIfAbsent` calls on one key against
-     each adapter and assert exactly one `created`, and that no reader ever sees a partial
-     object. Tests drop the response of a successful create and assert that
-     [create with confirmation](storage.md#create-with-confirmation) reports `created` on
-     the retry. Tests run two builders against one index at once and assert that exactly
-     one commits each epoch, that the loser's build record reports `claimHeld` or
-     `commitLost`, that readers only ever see whole epochs, and that garbage collection
-     later removes the loser's objects.
+   * **Concurrency.** Tests race many concurrent `put_if_absent` calls on one key against
+     every adapter, not only the file-system one, and assert exactly one `created`, and
+     that no reader ever sees a partial object. Tests drop the response of a successful
+     create and assert that [create with
+     confirmation](storage.md#create-with-confirmation) reports `created` on the retry.
+     Tests run two builders against one index at once and assert that exactly one commits
+     each epoch, that the loser's build record reports `claimHeld` or `commitLost`, that
+     readers only ever see whole epochs, and that garbage collection later removes the
+     loser's objects.
    * **Crash points.** Tests stop a builder at each step of the commit order: after
      writing some segment objects, after writing all of them, partway through the mirror
      to the serving tier, after the mirror but before the commit-log entry, and after the

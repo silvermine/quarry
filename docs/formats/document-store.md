@@ -97,7 +97,7 @@ never these, and query workers never read them. A row holds:
 | Key | Contents |
 | --- | --- |
 | `id` | The document identifier |
-| `version` | The document's version, as a decimal string so 64-bit values survive JSON |
+| `version` | The document's version, as a decimal string |
 | `text` | Document-unit text fields: field, then variant, then the token array |
 | `keywords` | Keyword field values: field, then the array of values |
 | `values` | `date` and `number` field values; dates in milliseconds since the Unix epoch |

@@ -90,19 +90,20 @@ warm worker every box except the vector reads is a cache hit and costs nothing.*
 
 ## Serving model
 
-Quarry's query side is two library entry points: `search(indexId, request)`, which returns
-hits and a query record ([Observability](observability.md)), and
-`get(index, ids, epoch, claims)`, which returns documents by ID ([get by ID](#get-by-id)).
+Quarry's query side is two library entry points: `search(index_id, request)`, which
+returns hits and read counts ([response](#response)), and `get(index, ids, epoch,
+claims)`, which returns documents by ID ([get by ID](#get-by-id)).
 
 Search and get are a **trusted internal library API**. The program that calls them
 authenticates its own callers and derives each call's `claims` and `pins` itself; the
 engine takes both as given. An HTTP or other network API for outside callers is a
 separate layer, which does that authentication before it calls the library.
 
-Hosts wrap the entry points: locally,
-`quarry serve` (an HTTP development server) and `quarry query` (one query from the command
-line); remotely, the Lambda search host in `@silvermine/quarry/lambda`, behind a function
-URL or another HTTP front end. [Run modes](run-modes.md) describes the hosts.
+Hosts wrap the entry points: locally, `quarry query` (one query from the command line) and
+`quarry get`; remotely, the [Lambda query host](run-modes.md#the-query-host) in the
+`quarry-lambda` crate, which takes a query event rather than an HTTP request, so any HTTP
+front end is the deployment's own. [Run modes](run-modes.md) describes the hosts.
+**Planned, not built:** `quarry serve`, an HTTP development server.
 
 Because no worker owns any data, there is nothing to balance, pin, or warm by hand:
 
@@ -190,20 +191,21 @@ invalidating.*
 Memory is the scarcest thing a worker has: one worker serves every index, and its memory
 cannot hold them all. A function host usually also gives each instance some ephemeral
 local storage, which outlives a single request and costs little. The disk cache puts it to
-use. A deployment configures it with `diskCache` in the engine's options: `directory`, the
-folder to keep files in, such as the host's ephemeral storage; `maxBytes`, the most bytes
-it keeps; and `maxObjectBytes`, the largest read it keeps (4 MiB by default).
+use. A deployment configures it with `disk_cache` in the engine's options: `directory`,
+the folder to keep files in, such as the host's ephemeral storage; `max_bytes`, the most
+bytes it keeps; and `max_object_bytes`, the largest read it keeps (4 MiB by default).
 
-   * **It keeps small reads.** A whole read, or a ranged read, of at most `maxObjectBytes`
-     is kept as a file named by the SHA-256 hash of its key and byte range, and a later
-     read of the same key and range is served from that file. Larger reads pass through,
-     so a vector matrix range or a large posting block never fills the disk.
+   * **It keeps small reads.** A whole read, or a ranged read, of at most
+     `max_object_bytes` is kept as a file named by the SHA-256 hash of its key and byte
+     range, and a later read of the same key and range is served from that file. Larger
+     reads pass through, so a vector matrix range or a large posting block never fills the
+     disk.
    * **It never delays a request.** The copy to disk starts after the read returns, so a
      request never waits on it, and a failed copy only loses that entry.
    * **It passes the rest through.** Listings, existence checks, and writes always go to
      the store.
-   * **It evicts by least-recent use.** When the files pass `maxBytes`, the least recently
-     used are removed until they fit in 90% of it, so eviction is rare.
+   * **It evicts by least-recent use.** When the files pass `max_bytes`, the least
+     recently used are removed until they fit in 90% of it, so eviction is rare.
    * **It survives the instance's next invocation.** On start it indexes the files a
      previous invocation on the same host left behind, so a reused instance starts warm.
 
@@ -219,13 +221,13 @@ one worker serves many indexes (an index per language, say) and traffic is uneve
 of queries for a rarely searched index evicts the data of a popular one, and the popular
 index's next queries pay cold reads again.
 
-`hotIndexes` in the engine's options sets how many indexes keep memory. The engine keeps
+`hot_indexes` in the engine's options sets how many indexes keep memory. The engine keeps
 an exponentially decayed count of queries per index, whose weight halves every 10
 minutes, so it follows recent traffic. The in-process cache keeps a newly loaded object
-only when its key belongs to one of the `hotIndexes` most queried indexes; keys outside
+only when its key belongs to one of the `hot_indexes` most queried indexes; keys outside
 `indexes/` are always kept. Objects of other indexes are used for the query that loaded
 them but not kept in memory; the disk cache, when configured, still keeps them, so those
-indexes' queries stay fast without displacing the popular ones. Without `hotIndexes`,
+indexes' queries stay fast without displacing the popular ones. Without `hot_indexes`,
 every index shares the in-process cache by least-recent use.
 
 ### What a worker keeps warm
@@ -322,18 +324,17 @@ time it last confirmed that epoch was newest.
 
    1. **Choose the epoch.** If the cached epoch was confirmed less than `refreshSeconds`
       ago, use it. Otherwise, list `log/` on the durable tier, starting after the cached
-      epoch's key (from the beginning of `log/` when no epoch is cached), and take the
-      newest entry. Each list request has its own 2-second timeout, and the worker reads
-      at most two pages: the first, and one continuation from its `nextStartAfter`
-      ([Storage](storage.md)). If the listing returns nothing after the cached epoch, the
-      cached epoch is still the newest; either way, record the confirmation time.
-   2. **If the listing fails** (an error, a request's 2-second timeout, or a second page
-      that is still truncated), keep serving the cached epoch and retry the listing on the
-      next query. A worker may do this for at most 15 minutes past the cached epoch's
-      refresh time, that is, until 15 minutes after the moment the listing first became
-      due. After that, it fails the index's queries rather than serve an epoch that
-      garbage collection may already have deleted. A worker with no cached epoch has
-      nothing to fall back on and fails the query.
+      epoch's key (from the beginning of `log/` when no epoch is cached), following each
+      page's `next_start_after` until the listing ends ([Storage](storage.md)), and take
+      the newest entry. The whole listing, however many pages it takes, has one 4-second
+      timeout. If the listing returns nothing after the cached epoch, the cached epoch is
+      still the newest; either way, record the confirmation time.
+   2. **If the listing fails** (an error or the 4-second timeout), keep serving the cached
+      epoch and retry the listing on the next query. A worker may do this for at most 15
+      minutes past the cached epoch's refresh time, that is, until 15 minutes after the
+      moment the listing first became due. After that, it fails the index's queries rather
+      than serve an epoch that garbage collection may already have deleted. A worker with
+      no cached epoch has nothing to fall back on and fails the query.
    3. **Get the manifest.** If the chosen epoch's manifest is not cached, get
       `log/{epoch}.json` from the durable tier. Manifests never change, so a cached
       manifest is valid for as long as its log entry exists.

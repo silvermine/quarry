@@ -253,29 +253,29 @@ operations.
 | --- | --- | --- |
 | `get` | A key, and optionally a byte range given as an offset and a length | The object's bytes, or exactly the requested range of them. Fails with NotFound when the key does not exist |
 | `head` | A key | The object's size in bytes, its CRC64NVME checksum, and its last-modified time in milliseconds since the Unix epoch; or "absent" when the key does not exist |
-| `putIfAbsent` | A key, the body, and the body's CRC64NVME checksum | `created` when this call created the object, or `exists` when an object already had that key |
-| `list` | A prefix, and optionally a `startAfter` key, a `delimiter`, and a `limit`; on an unordered store, a `continuation` instead of `startAfter` and `delimiter` | Entries (each a key with its last-modified time), rolled-up `prefixes`, a `truncated` flag, and, when truncated, `nextStartAfter` (on an unordered store, `continuation`) |
+| `put_if_absent` | A key, the body, and the body's CRC64NVME checksum | `created` when this call created the object, or `exists` when an object already had that key |
+| `list` | A prefix, and optionally a `start_after` key, a `delimiter`, and a `limit`; on an unordered store, a `continuation` instead of `start_after` and `delimiter` | Entries (each a key with its last-modified time), rolled-up `prefixes`, a `truncated` flag, and, when truncated, `next_start_after` (on an unordered store, `continuation`) |
 | `delete` | A key | Success, including when the key does not exist |
 
 There is no overwrite, append, rename, or copy. A copy between tiers is a `get` from one
-store and a `putIfAbsent` on the other.
+store and a `put_if_absent` on the other.
 
 Every `BlobStore` must guarantee:
 
-   * **Atomic create-if-absent.** Of any number of concurrent `putIfAbsent` calls for one
-     key, exactly one returns `created`. No reader ever observes a partial object: an
+   * **Atomic create-if-absent.** Of any number of concurrent `put_if_absent` calls for
+     one key, exactly one returns `created`. No reader ever observes a partial object: an
      object is either absent or complete.
    * **Strong consistency.** A completed write is immediately visible to `get`, `head`,
      and `list`, from every client. A completed delete is immediately visible too.
    * **Ordered, paged listing.** `list` returns entries in ascending UTF-8 byte order of
-     the full key, starting strictly after `startAfter`, with at most `limit` items
+     the full key, starting strictly after `start_after`, with at most `limit` items
      (default 1,000) counting entries and prefixes together. With a `delimiter`, every key
      that contains the delimiter after the prefix is rolled up into one entry in
      `prefixes`: the key up to and including the first such delimiter. A prefix appears
      only when at least one object exists beneath it. When more items remain, `list` sets
-     `truncated` and returns `nextStartAfter`, and the caller continues by passing it as
-     the next `startAfter`. `nextStartAfter` is the last item's key when the page ends on
-     an entry; when the page ends on a rolled-up prefix, it is that prefix with its
+     `truncated` and returns `next_start_after`, and the caller continues by passing it as
+     the next `start_after`. `next_start_after` is the last item's key when the page ends
+     on an entry; when the page ends on a rolled-up prefix, it is that prefix with its
      trailing delimiter replaced by the next byte value (for `/`, the character `0`), so
      the next page starts after every key beneath the prefix instead of listing them
      again. This guarantee is required only of the durable tier.
@@ -283,9 +283,9 @@ Every `BlobStore` must guarantee:
      serving tier, still returns every key under the prefix exactly once across its pages,
      in any order, without `delimiter`; a truncated page carries an opaque `continuation`
      that the caller passes back.
-   * **Checksums.** The store records the checksum passed to `putIfAbsent` and returns it
-     from `head`. A store must reject a body that does not match its checksum rather than
-     record it.
+   * **Checksums.** The store records the checksum passed to `put_if_absent` and returns
+     it from `head`. A store must reject a body that does not match its checksum rather
+     than record it.
    * **Storage time.** Last-modified times come from the storage system (S3's clock, or
      the local file system's modification time), never from a writer's clock. An object's
      last-modified time is when its upload started, not when it completed, so it can show
@@ -298,7 +298,7 @@ Every `BlobStore` must guarantee:
    * **Exact ranges.** A ranged `get` returns exactly the requested bytes or fails. A
      range that extends past the end of the object fails; it never returns fewer bytes.
 
-The serving tier needs `get`, `head`, `putIfAbsent`, and `delete`, plus a complete,
+The serving tier needs `get`, `head`, `put_if_absent`, and `delete`, plus a complete,
 unordered `list` for garbage collection's daily sweep. No protocol depends on its key
 order.
 
@@ -309,8 +309,8 @@ A create can succeed while its response is lost, and the writer's retry then rep
 through one rule:
 
 ```text
-createConfirmed(store, key, body, checksum):
-   result ← store.putIfAbsent(key, body, checksum), retried on transient errors until the caller's deadline
+create_with_confirmation(store, key, body, checksum):
+   result ← store.put_if_absent(key, body, checksum), retried on transient errors until the caller's deadline
    if result = created: return created
    stored ← store.head(key)
    if stored is present and stored.checksum = checksum and stored.size = size(body):
@@ -384,15 +384,15 @@ reproducible in tests ([testing](testing.md)).
 
 ## S3 adapter
 
-The S3 adapter, exported from `@silvermine/quarry/store-s3`, implements `BlobStore` on
-Amazon S3. The AWS SDK is an optional peer dependency of the package.
+The S3 adapter, in the `quarry` crate behind its `s3` feature, implements `BlobStore` on
+Amazon S3. Only that feature depends on the AWS SDK.
 
 | Operation | S3 call | Notes |
 | --- | --- | --- |
 | `get` | `GetObject`, with `Range: bytes=a-b` when ranged, where `a` is the offset and `b` is offset + length − 1 | `NoSuchKey` becomes NotFound. A ranged response shorter than the requested length fails, because S3 truncates a range that runs past the end of the object |
 | `head` | `HeadObject` with `ChecksumMode: ENABLED` | Returns `ContentLength`, the CRC64NVME checksum (base64), and `LastModified`. `NotFound` becomes absent |
-| `putIfAbsent` | One `PutObject` with `If-None-Match: *` and the `x-amz-checksum-crc64nvme` header; never a multipart upload | HTTP 412 Precondition Failed means `exists`. HTTP 409 `ConditionalRequestConflict` (a concurrent conditional write in flight) is retried. S3 rejects a body that fails the checksum |
-| `list` | `ListObjectsV2` with `Prefix`, `StartAfter`, `Delimiter`, and `MaxKeys` | Each entry carries its `LastModified`; `CommonPrefixes` become `prefixes`; `IsTruncated` sets `truncated`, and the adapter computes `nextStartAfter` from the page's last item. On a directory bucket, which neither orders its listings nor supports `StartAfter`, it lists every key under the prefix with `ContinuationToken`, sorts them, and pages the sorted list by `startAfter` itself |
+| `put_if_absent` | One `PutObject` with `If-None-Match: *` and the `x-amz-checksum-crc64nvme` header; never a multipart upload | HTTP 412 Precondition Failed means `exists`. HTTP 409 `ConditionalRequestConflict` (a concurrent conditional write in flight) is retried. S3 rejects a body that fails the checksum |
+| `list` | `ListObjectsV2` with `Prefix`, `StartAfter`, `Delimiter`, and `MaxKeys` | Each entry carries its `LastModified`; `CommonPrefixes` become `prefixes`; `IsTruncated` sets `truncated`, and the adapter computes `next_start_after` from the page's last item. On a directory bucket, which neither orders its listings nor supports `StartAfter`, it lists every key under the prefix with `ContinuationToken`, sorts them, and pages the sorted list by `start_after` itself |
 | `delete` | `DeleteObject` | Idempotent: deleting a missing key succeeds |
 
 **Single-request writes.** Every engine object is written with a single `PutObject`, so
@@ -431,22 +431,22 @@ otherwise, can overwrite an object by mistake:
 ```
 
 With this policy in place S3 refuses `CopyObject` into the bucket, which is why the mirror
-step copies with `get` and `putIfAbsent` rather than a server-side copy. Apply the same
+step copies with `get` and `put_if_absent` rather than a server-side copy. Apply the same
 rule to the serving bucket where its bucket type supports an equivalent condition, and in
 any case grant write access to the serving bucket only to builders.
 
 ## File-system adapter
 
-The file-system adapter, exported from `@silvermine/quarry/store-fs`, implements
+The file-system adapter, in the `quarry` crate's `storage` module, implements
 `BlobStore` on a local directory. Each tier has its own root directory, and a key maps to
 the path `{root}/{key}`. It exists so the whole engine, including its coordination, runs
 on one machine with the same guarantees as S3.
 
-**`putIfAbsent`** writes a new object in steps that make the final name appear atomically
-and only ever point at a complete file:
+**`put_if_absent`** writes a new object in steps that make the final name appear
+atomically and only ever point at a complete file:
 
 ```text
-putIfAbsent(key, body, checksum):
+put_if_absent(key, body, checksum):
    if crc64nvme(body) ≠ checksum: fail                       # match S3's checksum rejection
    dir ← directory of {root}/{key}
    for each missing directory from {root} down to dir, outermost first:
@@ -463,7 +463,7 @@ putIfAbsent(key, body, checksum):
 ```
 
 Every directory the adapter creates is flushed, together with its parent, before
-`putIfAbsent` returns `created`, so a crash can never leave a durable object under a
+`put_if_absent` returns `created`, so a crash can never leave a durable object under a
 directory entry that was lost. The `link` alone decides the outcome. Unlike a rename,
 `link(2)` never replaces an existing name, so of two concurrent writers exactly one
 succeeds and the other gets `EEXIST`. Readers never see a partial file, because the final
@@ -486,8 +486,8 @@ first (below).
      the sidecar itself.
    * `list` walks the directory tree under the prefix, skips temporary files (names
      beginning `.tmp-`) and `.crc` sidecars, reports each file's modification time, sorts
-     the full keys by UTF-8 bytes, and then applies `startAfter`, `delimiter`, and
-     `limit`, computing `nextStartAfter` by the same rule. A directory with no objects
+     the full keys by UTF-8 bytes, and then applies `start_after`, `delimiter`, and
+     `limit`, computing `next_start_after` by the same rule. A directory with no objects
      beneath it produces no entry and no prefix, matching S3.
    * `delete` unlinks the file, then its sidecar, and ignores either being missing. Empty
      directories left behind are harmless, because listing ignores them.

@@ -313,6 +313,6 @@ the buckets.
 
    * [Principles](principles.md), for the rules behind these choices.
    * [Architecture](architecture.md), for the components, tiers, caches, block model, and
-     package layout.
+     crate layout.
    * The [documentation index](README.md), for every document and a suggested reading
      order.
