@@ -263,8 +263,20 @@ fn get_bonus_factor(term: &PlannedTerm, schema: &IndexSchema) -> f64 {
    1.0
 }
 
-/// Round 1: read whole every list that is short enough, and the head of every other.
-async fn read_round_one<'a>(context: &LexicalContext<'a>) -> Result<Vec<TermState<'a>>> {
+/// Flag the segments whose plans have too many terms to skip safely.
+fn list_exhaustive_segments(context: &LexicalContext<'_>) -> Vec<bool> {
+   let mut counts = vec![0usize; context.segments.len()];
+
+   for term in context.terms {
+      counts[term.segment_index] += 1;
+   }
+
+   counts.into_iter().map(|count| count > MAX_SKIPPING_TERMS).collect()
+}
+
+/// Round 1: read whole every list that is short enough, or in a segment scored
+/// exhaustively, and the head of every other.
+async fn read_round_one<'a>(context: &LexicalContext<'a>, exhaustive: &[bool]) -> Result<Vec<TermState<'a>>> {
    let schema = context.schema;
 
    try_join_all(context.terms.iter().map(|term| async move {
@@ -278,7 +290,7 @@ async fn read_round_one<'a>(context: &LexicalContext<'a>) -> Result<Vec<TermStat
       // pruning work entirely.
       if let Some(cached) = cached {
          state.complete = Some(cached);
-      } else if reader.is_whole_read(&term.entry) {
+      } else if exhaustive[term.segment_index] || reader.is_whole_read(&term.entry) {
          state.complete = Some(reader.read_posting_list(&term.entry).await?);
       } else {
          state.head = Some(reader.read_list_head(&term.entry).await?);
@@ -296,26 +308,37 @@ fn plan_round_two(
    candidates: &[LexicalScore],
    context: &LexicalContext<'_>,
 ) -> Vec<(usize, Vec<usize>)> {
-   let mut by_bound: Vec<usize> = (0..states.len()).collect();
+   let segment_count = context.segments.len();
 
-   by_bound.sort_by(|a, b| states[*a].ub.partial_cmp(&states[*b].ub).unwrap_or(std::cmp::Ordering::Equal));
+   // A unit matches only its own segment's terms, so every bound sums one segment's
+   // terms: the prefixes P_g[i], the block bounds, and the essential-complete test.
+   let mut by_bound: Vec<Vec<usize>> = vec![Vec::new(); segment_count];
+   let mut segment_bounds = vec![0.0; segment_count];
 
-   let total_bound = states.iter().fold(0.0, |sum, state| sum + state.ub);
+   for (index, state) in states.iter().enumerate() {
+      by_bound[state.term.segment_index].push(index);
+      segment_bounds[state.term.segment_index] += state.ub;
+   }
 
    let mut essential = vec![false; states.len()];
-   let mut prefix = 0.0;
+   let mut is_essential_complete = vec![true; segment_count];
 
-   for &index in &by_bound {
-      prefix += states[index].ub;
+   for (segment_index, indexes) in by_bound.iter_mut().enumerate() {
+      let mut prefix = 0.0;
 
-      if !is_safely_below(prefix, theta) {
-         essential[index] = true;
+      indexes.sort_by(|a, b| states[*a].ub.partial_cmp(&states[*b].ub).unwrap_or(std::cmp::Ordering::Equal));
+
+      for &index in indexes.iter() {
+         prefix += states[index].ub;
+
+         if !is_safely_below(prefix, theta) {
+            essential[index] = true;
+            is_essential_complete[segment_index] &= states[index].complete.is_some();
+         }
       }
    }
 
-   let is_essential_complete = states.iter().zip(&essential).all(|(state, is_essential)| !is_essential || state.complete.is_some());
-
-   let mut by_segment: Vec<Vec<&LexicalScore>> = vec![Vec::new(); context.segments.len()];
+   let mut by_segment: Vec<Vec<&LexicalScore>> = vec![Vec::new(); segment_count];
    let mut unit_flags: HashMap<(usize, Unit), Arc<Vec<u8>>> = HashMap::new();
    let mut fetches: Vec<(usize, Vec<usize>)> = Vec::new();
 
@@ -328,7 +351,8 @@ fn plan_round_two(
          continue;
       };
 
-      let is_non_essential = is_essential_complete && !essential[index];
+      let segment_index = state.term.segment_index;
+      let is_non_essential = is_essential_complete[segment_index] && !essential[index];
 
       if is_non_essential {
          let term = state.term;
@@ -351,7 +375,7 @@ fn plan_round_two(
          continue;
       }
 
-      let others = total_bound - state.ub;
+      let others = segment_bounds[segment_index] - state.ub;
       let scale = state.term.segment.reader.entry.impact_scale;
       let factor = get_bonus_factor(state.term, context.schema);
       let weight = state.term.weight;
@@ -533,17 +557,8 @@ async fn complete_child_counts(states: &mut [TermState<'_>], context: &LexicalCo
 ///
 /// Returns the eligible documents' scores, best first, at most `depth` of them.
 pub async fn retrieve_lexical(context: &LexicalContext<'_>) -> Result<Vec<LexicalScore>> {
-   let mut states = read_round_one(context).await?;
-   let is_exhaustive = context.terms.len() > MAX_SKIPPING_TERMS;
-
-   if is_exhaustive {
-      let fetches: Vec<(usize, Vec<usize>)> =
-         states.iter().enumerate().filter(|(_, state)| state.complete.is_none()).map(|(index, _)| (index, Vec::new())).collect();
-
-      let reads = read_fetches(&states, &fetches, |_, _| true).await?;
-
-      apply_reads(&mut states, reads);
-   }
+   let exhaustive = list_exhaustive_segments(context);
+   let mut states = read_round_one(context, &exhaustive).await?;
 
    let is_incomplete = states.iter().any(|state| state.complete.is_none());
 
@@ -559,19 +574,17 @@ pub async fn retrieve_lexical(context: &LexicalContext<'_>) -> Result<Vec<Lexica
 
    let theta = get_theta(&EligibleQueue::new(first_pass.clone(), context).take(context.depth), context.depth);
 
-   if !is_exhaustive {
-      let fetches = plan_round_two(&mut states, theta, &first_pass, context);
+   let fetches = plan_round_two(&mut states, theta, &first_pass, context);
 
-      let is_whole = |state: &TermState<'_>, blocks: &[usize]| {
-         let block_count = state.head.as_ref().map(|head| head.skips.len()).unwrap_or(0);
+   let is_whole = |state: &TermState<'_>, blocks: &[usize]| {
+      let block_count = state.head.as_ref().map(|head| head.skips.len()).unwrap_or(0);
 
-         blocks.len() as f64 >= block_count as f64 * WHOLE_LIST_SHARE
-      };
+      blocks.len() as f64 >= block_count as f64 * WHOLE_LIST_SHARE
+   };
 
-      let reads = read_fetches(&states, &fetches, is_whole).await?;
+   let reads = read_fetches(&states, &fetches, is_whole).await?;
 
-      apply_reads(&mut states, reads);
-   }
+   apply_reads(&mut states, reads);
 
    if context.schema.collapse.breadth_bonus.cap > 0.0 {
       complete_child_counts(&mut states, context).await?;
