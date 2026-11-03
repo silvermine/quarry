@@ -9,3 +9,34 @@ rust-version.workspace = true
 
 [lib]
 path = "src/lib.rs"
+
+[features]
+default = [ "s3" ]
+# The S3 and S3 Express adapters, and everything that needs the AWS SDK.
+s3 = [ "dep:aws-config", "dep:aws-sdk-s3", "dep:hmac", "dep:http-body-util", "dep:hyper", "dep:hyper-rustls", "dep:hyper-util" ]
+
+[dependencies]
+async-trait = "0.1"
+aws-config = { version = "1", default-features = false, features = [ "rustls", "rt-tokio", "behavior-version-latest" ], optional = true }
+aws-sdk-s3 = { version = "1", default-features = false, features = [ "rustls", "rt-tokio" ], optional = true }
+base64 = "0.22"
+bytes = "1"
+flate2 = "1"
+futures = "0.3"
+hex = "0.4"
+hmac = { version = "0.12", optional = true }
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = [ "client", "http1" ], optional = true }
+hyper-rustls = { version = "0.27", default-features = false, features = [ "http1", "ring", "webpki-roots" ], optional = true }
+hyper-util = { version = "0.1", features = [ "client-legacy", "http1", "tokio" ], optional = true }
+indexmap = { version = "2", features = [ "serde" ] }
+md-5 = "0.10"
+serde = { version = "1", features = [ "derive" ] }
+serde_json = { version = "1", features = [ "preserve_order", "float_roundtrip" ] }
+sha2 = "0.10"
+thiserror = "1"
+time = { version = "0.3", features = [ "formatting", "parsing", "macros" ] }
+tokio = { version = "1", features = [ "fs", "io-util", "macros", "rt", "rt-multi-thread", "sync", "time" ] }
+
+[dev-dependencies]
+tokio = { version = "1", features = [ "full" ] }

@@ -1,0 +1,703 @@
+//! Lexical planning and scoring: the plan of (segment, field variant, token) terms, and
+//! the accumulation of posting contributions into document and child scores
+//! (docs/ranking.md#the-plan, docs/ranking.md#document-and-child-scores).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use futures::future::try_join_all;
+
+use crate::errors::Result;
+use crate::formats::lexical::dictionary::DictionaryEntry;
+use crate::formats::lexical::pairs::list_query_pairs;
+use crate::formats::lexical::postings::PostingArrays;
+use crate::formats::lexical::term_key::get_term_key;
+use crate::js_math::js_min;
+use crate::query::idf::get_idf;
+use crate::query::request::NormalizedRequest;
+use crate::query::segment_state::SegmentState;
+use crate::schema::index_schema::{list_pair_variants, CommonWords, FieldDefinition, IndexSchema, TextField, Unit};
+use crate::synonyms::expand::SynonymTerm;
+
+/// One planned term: one (segment, field variant, token), in plan order
+/// (docs/ranking.md#the-plan).
+#[derive(Clone)]
+pub struct PlannedTerm {
+   pub segment: Arc<SegmentState>,
+   pub segment_index: usize,
+   pub field: String,
+   pub variant: String,
+   pub token: String,
+   pub unit: Unit,
+   pub weight: f64,
+   pub entry: DictionaryEntry,
+
+   /// Set when the term is a synonym's alternative rather than a token the query sent.
+   pub synonym: Option<SynonymTerm>,
+}
+
+/// A document's lexical score, with its best child.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LexicalScore {
+   pub segment_index: usize,
+   pub ordinal: u32,
+   pub score: f64,
+
+   /// The lexical best child's index within the document, or `None`.
+   pub best_child_index: Option<u32>,
+}
+
+/// Borrowed postings to score: a whole cached list, or the blocks applied so far.
+#[derive(Debug, Clone, Copy)]
+pub struct PostingSlices<'a> {
+   pub ordinals: &'a [u32],
+   pub impacts: &'a [u8],
+}
+
+impl<'a> From<&'a PostingArrays> for PostingSlices<'a> {
+   fn from(postings: &'a PostingArrays) -> PostingSlices<'a> {
+      PostingSlices { ordinals: postings.ordinals(), impacts: postings.impacts() }
+   }
+}
+
+/// The distinct tokens in first-seen order, as `[ ...new Set(tokens) ]` lists them.
+pub(crate) fn get_distinct_tokens(tokens: &[String]) -> Vec<&str> {
+   let mut seen = HashSet::with_capacity(tokens.len());
+
+   tokens.iter().filter(|token| seen.insert(token.as_str())).map(|token| token.as_str()).collect()
+}
+
+fn get_pair_words<'a>(segment: &'a SegmentState, key: &str) -> &'a [String] {
+   segment.reader.entry.pair_words.as_ref().and_then(|words| words.get(key)).map(|words| &words[..]).unwrap_or(&[])
+}
+
+/// List, per segment, the common words a query need not score on their own: those its
+/// pair terms already cover, because the query has another distinct token to pair them
+/// with (docs/ranking.md#pair-terms). A common word's own posting list is the longest in
+/// the segment, and its pairs carry the signal that matters, the words around it.
+fn list_covered_common_words<'a>(
+   field_name: &str,
+   field: &TextField,
+   segments: &'a [Arc<SegmentState>],
+   request: &NormalizedRequest,
+) -> Vec<HashSet<&'a str>> {
+   let pair_variants: Vec<(String, String)> = list_pair_variants(field)
+      .into_iter()
+      .filter(|(_, source)| {
+         let tokens = request.tokens.get(source).map(|tokens| &tokens[..]).unwrap_or(&[]);
+
+         get_distinct_tokens(tokens).len() > 1
+      })
+      .collect();
+
+   segments
+      .iter()
+      .map(|segment| {
+         pair_variants
+            .iter()
+            .flat_map(|(variant, _)| get_pair_words(segment, &(field_name.to_string() + "." + variant)).iter())
+            .map(|word| word.as_str())
+            .collect()
+      })
+      .collect()
+}
+
+struct TermCandidate {
+   segment_index: usize,
+   field: String,
+   variant: String,
+   token: String,
+   unit: Unit,
+   weight: f64,
+   synonym: Option<SynonymTerm>,
+   is_covered: bool,
+}
+
+/// Build the plan: every (field, variant, distinct token, segment) the query searches, in
+/// plan order, keeping only terms a segment's dictionary contains.
+pub async fn plan_terms(
+   segments: &[Arc<SegmentState>],
+   schema: &IndexSchema,
+   request: &NormalizedRequest,
+   synonym_terms: &HashMap<String, Vec<SynonymTerm>>,
+) -> Result<Vec<PlannedTerm>> {
+   let mut candidates: Vec<TermCandidate> = Vec::new();
+
+   for field_name in &request.fields {
+      let Some(field) = schema.fields.get(field_name).and_then(FieldDefinition::as_text) else {
+         continue;
+      };
+
+      let is_sent = |variant: &str| field.variants.get(variant).is_some_and(|config| config.pairs_of.is_none());
+
+      let mut variants: Vec<&String> = request.tokens.keys().filter(|variant| is_sent(variant)).collect();
+
+      variants.sort();
+
+      let covered = match request.common_words {
+         CommonWords::Pairs => Some(list_covered_common_words(field_name, field, segments, request)),
+         CommonWords::Score => None,
+      };
+
+      for variant in variants {
+         let key = format!("{field_name}.{variant}");
+         let weight = request.boosts.get(&key).copied().unwrap_or(field.variants[variant.as_str()].weight);
+
+         for token in get_distinct_tokens(&request.tokens[variant.as_str()]) {
+            for segment_index in 0..segments.len() {
+               let is_covered = covered.as_ref().is_some_and(|covered| covered[segment_index].contains(token));
+
+               candidates.push(TermCandidate {
+                  segment_index,
+                  field: field_name.to_string(),
+                  variant: variant.clone(),
+                  token: token.to_string(),
+                  unit: field.unit,
+                  weight,
+                  synonym: None,
+                  is_covered,
+               });
+            }
+         }
+
+         for synonym in synonym_terms.get(variant.as_str()).map(|terms| &terms[..]).unwrap_or(&[]) {
+            for segment_index in 0..segments.len() {
+               candidates.push(TermCandidate {
+                  segment_index,
+                  field: field_name.to_string(),
+                  variant: variant.clone(),
+                  token: synonym.token.clone(),
+                  unit: field.unit,
+                  weight,
+                  synonym: Some(synonym.clone()),
+                  is_covered: false,
+               });
+            }
+         }
+      }
+
+      // Pair tokens come from each segment's own common words, which can differ between
+      // segments built at different times.
+      for (variant, source) in list_pair_variants(field) {
+         let key = format!("{field_name}.{variant}");
+         let weight = request.boosts.get(&key).copied().unwrap_or(field.variants[variant.as_str()].weight);
+
+         let Some(tokens) = request.tokens.get(&source) else {
+            continue;
+         };
+
+         for (segment_index, segment) in segments.iter().enumerate() {
+            let common: HashSet<String> = get_pair_words(segment, &key).iter().cloned().collect();
+
+            for token in list_query_pairs(tokens, &common) {
+               candidates.push(TermCandidate {
+                  segment_index,
+                  field: field_name.to_string(),
+                  variant: variant.clone(),
+                  token,
+                  unit: field.unit,
+                  weight,
+                  synonym: None,
+                  is_covered: false,
+               });
+            }
+         }
+      }
+   }
+
+   let entries = try_join_all(candidates.iter().map(|candidate| {
+      let reader = &segments[candidate.segment_index].reader;
+      let term_key = get_term_key(&(candidate.field.clone() + "." + &candidate.variant), &candidate.token, 0);
+
+      async move { reader.find_term(term_key).await }
+   }))
+   .await?;
+
+   let found: Vec<(PlannedTerm, bool)> = candidates
+      .into_iter()
+      .zip(entries)
+      .filter_map(|(candidate, entry)| {
+         let entry = entry?;
+
+         let term = PlannedTerm {
+            segment: segments[candidate.segment_index].clone(),
+            segment_index: candidate.segment_index,
+            field: candidate.field,
+            variant: candidate.variant,
+            token: candidate.token,
+            unit: candidate.unit,
+            weight: candidate.weight,
+            entry,
+            synonym: candidate.synonym,
+         };
+
+         Some((term, candidate.is_covered))
+      })
+      .collect();
+
+   let terms = drop_common_words(found, segments, request);
+
+   Ok(weight_synonyms(terms, segments, request))
+}
+
+#[derive(Clone, Copy, Default)]
+struct UnitCounts {
+   document: f64,
+   child: f64,
+}
+
+impl UnitCounts {
+   fn get(&self, unit: Unit) -> f64 {
+      match unit {
+         Unit::Document => self.document,
+         Unit::Child => self.child,
+      }
+   }
+}
+
+fn count_units(segments: &[Arc<SegmentState>]) -> UnitCounts {
+   segments.iter().fold(UnitCounts::default(), |counts, segment| UnitCounts {
+      document: counts.document + segment.reader.entry.doc_count as f64,
+      child: counts.child + segment.reader.entry.child_count as f64,
+   })
+}
+
+fn get_frequency_key(field: &str, variant: &str, token: &str) -> String {
+   let mut key = String::with_capacity(field.len() + variant.len() + token.len() + 2);
+
+   key.push_str(field);
+   key.push('.');
+   key.push_str(variant);
+   key.push('\u{0}');
+   key.push_str(token);
+   key
+}
+
+fn sum_frequencies<'a>(terms: impl Iterator<Item = &'a PlannedTerm>) -> HashMap<String, f64> {
+   let mut frequencies: HashMap<String, f64> = HashMap::new();
+
+   for term in terms {
+      *frequencies.entry(get_frequency_key(&term.field, &term.variant, &term.token)).or_insert(0.0) += term.entry.document_frequency as f64;
+   }
+
+   frequencies
+}
+
+/// Leave out the covered common words that are among the most common across the epoch,
+/// whose lists cost the most and say the least. The test uses epoch-wide frequencies, so
+/// every segment that covers a word makes the same choice, and a document scores the same
+/// whichever segment holds it.
+fn drop_common_words(terms: Vec<(PlannedTerm, bool)>, segments: &[Arc<SegmentState>], request: &NormalizedRequest) -> Vec<PlannedTerm> {
+   let frequencies = sum_frequencies(terms.iter().map(|(term, _)| term));
+   let units = count_units(segments);
+
+   terms
+      .into_iter()
+      .filter(|(term, is_covered)| {
+         let frequency = frequencies.get(&get_frequency_key(&term.field, &term.variant, &term.token)).copied().unwrap_or(0.0);
+
+         !is_covered || frequency <= request.common_words_share * units.get(term.unit)
+      })
+      .map(|(term, _)| term)
+      .collect()
+}
+
+fn sum_idf(tokens: &[String], term: &PlannedTerm, frequencies: &HashMap<String, f64>, units: f64) -> f64 {
+   tokens.iter().fold(0.0, |sum, token| {
+      let frequency = frequencies.get(&get_frequency_key(&term.field, &term.variant, token)).copied().unwrap_or(0.0);
+
+      sum + get_idf(frequency, units)
+   })
+}
+
+/// Weight each synonym term below the tokens the query sent: by the request's synonym
+/// weight, and, when its alternative is rarer than what it stands for, by the ratio of
+/// their IDFs across the epoch, so that a rare alternative scores no higher than the
+/// searcher's own words would (docs/synonyms.md#scoring).
+fn weight_synonyms(terms: Vec<PlannedTerm>, segments: &[Arc<SegmentState>], request: &NormalizedRequest) -> Vec<PlannedTerm> {
+   if !terms.iter().any(|term| term.synonym.is_some()) {
+      return terms;
+   }
+
+   let frequencies = sum_frequencies(terms.iter());
+   let unit_counts = count_units(segments);
+
+   let mut ratios: HashMap<String, f64> = HashMap::new();
+
+   // The ratio uses epoch-wide frequencies, so it is the same in every segment.
+   let mut get_ratio = |term: &PlannedTerm, synonym: &SynonymTerm| -> f64 {
+      let key = get_frequency_key(&term.field, &term.variant, &term.token);
+      let units = unit_counts.get(term.unit);
+      let origin = sum_idf(&synonym.origin, term, &frequencies, units);
+
+      let ratio = match ratios.get(&key) {
+         Some(ratio) => *ratio,
+         None => js_min(1.0, origin / sum_idf(&synonym.sequence, term, &frequencies, units)),
+      };
+
+      ratios.insert(key, ratio);
+      ratio
+   };
+
+   terms
+      .into_iter()
+      .map(|mut term| {
+         if let Some(synonym) = term.synonym.clone() {
+            term.weight = term.weight * request.synonyms.weight * get_ratio(&term, &synonym);
+         }
+         term
+      })
+      .collect()
+}
+
+/// Read every planned posting list whole.
+pub async fn read_all_postings(terms: &[PlannedTerm]) -> Result<Vec<Arc<PostingArrays>>> {
+   try_join_all(terms.iter().map(|term| term.segment.reader.read_posting_list(&term.entry))).await
+}
+
+/// Things a scratch pool keeps, by size.
+trait Scratch {
+   fn size(&self) -> usize;
+   fn bytes(&self) -> usize;
+}
+
+/// Dense score accumulators for one segment and one unit kind: a score per ordinal, plus
+/// the list of ordinals touched, so iteration visits only matched units.
+pub struct Accumulator {
+   pub scores: Vec<f64>,
+   pub touched: Vec<u32>,
+   seen: Vec<u8>,
+}
+
+impl Accumulator {
+   pub fn new(size: usize) -> Accumulator {
+      Accumulator { scores: vec![0.0; size], touched: Vec::new(), seen: vec![0; size] }
+   }
+
+   #[inline]
+   pub fn add(&mut self, ordinal: u32, contribution: f64) {
+      let index = ordinal as usize;
+
+      if self.seen[index] == 0 {
+         self.seen[index] = 1;
+         self.touched.push(ordinal);
+      }
+      self.scores[index] += contribution;
+   }
+
+   #[inline]
+   pub fn is_touched(&self, ordinal: u32) -> bool {
+      self.seen[ordinal as usize] != 0
+   }
+
+   /// Return to all zeros, clearing only what was touched.
+   pub fn reset(&mut self) {
+      for &ordinal in &self.touched {
+         self.scores[ordinal as usize] = 0.0;
+         self.seen[ordinal as usize] = 0;
+      }
+      self.touched.clear();
+   }
+}
+
+impl Scratch for Accumulator {
+   fn size(&self) -> usize {
+      self.scores.len()
+   }
+
+   fn bytes(&self) -> usize {
+      (self.scores.len() * 8) + self.seen.len()
+   }
+}
+
+/// Per-document scratch arrays for folding children into documents, with every best child
+/// unset.
+pub struct CollapseScratch {
+   pub best_child: Vec<i64>,
+   pub best_score: Vec<f64>,
+   pub matching: Vec<u32>,
+}
+
+impl CollapseScratch {
+   pub fn new(size: usize) -> CollapseScratch {
+      CollapseScratch { best_child: vec![-1; size], best_score: vec![0.0; size], matching: vec![0; size] }
+   }
+
+   pub fn reset(&mut self, documents: &[u32]) {
+      for &document in documents {
+         let index = document as usize;
+
+         self.best_child[index] = -1;
+         self.best_score[index] = 0.0;
+         self.matching[index] = 0;
+      }
+   }
+}
+
+impl Scratch for CollapseScratch {
+   fn size(&self) -> usize {
+      self.best_child.len()
+   }
+
+   fn bytes(&self) -> usize {
+      self.best_child.len() * (8 + 8 + 4)
+   }
+}
+
+/// The most scratch memory pools keep between queries, across every index.
+const SCRATCH_POOL_BYTES: usize = 512 * 1024 * 1024;
+
+struct PoolState<T> {
+   free: HashMap<usize, Vec<T>>,
+   bytes: usize,
+}
+
+/// Dense arrays sized to a segment, kept between queries. Allocating them for every
+/// segment a query touches costs more time than the scoring itself, since each is zeroed
+/// new memory. Items come back reset, so any query may take any of them.
+struct ScratchPool<T> {
+   state: Mutex<PoolState<T>>,
+   make: fn(usize) -> T,
+}
+
+impl<T: Scratch> ScratchPool<T> {
+   fn new(make: fn(usize) -> T) -> ScratchPool<T> {
+      ScratchPool { state: Mutex::new(PoolState { free: HashMap::new(), bytes: 0 }), make }
+   }
+
+   fn take(&self, size: usize) -> T {
+      let pooled = {
+         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+         let pooled = state.free.get_mut(&size).and_then(|free| free.pop());
+
+         if let Some(item) = &pooled {
+            state.bytes -= item.bytes();
+         }
+         pooled
+      };
+
+      pooled.unwrap_or_else(|| (self.make)(size))
+   }
+
+   /// Keep a reset item for reuse, unless the pool is already at its bound.
+   fn give(&self, item: T) {
+      let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+      if state.bytes + item.bytes() > SCRATCH_POOL_BYTES {
+         return;
+      }
+
+      state.bytes += item.bytes();
+      state.free.entry(item.size()).or_default().push(item);
+   }
+}
+
+static ACCUMULATORS: LazyLock<ScratchPool<Accumulator>> = LazyLock::new(|| ScratchPool::new(Accumulator::new));
+static COLLAPSES: LazyLock<ScratchPool<CollapseScratch>> = LazyLock::new(|| ScratchPool::new(CollapseScratch::new));
+
+#[derive(Default)]
+struct SegmentSums {
+   documents: Option<Accumulator>,
+   children: Option<Accumulator>,
+}
+
+fn get_accumulator<'a>(sums: &'a mut SegmentSums, segment: &SegmentState, unit: Unit) -> &'a mut Accumulator {
+   let entry = &segment.reader.entry;
+
+   match unit {
+      Unit::Child => sums.children.get_or_insert_with(|| ACCUMULATORS.take(entry.child_count as usize)),
+      Unit::Document => sums.documents.get_or_insert_with(|| ACCUMULATORS.take(entry.doc_count as usize)),
+   }
+}
+
+fn release_accumulator(accumulator: Option<Accumulator>) {
+   let Some(mut accumulator) = accumulator else {
+      return;
+   };
+
+   accumulator.reset();
+   ACCUMULATORS.give(accumulator);
+}
+
+#[derive(Clone, Copy)]
+struct ChildBest {
+   child: u32,
+   score: f64,
+   matching: u32,
+}
+
+/// Fold matched children into their documents: each document's best child (ties to the
+/// lower child ordinal) and how many of its children matched, in the order documents are
+/// first reached. Dense per-document arrays avoid sorting the matched children.
+fn collapse_children(children: Option<&Accumulator>, segment: &SegmentState) -> Vec<(u32, ChildBest)> {
+   let Some(children) = children else {
+      return Vec::new();
+   };
+
+   let document_count = segment.reader.entry.doc_count as usize;
+
+   let mut scratch = COLLAPSES.take(document_count);
+   let mut documents: Vec<u32> = Vec::new();
+
+   {
+      let CollapseScratch { best_child, best_score, matching } = &mut scratch;
+
+      for &child in &children.touched {
+         let score = children.scores[child as usize];
+         let document = segment.get_document_of_child(child);
+         let index = document as usize;
+         let current = best_child[index];
+
+         if current < 0 {
+            documents.push(document);
+         }
+
+         matching[index] += 1;
+
+         let is_better = current < 0 || score > best_score[index] || (score == best_score[index] && (child as i64) < current);
+
+         if is_better {
+            best_child[index] = child as i64;
+            best_score[index] = score;
+         }
+      }
+   }
+
+   let best = documents
+      .iter()
+      .map(|&document| {
+         let index = document as usize;
+         let child_best =
+            ChildBest { child: scratch.best_child[index] as u32, score: scratch.best_score[index], matching: scratch.matching[index] };
+
+         (document, child_best)
+      })
+      .collect();
+
+   scratch.reset(&documents);
+   COLLAPSES.give(scratch);
+   best
+}
+
+/// Score documents from postings: every contribution, (weight x impact) / impactScale, is
+/// added to its unit in plan order, then children collapse into their documents with the
+/// breadth bonus (docs/ranking.md#document-and-child-scores).
+///
+/// Returns every matched document's score, unfiltered by eligibility.
+pub fn score_documents(
+   terms: &[PlannedTerm],
+   postings: &[PostingSlices<'_>],
+   segments: &[Arc<SegmentState>],
+   schema: &IndexSchema,
+) -> Vec<LexicalScore> {
+   let cap = schema.collapse.breadth_bonus.cap;
+   let per_extra_child = schema.collapse.breadth_bonus.per_extra_child;
+
+   let mut sums: Vec<SegmentSums> = segments.iter().map(|_| SegmentSums::default()).collect();
+   let mut scores: Vec<LexicalScore> = Vec::new();
+
+   for (index, term) in terms.iter().enumerate() {
+      let accumulator = get_accumulator(&mut sums[term.segment_index], &term.segment, term.unit);
+      let PostingSlices { ordinals, impacts } = postings[index];
+      let weight = term.weight;
+      let scale = term.segment.reader.entry.impact_scale;
+
+      for (&ordinal, &impact) in ordinals.iter().zip(impacts) {
+         accumulator.add(ordinal, (weight * impact as f64) / scale);
+      }
+   }
+
+   for (segment_index, segment_sums) in sums.iter().enumerate() {
+      let segment = &segments[segment_index];
+      let best = collapse_children(segment_sums.children.as_ref(), segment);
+      let documents = segment_sums.documents.as_ref();
+
+      let push_collapsed = |scores: &mut Vec<LexicalScore>, ordinal: u32, child_best: &ChildBest| {
+         let document_score = documents.map(|documents| documents.scores[ordinal as usize]).unwrap_or(0.0);
+         let multiplier = 1.0 + js_min(cap, per_extra_child * (child_best.matching as f64 - 1.0));
+
+         scores.push(LexicalScore {
+            segment_index,
+            ordinal,
+            score: document_score + (child_best.score * multiplier),
+            best_child_index: Some(child_best.child - segment.get_child_range(ordinal).start),
+         });
+      };
+
+      // Documents in first-met order: document-unit matches first, then documents only
+      // their children matched.
+      let Some(documents) = documents else {
+         for (ordinal, child_best) in &best {
+            push_collapsed(&mut scores, *ordinal, child_best);
+         }
+         continue;
+      };
+
+      let collapsed: HashMap<u32, ChildBest> = best.iter().copied().collect();
+
+      for &ordinal in &documents.touched {
+         match collapsed.get(&ordinal) {
+            Some(child_best) => push_collapsed(&mut scores, ordinal, child_best),
+            None => {
+               let score = documents.scores[ordinal as usize];
+
+               scores.push(LexicalScore { segment_index, ordinal, score, best_child_index: None });
+            }
+         }
+      }
+
+      for (ordinal, child_best) in &best {
+         if !documents.is_touched(*ordinal) {
+            push_collapsed(&mut scores, *ordinal, child_best);
+         }
+      }
+   }
+
+   for segment_sums in sums {
+      release_accumulator(segment_sums.documents);
+      release_accumulator(segment_sums.children);
+   }
+
+   scores
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn accumulator_resets_only_what_it_touched() {
+      let mut accumulator = Accumulator::new(8);
+
+      accumulator.add(3, 1.5);
+      accumulator.add(5, 2.0);
+      accumulator.add(3, 0.25);
+      assert_eq!(accumulator.touched, vec![3, 5]);
+      assert_eq!(accumulator.scores[3], 1.75);
+      accumulator.reset();
+      assert!(accumulator.touched.is_empty());
+      assert!(accumulator.scores.iter().all(|score| *score == 0.0));
+      assert!(!accumulator.is_touched(3));
+   }
+
+   #[test]
+   fn pool_reuses_items_of_the_same_size() {
+      let pool = ScratchPool::new(Accumulator::new);
+
+      let mut item = pool.take(4);
+
+      item.add(1, 1.0);
+      item.reset();
+      pool.give(item);
+      assert_eq!(pool.state.lock().unwrap().bytes, 36);
+      assert_eq!(pool.take(4).size(), 4);
+      assert_eq!(pool.state.lock().unwrap().bytes, 0);
+   }
+
+   #[test]
+   fn distinct_tokens_keep_first_seen_order() {
+      let tokens: Vec<String> = ["b", "a", "b", "c", "a"].iter().map(|token| token.to_string()).collect();
+
+      assert_eq!(get_distinct_tokens(&tokens), vec!["b", "a", "c"]);
+   }
+}

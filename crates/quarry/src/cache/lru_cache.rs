@@ -1,0 +1,222 @@
+//! A size-bounded least-recently-used cache whose loads are shared: concurrent gets of a
+//! missing key wait on one load.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::OnceCell;
+
+use crate::errors::Result;
+
+struct CacheEntry<V> {
+   value: V,
+   size: u64,
+   last_used: u64,
+}
+
+struct State<V> {
+   entries: HashMap<String, CacheEntry<V>>,
+   pending: HashMap<String, Arc<OnceCell<V>>>,
+   size: u64,
+   hits: u64,
+   tick: u64,
+}
+
+/// Decides whether a newly loaded key is kept.
+pub type Admit = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// A least-recently-used cache bounded by total size, used for raw blocks and parsed
+/// objects. Values are immutable (they come from immutable objects), so a cached value is
+/// valid for as long as it stays cached. A hit only stamps the entry with a counter;
+/// eviction, which is rare, sorts by those stamps and drops the oldest in one batch.
+///
+/// Values are cloned out on every hit, so `V` should be cheap to clone (an `Arc` or
+/// `Bytes`).
+pub struct LruCache<V> {
+   capacity: u64,
+   admit: Option<Admit>,
+   state: Mutex<State<V>>,
+}
+
+impl<V: Clone> LruCache<V> {
+   /// `capacity` is the most total size to hold, in the same unit as entry sizes.
+   pub fn new(capacity: u64) -> LruCache<V> {
+      LruCache::with_admit(capacity, None)
+   }
+
+   pub fn with_admit(capacity: u64, admit: Option<Admit>) -> LruCache<V> {
+      let state = State { entries: HashMap::new(), pending: HashMap::new(), size: 0, hits: 0, tick: 0 };
+
+      LruCache { capacity, admit, state: Mutex::new(state) }
+   }
+
+   pub fn size(&self) -> u64 {
+      self.lock().size
+   }
+
+   pub fn hits(&self) -> u64 {
+      self.lock().hits
+   }
+
+   pub fn get(&self, key: &str) -> Option<V> {
+      let mut state = self.lock();
+      let state = &mut *state;
+      let entry = state.entries.get_mut(key)?;
+
+      state.tick += 1;
+      entry.last_used = state.tick;
+      state.hits += 1;
+
+      Some(entry.value.clone())
+   }
+
+   pub fn set(&self, key: &str, value: V, size: u64) {
+      let is_admitted = self.admit.as_ref().is_none_or(|admit| admit(key));
+      let mut state = self.lock();
+
+      if let Some(existing) = state.entries.remove(key) {
+         state.size -= existing.size;
+      }
+
+      if size > self.capacity || !is_admitted {
+         return;
+      }
+
+      state.tick += 1;
+      let last_used = state.tick;
+
+      state.entries.insert(key.to_string(), CacheEntry { value, size, last_used });
+      state.size += size;
+
+      if state.size > self.capacity {
+         self.evict(&mut state);
+      }
+   }
+
+   /// Get a cached value, or load it once even when many callers ask concurrently. A
+   /// caller that finds a load in flight waits for it; if that load fails, a waiter runs
+   /// its own `load` rather than sharing the error.
+   pub async fn get_or_load<F, Fut>(&self, key: &str, load: F) -> Result<V>
+   where
+      F: FnOnce() -> Fut,
+      Fut: Future<Output = Result<(V, u64)>>,
+   {
+      if let Some(cached) = self.get(key) {
+         return Ok(cached);
+      }
+
+      let cell = {
+         let mut state = self.lock();
+
+         match state.pending.get(key) {
+            Some(cell) => {
+               let cell = cell.clone();
+
+               state.hits += 1;
+               cell
+            }
+            None => {
+               let cell = Arc::new(OnceCell::new());
+
+               state.pending.insert(key.to_string(), cell.clone());
+               cell
+            }
+         }
+      };
+
+      let result = cell
+         .get_or_try_init(|| async {
+            let (value, size) = load().await?;
+
+            self.set(key, value.clone(), size);
+            Ok(value)
+         })
+         .await
+         .cloned();
+
+      let mut state = self.lock();
+      let is_ours = state.pending.get(key).is_some_and(|pending| Arc::ptr_eq(pending, &cell));
+
+      if is_ours {
+         state.pending.remove(key);
+      }
+
+      result
+   }
+
+   /// Drop the least recently used entries until the cache is at most 90% full, so
+   /// eviction runs rarely rather than on every insert.
+   fn evict(&self, state: &mut State<V>) {
+      let target = self.capacity as f64 * 0.9;
+      let mut oldest_first: Vec<(u64, String)> = state.entries.iter().map(|(key, entry)| (entry.last_used, key.clone())).collect();
+
+      oldest_first.sort_unstable();
+
+      for (_, key) in oldest_first {
+         if state.size as f64 <= target {
+            return;
+         }
+
+         if let Some(entry) = state.entries.remove(&key) {
+            state.size -= entry.size;
+         }
+      }
+   }
+
+   fn lock(&self) -> std::sync::MutexGuard<'_, State<V>> {
+      self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+   use std::sync::atomic::{AtomicUsize, Ordering};
+
+   #[test]
+   fn evicts_least_recently_used_to_ninety_percent() {
+      let cache: LruCache<u32> = LruCache::new(10);
+
+      cache.set("a", 1, 4);
+      cache.set("b", 2, 4);
+      assert_eq!(cache.get("a"), Some(1));
+      cache.set("c", 3, 4);
+
+      assert_eq!(cache.get("b"), None);
+      assert_eq!(cache.get("a"), Some(1));
+      assert_eq!(cache.get("c"), Some(3));
+      assert_eq!(cache.size(), 8);
+
+      cache.set("huge", 4, 11);
+      assert_eq!(cache.get("huge"), None);
+   }
+
+   #[test]
+   fn honors_admission() {
+      let cache: LruCache<u32> = LruCache::with_admit(10, Some(Box::new(|key: &str| key != "no")));
+
+      cache.set("no", 1, 1);
+      cache.set("yes", 2, 1);
+      assert_eq!(cache.get("no"), None);
+      assert_eq!(cache.get("yes"), Some(2));
+   }
+
+   #[tokio::test]
+   async fn loads_once_for_concurrent_callers() {
+      let cache: LruCache<u32> = LruCache::new(100);
+      let loads = AtomicUsize::new(0);
+
+      let load = || async {
+         loads.fetch_add(1, Ordering::SeqCst);
+         tokio::task::yield_now().await;
+         Ok((7, 1))
+      };
+
+      let results = futures::future::join_all((0..4).map(|_| cache.get_or_load("k", load))).await;
+
+      assert!(results.iter().all(|result| matches!(result, Ok(7))));
+      assert_eq!(loads.load(Ordering::SeqCst), 1);
+      assert_eq!(cache.hits(), 3);
+   }
+}

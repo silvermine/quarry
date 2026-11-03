@@ -1,0 +1,862 @@
+//! One search over one epoch: retrieval, fusion, phrase and recency adjustment, pins,
+//! the final order, and the page of hits (docs/query.md, docs/ranking.md).
+
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use futures::future::{try_join, try_join3, try_join_all};
+use indexmap::IndexMap;
+use serde::Serialize;
+
+use crate::build::log::get_index_prefix;
+use crate::cache::lru_cache::LruCache;
+use crate::errors::{QuarryError, Result};
+use crate::formats::document_store::{get_id_hash, DocumentRow};
+use crate::formats::fast_values::FastValueKind;
+use crate::formats::roaring::TombstoneSet;
+use crate::js_math::js_max;
+use crate::manifest::manifest::{SharedDictionaryRef, TombstoneEntry};
+use crate::manifest::segment_entry::{get_row_group_record, SegmentEntry};
+use crate::metrics::read_context::{run_with_read_stats, ReadStats};
+use crate::query::exact::{list_exact_matches, ExactCandidate};
+use crate::query::lexical::{plan_terms, LexicalScore, PlannedTerm};
+use crate::query::maxscore::{retrieve_lexical, LexicalContext};
+use crate::query::phrase::{get_phrase_bonus, get_proximity_bonus, list_phrase_pairs, prefetch_phrase_positions, PhraseCandidate};
+use crate::query::request::{to_exact_request, MatchMode, NormalizedRequest, PhraseMode};
+use crate::query::segment_reader::{load_tombstones, CachedObject, SegmentReader, TieredStore};
+use crate::query::segment_state::SegmentState;
+use crate::query::shared_dictionary::SharedDictionary;
+use crate::query::vector::{search_segment_vectors, VectorScore};
+use crate::schema::index_schema::{FieldDefinition, IndexSchema, SortOrder};
+use crate::synonyms::expand::{SynonymIndex, SynonymTerm};
+use crate::synonyms::synonym_set::{get_synonym_set_key, parse_synonym_set};
+
+const MILLIS_PER_DAY: f64 = 86400000.0;
+
+/// What a query needs from an epoch's manifest.
+#[derive(Clone)]
+pub struct EpochView {
+   pub index: String,
+   pub epoch: u64,
+   pub created_at_millis: i64,
+   pub schema: Arc<IndexSchema>,
+   pub segments: Vec<Arc<SegmentEntry>>,
+   pub tombstones: IndexMap<String, TombstoneEntry>,
+
+   /// The content hash of the epoch's synonym set, if it has one.
+   pub synonyms: Option<String>,
+   pub shared_dictionary: Option<SharedDictionaryRef>,
+}
+
+#[derive(Clone)]
+pub struct SearchContext {
+   pub store: Arc<TieredStore>,
+   pub cache: Arc<LruCache<CachedObject>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct RankedScore {
+   pub rank: usize,
+   pub score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+   pub rank: usize,
+   pub id: String,
+   pub score: f64,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub lexical: Option<RankedScore>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub vector: Option<RankedScore>,
+
+   /// The best child's document store reference, `{ key, anchor? }`, as stored.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub best_child: Option<serde_json::Value>,
+   pub stored: StoredFields,
+}
+
+/// A hit's stored fields, in schema order, serialized as one JSON object.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StoredFields(pub Vec<(String, serde_json::Value)>);
+
+impl Serialize for StoredFields {
+   fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+      use serde::ser::SerializeMap;
+
+      let mut map = serializer.serialize_map(Some(self.0.len()))?;
+
+      for (name, value) in &self.0 {
+         map.serialize_entry(name, value)?;
+      }
+      map.end()
+   }
+}
+
+/// Storage reads made on behalf of one query, as the response reports them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ReadCounts {
+   pub requests: u64,
+   pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchResponse {
+   pub index: String,
+   pub epoch: u64,
+   pub depth: usize,
+   pub hits: Vec<SearchHit>,
+   pub candidates: usize,
+   pub reads: ReadCounts,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ListRank {
+   rank: usize,
+   score: f64,
+}
+
+#[derive(Debug, Clone)]
+struct Candidate {
+   key: u64,
+   segment_index: usize,
+   ordinal: u32,
+   score: f64,
+   lexical: Option<ListRank>,
+   vector: Option<ListRank>,
+   exact: Option<ListRank>,
+
+   /// The tier the final order sorts by before score; lower tiers come first.
+   tier: u32,
+   best_child_index: Option<u32>,
+   tie_values: Vec<Option<f64>>,
+   id: Option<String>,
+}
+
+impl Candidate {
+   fn new(key: u64, segment_index: usize, ordinal: u32) -> Candidate {
+      Candidate {
+         key,
+         segment_index,
+         ordinal,
+         score: 0.0,
+         lexical: None,
+         vector: None,
+         exact: None,
+         tier: 0,
+         best_child_index: None,
+         tie_values: Vec::new(),
+         id: None,
+      }
+   }
+
+   fn get_list(&self, name: FusedListName) -> Option<&ListRank> {
+      match name {
+         FusedListName::Lexical => self.lexical.as_ref(),
+         FusedListName::Exact => self.exact.as_ref(),
+         FusedListName::Vector => self.vector.as_ref(),
+      }
+   }
+
+   fn set_list(&mut self, name: FusedListName, rank: ListRank) {
+      match name {
+         FusedListName::Lexical => self.lexical = Some(rank),
+         FusedListName::Exact => self.exact = Some(rank),
+         FusedListName::Vector => self.vector = Some(rank),
+      }
+   }
+}
+
+fn get_key(segments: &[Arc<SegmentEntry>], segment_index: usize, ordinal: u32) -> u64 {
+   segments[segment_index].ord_base as u64 + ordinal as u64
+}
+
+/// A numeric comparator result as an ordering, with NaN (which sorts as a tie) as equal.
+fn to_ordering(difference: f64) -> Ordering {
+   difference.partial_cmp(&0.0).unwrap_or(Ordering::Equal)
+}
+
+fn by_score_then_ordinal(segments: &[Arc<SegmentEntry>], a: &VectorScore, b: &VectorScore) -> Ordering {
+   let difference = b.score - a.score;
+
+   if difference != 0.0 && !difference.is_nan() {
+      return to_ordering(difference);
+   }
+
+   get_key(segments, a.segment_index, a.ordinal).cmp(&get_key(segments, b.segment_index, b.ordinal))
+}
+
+/// Load an epoch's synonym set, indexed for expansion, through the shared cache; sets are
+/// immutable and named by content.
+async fn load_synonyms(context: &SearchContext, view: &EpochView) -> Result<Option<Arc<SynonymIndex>>> {
+   let Some(hash) = &view.synonyms else {
+      return Ok(None);
+   };
+
+   let key = get_index_prefix(&view.index) + &get_synonym_set_key(hash);
+
+   let object = context
+      .cache
+      .get_or_load(&key, || async {
+         let bytes = context.store.get(&key, None).await?;
+         let index = SynonymIndex::new(&parse_synonym_set(&bytes)?);
+
+         Ok((Arc::new(index) as CachedObject, (bytes.len() * 2) as u64))
+      })
+      .await?;
+
+   let index = object.downcast::<SynonymIndex>().map_err(|_| QuarryError::other("cached synonym set has another type"))?;
+
+   Ok(Some(index))
+}
+
+/// List the alternatives the epoch's synonym set gives the request's tokens, by variant.
+fn expand_request(synonyms: Option<&SynonymIndex>, request: &NormalizedRequest) -> HashMap<String, Vec<SynonymTerm>> {
+   let mut result = HashMap::new();
+
+   let Some(synonyms) = synonyms.filter(|_| request.synonyms.enabled) else {
+      return result;
+   };
+
+   for (variant, tokens) in &request.tokens {
+      let terms = synonyms.expand(variant, tokens, request.synonyms.max_expansions);
+
+      if !terms.is_empty() {
+         result.insert(variant.clone(), terms);
+      }
+   }
+
+   result
+}
+
+async fn load_segments(
+   context: &SearchContext,
+   view: &EpochView,
+   request: &NormalizedRequest,
+   shared: Option<Arc<SharedDictionary>>,
+) -> Result<Vec<Arc<SegmentState>>> {
+   try_join_all(view.segments.iter().map(|entry| {
+      let shared = shared.clone();
+
+      async move {
+         let reader = SegmentReader::new(context.store.clone(), &view.index, entry.clone(), context.cache.clone(), shared);
+
+         let tombstones = match view.tombstones.get(&entry.id) {
+            Some(tombstone) => load_tombstones(&context.store, &view.index, &tombstone.key, entry.doc_count, &context.cache).await?,
+            None => Arc::new(TombstoneSet::empty(entry.doc_count)),
+         };
+
+         let state = SegmentState::load(Arc::new(reader), tombstones, &view.schema, request).await?;
+
+         Ok::<_, QuarryError>(Arc::new(state))
+      }
+   }))
+   .await
+}
+
+#[derive(Default)]
+struct LexicalList {
+   terms: Vec<PlannedTerm>,
+   scores: Vec<LexicalScore>,
+}
+
+async fn get_lexical_list(
+   segments: &[Arc<SegmentState>],
+   view: &EpochView,
+   request: &NormalizedRequest,
+   synonym_terms: &HashMap<String, Vec<SynonymTerm>>,
+) -> Result<LexicalList> {
+   if request.tokens.is_empty() {
+      return Ok(LexicalList::default());
+   }
+
+   let terms = plan_terms(segments, &view.schema, request, synonym_terms).await?;
+
+   let context = LexicalContext { terms: &terms, segments, schema: &view.schema, depth: request.depth };
+   let scores = retrieve_lexical(&context).await?;
+
+   Ok(LexicalList { terms, scores })
+}
+
+async fn get_vector_list(segments: &[Arc<SegmentState>], view: &EpochView, request: &NormalizedRequest) -> Result<Vec<VectorScore>> {
+   let Some(vector) = &request.vector else {
+      return Ok(Vec::new());
+   };
+
+   let epoch_rows: u64 =
+      segments.iter().map(|segment| segment.reader.entry.vectors.get(&vector.field).map(|record| record.rows as u64).unwrap_or(0)).sum();
+
+   let per_segment =
+      try_join_all(segments.iter().enumerate().map(|(index, segment)| search_segment_vectors(segment, index, request, epoch_rows))).await?;
+
+   let mut scores: Vec<VectorScore> = per_segment.into_iter().flatten().collect();
+
+   scores.sort_by(|a, b| by_score_then_ordinal(&view.segments, a, b));
+   scores.truncate(request.depth);
+   Ok(scores)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FusedListName {
+   Lexical,
+   Exact,
+   Vector,
+}
+
+/// One ranked list's item, whichever retrieval produced it.
+#[derive(Debug, Clone, Copy)]
+struct FusedItem {
+   segment_index: usize,
+   ordinal: u32,
+   score: f64,
+   best_child_index: Option<u32>,
+}
+
+struct FusedList {
+   name: FusedListName,
+   weight: f64,
+   items: Vec<FusedItem>,
+}
+
+/// Fuse ranked lists with reciprocal rank fusion. A document's best child comes from its
+/// best-ranked list, the earlier list on equal ranks.
+fn fuse(lists: &[FusedList], view: &EpochView, rrf_k: f64) -> Vec<Candidate> {
+   let mut candidates: Vec<Candidate> = Vec::new();
+   let mut by_key: HashMap<u64, usize> = HashMap::new();
+
+   for list in lists {
+      for (index, item) in list.items.iter().enumerate() {
+         let key = get_key(&view.segments, item.segment_index, item.ordinal);
+
+         let position = *by_key.entry(key).or_insert_with(|| {
+            candidates.push(Candidate::new(key, item.segment_index, item.ordinal));
+            candidates.len() - 1
+         });
+
+         let candidate = &mut candidates[position];
+         let rank = index + 1;
+
+         let best = lists.iter().filter_map(|other| candidate.get_list(other.name).map(|ranked| ranked.rank)).min();
+
+         candidate.set_list(list.name, ListRank { rank, score: item.score });
+         candidate.score += list.weight / (rrf_k + rank as f64);
+
+         if best.is_none_or(|best| rank < best) {
+            candidate.best_child_index = item.best_child_index;
+         }
+      }
+   }
+
+   candidates
+}
+
+async fn list_exact_tiers(candidates: &[Candidate], terms: &[PlannedTerm], request: &NormalizedRequest) -> Result<Option<Vec<u32>>> {
+   if request.match_mode == MatchMode::Loose || candidates.is_empty() {
+      return Ok(None);
+   }
+
+   let checks: Vec<ExactCandidate> =
+      candidates.iter().map(|candidate| ExactCandidate { segment_index: candidate.segment_index, ordinal: candidate.ordinal }).collect();
+
+   let flags = list_exact_matches(&checks, terms, &request.exact_tokens).await?;
+
+   Ok(Some(flags.into_iter().map(|is_exact| if is_exact { 0 } else { 1 }).collect()))
+}
+
+async fn list_tie_values(candidates: &[Candidate], segments: &[Arc<SegmentState>], schema: &IndexSchema) -> Result<Vec<Vec<Option<f64>>>> {
+   try_join_all(candidates.iter().map(|candidate| async move {
+      let reader = &segments[candidate.segment_index].reader;
+
+      try_join_all(schema.tie_break.iter().map(|tie_break| async move {
+         let kind = match schema.fields.get(&tie_break.field) {
+            Some(FieldDefinition::Date(_)) => FastValueKind::Date,
+            _ => FastValueKind::Number,
+         };
+
+         let Some(column) = reader.get_fast_column(&tie_break.field, kind).await? else {
+            return Ok::<_, QuarryError>(None);
+         };
+
+         column.get_number(candidate.ordinal)
+      }))
+      .await
+   }))
+   .await
+}
+
+fn compare_without_id(schema: &IndexSchema, a: &Candidate, b: &Candidate) -> Ordering {
+   if a.tier != b.tier {
+      return a.tier.cmp(&b.tier);
+   }
+
+   if a.score != b.score {
+      return to_ordering(b.score - a.score);
+   }
+
+   for (i, tie_break) in schema.tie_break.iter().enumerate() {
+      let left = a.tie_values.get(i).copied().flatten();
+      let right = b.tie_values.get(i).copied().flatten();
+
+      if left == right {
+         continue;
+      }
+
+      let (Some(left), Some(right)) = (left, right) else {
+         return if left.is_none() { Ordering::Greater } else { Ordering::Less };
+      };
+
+      return match tie_break.order {
+         SortOrder::Asc => to_ordering(left - right),
+         SortOrder::Desc => to_ordering(right - left),
+      };
+   }
+
+   Ordering::Equal
+}
+
+/// Read a document's ID from its document store row.
+async fn read_id(segments: &[Arc<SegmentState>], segment_index: usize, ordinal: u32) -> Result<String> {
+   let row = read_row(segments, segment_index, ordinal).await?;
+
+   get_row_id(&row)
+}
+
+async fn read_row(segments: &[Arc<SegmentState>], segment_index: usize, ordinal: u32) -> Result<DocumentRow> {
+   let reader = &segments[segment_index].reader;
+   let group_index = reader.get_row_group_index(ordinal)?;
+   let rows = reader.get_row_group(group_index).await?;
+   let (from_ord, _) = get_row_group_record(&reader.entry, group_index as u32);
+
+   rows
+      .get((ordinal - from_ord) as usize)
+      .cloned()
+      .ok_or_else(|| QuarryError::CorruptData(format!("no document store row for ordinal {ordinal}")))
+}
+
+fn get_row_id(row: &DocumentRow) -> Result<String> {
+   row.get("id")
+      .and_then(|id| id.as_str())
+      .map(str::to_string)
+      .ok_or_else(|| QuarryError::CorruptData("document store row has no id".to_string()))
+}
+
+async fn load_ids(candidates: &mut [Candidate], positions: &[usize], segments: &[Arc<SegmentState>]) -> Result<()> {
+   let wanted: Vec<usize> = positions.iter().copied().filter(|position| candidates[*position].id.is_none()).collect();
+
+   let ids = {
+      let candidates = &*candidates;
+
+      try_join_all(wanted.iter().map(|position| {
+         let candidate = &candidates[*position];
+
+         read_id(segments, candidate.segment_index, candidate.ordinal)
+      }))
+      .await?
+   };
+
+   for (position, id) in wanted.into_iter().zip(ids) {
+      candidates[position].id = Some(id);
+   }
+
+   Ok(())
+}
+
+/// Sort candidates by the final order (docs/ranking.md#final-order-pins-and-paging):
+/// score, then tie-break fields, then document ID by UTF-8 bytes. IDs are read only for
+/// runs that are still tied: every such run that starts within `limit` places, or, when
+/// the sort only decides which candidates make the first `limit` places, the one run
+/// that straddles the cut.
+async fn sort_final(
+   mut candidates: Vec<Candidate>,
+   segments: &[Arc<SegmentState>],
+   schema: &IndexSchema,
+   limit: usize,
+   is_membership_only: bool,
+) -> Result<Vec<Candidate>> {
+   candidates.sort_by(|a, b| compare_without_id(schema, a, b));
+
+   let mut runs: Vec<(usize, usize)> = Vec::new();
+   let mut start = 0;
+
+   while start < candidates.len() {
+      let mut end = start + 1;
+
+      while end < candidates.len() && compare_without_id(schema, &candidates[start], &candidates[end]) == Ordering::Equal {
+         end += 1;
+      }
+
+      runs.push((start, end));
+      start = end;
+   }
+
+   // Only ties that start within `limit` places can change what is returned, so only
+   // their IDs are read, all in one round; later ties keep a fixed ordinal order.
+   let mut tied: Vec<(usize, usize)> = Vec::new();
+   let mut untied: Vec<(usize, usize)> = Vec::new();
+
+   for &(start, end) in &runs {
+      let length = end - start;
+      let is_within = start < limit && (!is_membership_only || start + length > limit);
+
+      if length <= 1 {
+         continue;
+      }
+
+      if is_within {
+         tied.push((start, end));
+      } else {
+         untied.push((start, end));
+      }
+   }
+
+   for &(start, end) in &untied {
+      candidates[start..end].sort_by_key(|candidate| candidate.key);
+   }
+
+   let positions: Vec<usize> = tied.iter().flat_map(|&(start, end)| start..end).collect();
+
+   load_ids(&mut candidates, &positions, segments).await?;
+
+   for &(start, end) in &tied {
+      candidates[start..end].sort_by(|a, b| a.id.as_deref().unwrap_or("").as_bytes().cmp(b.id.as_deref().unwrap_or("").as_bytes()));
+   }
+
+   Ok(candidates)
+}
+
+async fn apply_phrase(
+   ordered: &mut [Candidate],
+   segments: &[Arc<SegmentState>],
+   view: &EpochView,
+   request: &NormalizedRequest,
+) -> Result<()> {
+   let pairs = list_phrase_pairs(&view.schema, request);
+
+   if !request.phrase.enabled || pairs.is_empty() {
+      return Ok(());
+   }
+
+   let window = request.phrase.window.min(ordered.len());
+
+   let phrase_candidates: Vec<PhraseCandidate> = ordered[..window]
+      .iter()
+      .map(|hit| PhraseCandidate { segment: segments[hit.segment_index].clone(), ordinal: hit.ordinal, child_index: hit.best_child_index })
+      .collect();
+
+   prefetch_phrase_positions(&phrase_candidates, &pairs, &view.schema, request).await?;
+
+   let schema = &view.schema;
+   let pairs = &pairs;
+
+   let bonuses = try_join_all(phrase_candidates.iter().map(|candidate| async move {
+      match request.phrase.mode {
+         PhraseMode::Proximity => get_proximity_bonus(candidate, pairs, schema, request).await,
+         PhraseMode::Adjacent => get_phrase_bonus(candidate, pairs, schema, request).await,
+      }
+   }))
+   .await?;
+
+   for (candidate, bonus) in ordered[..window].iter_mut().zip(bonuses) {
+      candidate.score += bonus;
+   }
+
+   Ok(())
+}
+
+async fn apply_recency(candidates: &mut [Candidate], segments: &[Arc<SegmentState>], view: &EpochView) -> Result<()> {
+   let Some(recency) = &view.schema.adjustments.recency else {
+      return Ok(());
+   };
+
+   let factors = {
+      let candidates = &*candidates;
+
+      try_join_all(candidates.iter().map(|candidate| async move {
+         let reader = &segments[candidate.segment_index].reader;
+
+         if let Some(applies_to) = &recency.applies_to {
+            let column = reader.get_fast_column(&applies_to.field, FastValueKind::Keyword).await?;
+            let strings = reader.get_keyword_strings(&applies_to.field).await?;
+
+            let ids = match column {
+               Some(column) => column.list_keyword_ids(candidate.ordinal)?,
+               None => Vec::new(),
+            };
+
+            let is_applied =
+               ids.iter().filter_map(|id| strings.get(*id as usize)).any(|value| applies_to.any_of.iter().any(|wanted| wanted == value));
+
+            if !is_applied {
+               return Ok::<_, QuarryError>(None);
+            }
+         }
+
+         let date = match reader.get_fast_column(&recency.field, FastValueKind::Date).await? {
+            Some(dates) => dates.get_number(candidate.ordinal)?,
+            None => None,
+         };
+
+         let Some(date) = date else {
+            return Ok(Some(recency.floor));
+         };
+
+         let age = js_max(0.0, (view.created_at_millis as f64 - date) / MILLIS_PER_DAY);
+
+         Ok(Some(js_max(recency.floor, 0.5f64.powf(age / recency.half_life_days))))
+      }))
+      .await?
+   };
+
+   for (candidate, factor) in candidates.iter_mut().zip(factors) {
+      if let Some(factor) = factor {
+         candidate.score *= factor;
+      }
+   }
+
+   Ok(())
+}
+
+async fn find_pinned(id: &str, segments: &[Arc<SegmentState>], view: &EpochView) -> Result<Option<Candidate>> {
+   let id_hash = get_id_hash(id);
+
+   for segment_index in (0..segments.len()).rev() {
+      let segment = &segments[segment_index];
+      let matches = segment.reader.get_id_map().await?.list_by_hash(id_hash);
+
+      for found in matches {
+         if !segment.is_eligible(found.ordinal) {
+            continue;
+         }
+
+         let mut candidate = Candidate::new(get_key(&view.segments, segment_index, found.ordinal), segment_index, found.ordinal);
+         let found_id = read_id(segments, segment_index, found.ordinal).await?;
+
+         let is_match = found_id == id;
+
+         candidate.id = Some(found_id);
+
+         if is_match {
+            return Ok(Some(candidate));
+         }
+      }
+   }
+
+   Ok(None)
+}
+
+async fn apply_pins(
+   ordered: Vec<Candidate>,
+   segments: &[Arc<SegmentState>],
+   view: &EpochView,
+   request: &NormalizedRequest,
+) -> Result<Vec<Candidate>> {
+   if request.pins.is_empty() {
+      return Ok(ordered);
+   }
+
+   let mut pins: Vec<(usize, &crate::query::request::Pin)> = request.pins.iter().enumerate().collect();
+
+   pins.sort_by(|(a_index, a), (b_index, b)| a.rank.cmp(&b.rank).then(a_index.cmp(b_index)));
+
+   let found = try_join_all(pins.iter().map(|(_, pin)| find_pinned(&pin.id, segments, view))).await?;
+
+   let pinned_keys: HashSet<u64> = found.iter().flatten().map(|candidate| candidate.key).collect();
+
+   let (pinned, mut result): (Vec<Candidate>, Vec<Candidate>) =
+      ordered.into_iter().partition(|candidate| pinned_keys.contains(&candidate.key));
+
+   let organic: HashMap<u64, Candidate> = pinned.into_iter().map(|candidate| (candidate.key, candidate)).collect();
+
+   let mut previous_rank = 0;
+
+   for ((_, pin), candidate) in pins.iter().zip(found) {
+      let Some(candidate) = candidate else {
+         continue;
+      };
+
+      let placed = organic.get(&candidate.key).cloned().unwrap_or(candidate);
+      let rank = pin.rank.max(previous_rank + 1).min(result.len() + 1);
+
+      result.insert(rank - 1, placed);
+      previous_rank = rank;
+   }
+
+   Ok(result)
+}
+
+async fn build_hits(
+   page: &[Candidate],
+   segments: &[Arc<SegmentState>],
+   view: &EpochView,
+   request: &NormalizedRequest,
+) -> Result<Vec<SearchHit>> {
+   try_join_all(page.iter().enumerate().map(|(index, candidate)| async move {
+      let row = read_row(segments, candidate.segment_index, candidate.ordinal).await?;
+
+      let stored = view.schema.stored.iter().filter_map(|name| row.get(name).map(|value| (name.clone(), value.clone()))).collect();
+
+      let best_child = candidate.best_child_index.and_then(|child| {
+         row.get("children").and_then(|children| children.as_array()).and_then(|children| children.get(child as usize)).cloned()
+      });
+
+      Ok::<_, QuarryError>(SearchHit {
+         rank: request.from + index + 1,
+         id: get_row_id(&row)?,
+         score: candidate.score,
+         lexical: candidate.lexical.map(|lexical| RankedScore { rank: lexical.rank, score: lexical.score }),
+         vector: candidate.vector.map(|vector| RankedScore { rank: vector.rank, score: vector.score }),
+         best_child,
+         stored: StoredFields(stored),
+      })
+   }))
+   .await
+}
+
+fn to_fused_items<T>(items: &[T], get: impl Fn(&T) -> FusedItem) -> Vec<FusedItem> {
+   items.iter().map(get).collect()
+}
+
+fn from_lexical(score: &LexicalScore) -> FusedItem {
+   FusedItem { segment_index: score.segment_index, ordinal: score.ordinal, score: score.score, best_child_index: score.best_child_index }
+}
+
+async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &NormalizedRequest) -> Result<(Vec<SearchHit>, usize)> {
+   let shared = view.shared_dictionary.as_ref().map(|shared_ref| {
+      let prefix = get_index_prefix(&view.index);
+
+      Arc::new(SharedDictionary::new(context.store.clone(), &prefix, shared_ref.clone(), context.cache.clone()))
+   });
+
+   // The shared dictionary's index loads alongside the segments' metadata.
+   let (segments, synonyms, _) = try_join3(
+      load_segments(context, view, request, shared.clone()),
+      async {
+         if request.synonyms.enabled {
+            return load_synonyms(context, view).await;
+         }
+         Ok(None)
+      },
+      async {
+         match &shared {
+            Some(shared) => shared.load().await,
+            None => Ok(()),
+         }
+      },
+   )
+   .await?;
+
+   let exact_request = to_exact_request(request);
+   let synonym_terms = expand_request(synonyms.as_deref(), request);
+   let no_synonyms = HashMap::new();
+
+   // In exact mode the main list already searches only exact tokens.
+   let (lexical, exact, vector) = try_join3(
+      get_lexical_list(&segments, view, request, &synonym_terms),
+      async {
+         if request.match_mode == MatchMode::ExactFirst {
+            return get_lexical_list(&segments, view, &exact_request, &no_synonyms).await;
+         }
+         Ok(LexicalList::default())
+      },
+      get_vector_list(&segments, view, request),
+   )
+   .await?;
+
+   let lists = [
+      FusedList {
+         name: FusedListName::Lexical,
+         weight: request.fusion.lexical_weight,
+         items: to_fused_items(&lexical.scores, from_lexical),
+      },
+      FusedList { name: FusedListName::Exact, weight: request.fusion.lexical_weight, items: to_fused_items(&exact.scores, from_lexical) },
+      FusedList {
+         name: FusedListName::Vector,
+         weight: request.fusion.vector_weight,
+         items: to_fused_items(&vector, |score| FusedItem {
+            segment_index: score.segment_index,
+            ordinal: score.ordinal,
+            score: score.score,
+            best_child_index: score.best_child_index,
+         }),
+      },
+   ];
+
+   let mut candidates = fuse(&lists, view, request.fusion.rrf_k);
+
+   let tier_terms = if request.match_mode == MatchMode::Exact { &lexical.terms } else { &exact.terms };
+
+   let (tiers, tie_values) =
+      try_join(list_exact_tiers(&candidates, tier_terms, request), list_tie_values(&candidates, &segments, &view.schema)).await?;
+
+   if let Some(tiers) = tiers {
+      for (candidate, tier) in candidates.iter_mut().zip(tiers) {
+         candidate.tier = tier;
+      }
+   }
+
+   for (candidate, values) in candidates.iter_mut().zip(tie_values) {
+      candidate.tie_values = values;
+   }
+
+   let candidate_count = candidates.len();
+
+   // This sort only picks the candidates that phrase and recency adjust; the sort
+   // after them orders what is returned, ties by ID included.
+   let page_end = request.from + request.k + request.pins.len();
+
+   let mut fused = sort_final(candidates, &segments, &view.schema, page_end.max(request.phrase.window), true).await?;
+
+   apply_phrase(&mut fused, &segments, view, request).await?;
+   apply_recency(&mut fused, &segments, view).await?;
+
+   let sorted = sort_final(fused, &segments, &view.schema, page_end, false).await?;
+   let ordered = apply_pins(sorted, &segments, view, request).await?;
+
+   let page_start = request.from.min(ordered.len());
+   let page_stop = (request.from + request.k).min(ordered.len());
+
+   let hits = build_hits(&ordered[page_start..page_stop], &segments, view, request).await?;
+
+   Ok((hits, candidate_count))
+}
+
+/// Run one query against one epoch (docs/query.md and docs/ranking.md).
+pub async fn search_epoch(context: &SearchContext, view: &EpochView, request: NormalizedRequest) -> Result<SearchResponse> {
+   let stats = Arc::new(ReadStats::new());
+
+   let (hits, candidates) = run_with_read_stats(stats.clone(), search_in_scope(context, view, &request)).await?;
+
+   Ok(SearchResponse {
+      index: view.index.clone(),
+      epoch: view.epoch,
+      depth: request.depth,
+      hits,
+      candidates,
+      reads: ReadCounts { requests: stats.requests(), bytes: stats.bytes() },
+   })
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn hits_serialize_as_the_ts_json() {
+      let hit = SearchHit {
+         rank: 1,
+         id: "d1".to_string(),
+         score: 0.5,
+         lexical: Some(RankedScore { rank: 2, score: 1.25 }),
+         vector: None,
+         best_child: Some(serde_json::json!({ "key": "c1" })),
+         stored: StoredFields(vec![("title".to_string(), serde_json::json!("T")), ("a".to_string(), serde_json::json!(1))]),
+      };
+
+      assert_eq!(
+         serde_json::to_string(&hit).unwrap(),
+         r#"{"rank":1,"id":"d1","score":0.5,"lexical":{"rank":2,"score":1.25},"bestChild":{"key":"c1"},"stored":{"title":"T","a":1}}"#
+      );
+   }
+}
