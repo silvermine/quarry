@@ -1,17 +1,24 @@
 //! The engine: one entry point for every operation a host runs (docs/run-modes.md).
-//! Searches and gets read through a memory cache that every index shares.
+//! Searches and gets read through a memory cache that every index shares; builds,
+//! rebuild tasks, rollbacks, and garbage collection delegate to the builder and the
+//! collector with the host's options.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use indexmap::IndexMap;
 
+use crate::build::builder::{BuildRecord, Builder, BuilderHost, BuilderOptions};
 use crate::build::log::{get_index_prefix, list_all};
+use crate::build::rebuild_job::{RebuildMode, RebuildTask};
 use crate::build::settings::get_effective_settings;
 use crate::cache::lru_cache::LruCache;
 use crate::clock::{Clock, SystemClock};
 use crate::errors::{QuarryError, Result};
+use crate::gc::collect::{collect, CollectOptions, CollectionRecord};
+use crate::ids::ksuid::{generate_ksuid, RandomSource, SystemRandom};
 use crate::manifest::manifest::{get_epoch_from_log_key, get_log_key, parse_created_at_millis, parse_manifest};
 use crate::query::get::{get_epoch, GetResponse};
 use crate::query::request::{normalize_request, Claim, SearchRequest};
@@ -31,12 +38,64 @@ pub struct EngineOptions {
 
    /// The memory cache's bound, shared by every index; 512 MiB when omitted.
    pub cache_bytes: Option<u64>,
+
+   /// The system clock when omitted.
+   pub clock: Option<Arc<dyn Clock>>,
+
+   /// The system random source when omitted; it names everything the engine writes.
+   pub random: Option<Arc<dyn RandomSource>>,
+
+   /// What the host running a build can do (docs/builder.md#the-builder-loop).
+   pub host: Option<Arc<dyn BuilderHost>>,
+
+   /// The most units (documents plus children) one segment a build writes holds, which
+   /// bounds the builder's memory.
+   pub max_segment_units: Option<u64>,
+
+   /// How a rebuild runs (docs/builder.md#rebuild-modes).
+   pub rebuild_mode: Option<RebuildMode>,
+
+   /// In `serial` mode, how long one invocation keeps starting rebuild tasks.
+   pub rebuild_budget_millis: Option<u64>,
 }
 
 impl EngineOptions {
    /// Options with every default.
    pub fn new(durable: Arc<dyn BlobStore>, serving: Arc<dyn BlobStore>) -> EngineOptions {
-      EngineOptions { durable, serving, cache_bytes: None }
+      EngineOptions {
+         durable,
+         serving,
+         cache_bytes: None,
+         clock: None,
+         random: None,
+         host: None,
+         max_segment_units: None,
+         rebuild_mode: None,
+         rebuild_budget_millis: None,
+      }
+   }
+}
+
+/// What one garbage-collection run does beyond the defaults (docs/garbage-collection.md).
+#[derive(Debug, Clone)]
+pub struct GcOptions {
+   /// Also sweep the serving tier for unreferenced copies; once a day is enough.
+   pub sweep_serving: bool,
+
+   /// Roots of file-system tiers whose stale temporary files and orphan sidecars the run
+   /// deletes; empty for object stores.
+   pub local_roots: Vec<PathBuf>,
+
+   /// The trace ID the collection record carries; a fresh KSUID when omitted.
+   pub trace_id: Option<String>,
+
+   /// The run mode the collection record names (docs/run-modes.md).
+   pub mode: String,
+}
+
+impl Default for GcOptions {
+   fn default() -> GcOptions {
+      GcOptions { sweep_serving: true, local_roots: Vec::new(), trace_id: None, mode: "local".to_string() }
    }
 }
 
@@ -58,7 +117,13 @@ struct CachedManifest {
 /// interval (docs/query.md#reader-protocol).
 pub struct Engine {
    durable: Arc<dyn BlobStore>,
+   serving: Arc<dyn BlobStore>,
    clock: Arc<dyn Clock>,
+   random: Arc<dyn RandomSource>,
+   host: Option<Arc<dyn BuilderHost>>,
+   max_segment_units: Option<u64>,
+   rebuild_mode: Option<RebuildMode>,
+   rebuild_budget_millis: Option<u64>,
    context: SearchContext,
    epochs: Mutex<HashMap<String, CachedEpoch>>,
    manifests: Mutex<HashMap<String, Arc<CachedManifest>>>,
@@ -66,17 +131,18 @@ pub struct Engine {
 
 impl Engine {
    pub fn new(options: EngineOptions) -> Engine {
-      Engine::with_clock(options, Arc::new(SystemClock))
-   }
-
-   /// Like `new`, with the clock that times the commit-log refresh, for tests.
-   pub fn with_clock(options: EngineOptions, clock: Arc<dyn Clock>) -> Engine {
-      let store = TieredStore::new(options.serving, options.durable.clone());
+      let store = TieredStore::new(options.serving.clone(), options.durable.clone());
       let cache: LruCache<CachedObject> = LruCache::new(options.cache_bytes.unwrap_or(DEFAULT_CACHE_BYTES));
 
       Engine {
          durable: options.durable,
-         clock,
+         serving: options.serving,
+         clock: options.clock.unwrap_or_else(|| Arc::new(SystemClock)),
+         random: options.random.unwrap_or_else(|| Arc::new(SystemRandom)),
+         host: options.host,
+         max_segment_units: options.max_segment_units,
+         rebuild_mode: options.rebuild_mode,
+         rebuild_budget_millis: options.rebuild_budget_millis,
          context: SearchContext { store: Arc::new(store), cache: Arc::new(cache) },
          epochs: Mutex::new(HashMap::new()),
          manifests: Mutex::new(HashMap::new()),
@@ -105,6 +171,60 @@ impl Engine {
       let manifest = self.get_manifest(index_id, epoch).await?;
 
       get_epoch(&self.context, &manifest.view, ids, claims.as_deref().unwrap_or(&[])).await
+   }
+
+   /// Run the builder loop for one index until nothing is due.
+   pub async fn build(&self, index_id: &str) -> Result<Vec<BuildRecord>> {
+      self.make_builder().build(index_id).await
+   }
+
+   /// Run one stored rebuild task, for a host that fans a `parallel` rebuild's tasks out
+   /// to workers (docs/builder.md#rebuild-modes).
+   pub async fn run_rebuild_task(&self, task: RebuildTask) -> Result<()> {
+      self.make_builder().run_rebuild_task(task).await
+   }
+
+   /// Restore an earlier epoch as a new one (docs/builder.md#rollback).
+   pub async fn rollback(&self, index_id: &str, epoch: u64) -> Result<BuildRecord> {
+      self.make_builder().rollback(index_id, epoch).await
+   }
+
+   /// Run garbage collection over one index with the default options: a full run,
+   /// serving-tier sweep included.
+   pub async fn gc(&self, index_id: &str) -> Result<CollectionRecord> {
+      self.gc_with(index_id, GcOptions::default()).await
+   }
+
+   /// Run garbage collection over one index (docs/garbage-collection.md).
+   pub async fn gc_with(&self, index_id: &str, options: GcOptions) -> Result<CollectionRecord> {
+      let trace_id = match options.trace_id {
+         Some(trace_id) => trace_id,
+         None => generate_ksuid(&*self.clock, &*self.random)?.to_string(),
+      };
+      let collect_options = CollectOptions {
+         durable: &*self.durable,
+         serving: &*self.serving,
+         clock: &*self.clock,
+         random: &*self.random,
+         sweep_serving: options.sweep_serving,
+         local_roots: options.local_roots,
+         trace_id,
+         mode: options.mode,
+      };
+
+      collect(index_id, &collect_options).await
+   }
+
+   fn make_builder(&self) -> Builder {
+      Builder::new(BuilderOptions {
+         clock: Some(self.clock.clone()),
+         random: Some(self.random.clone()),
+         host: self.host.clone(),
+         max_segment_units: self.max_segment_units.map(|units| units as usize),
+         rebuild_mode: self.rebuild_mode,
+         rebuild_budget_millis: self.rebuild_budget_millis.map(|millis| millis as i64),
+         ..BuilderOptions::new(self.durable.clone(), self.serving.clone())
+      })
    }
 
    async fn get_newest_epoch(&self, index_id: &str) -> Result<u64> {
