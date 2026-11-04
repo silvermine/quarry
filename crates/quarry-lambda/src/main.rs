@@ -6,7 +6,8 @@
 //! * `task` runs one stored rebuild task ([`task`]).
 //!
 //! Every host reads `DURABLE_BUCKET`, `SERVING_BUCKET`, `THREADS`, `MAX_SOCKETS`, and
-//! `CACHE_MB`; the build host also reads `TASK_FUNCTION`.
+//! `CACHE_MB`; the query host also reads `REPLICA_MB` and `REPLICA_STREAMS`, and the build
+//! host `TASK_FUNCTION`.
 
 mod build;
 mod query;
@@ -29,6 +30,8 @@ pub struct Settings {
    pub cache_bytes: Option<u64>,
    pub warm_serving: bool,
    pub task_function: Option<String>,
+   pub replica_bytes: Option<u64>,
+   pub replica_streams: usize,
 }
 
 pub fn env_or<T: std::str::FromStr>(name: &str, fallback: T) -> T {
@@ -103,6 +106,8 @@ fn read_settings() -> Result<Settings, Error> {
       cache_bytes: cache_mb.map(|mb| mb * 1024 * 1024),
       warm_serving: std::env::var("WARM_SERVING").map_or(true, |value| value != "false"),
       task_function: std::env::var("TASK_FUNCTION").ok().filter(|name| !name.is_empty()),
+      replica_bytes: std::env::var("REPLICA_MB").ok().and_then(|value| value.parse::<u64>().ok()).map(|mb| mb * 1024 * 1024),
+      replica_streams: env_or("REPLICA_STREAMS", 1),
    })
 }
 

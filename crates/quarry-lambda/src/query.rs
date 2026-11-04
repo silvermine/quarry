@@ -18,6 +18,7 @@ use quarry::engine::{Engine, EngineOptions};
 use quarry::query::request::{Claim, SearchRequest};
 use quarry::storage::blob_store::BlobStore;
 use quarry::storage::express_store::ExpressStore;
+use quarry::storage::replica_store::{ReplicaOptions, ReplicaStore};
 use quarry::storage::s3_blob_store::S3BlobStore;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -47,6 +48,19 @@ struct GetEvent {
 struct Tiers {
    client: aws_sdk_s3::Client,
    serving: Arc<dyn BlobStore>,
+   replica: Option<Arc<ReplicaStore>>,
+}
+
+/// Where the query host keeps whole copies of vector matrices: ephemeral storage, which
+/// lasts as long as the execution environment.
+const REPLICA_DIRECTORY: &str = "/tmp/quarry-replica";
+
+/// Bytes per ranged read while copying a matrix.
+const REPLICA_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The vector objects to copy, the signatures and row maps that every probe scans first.
+fn list_replica_suffixes() -> Vec<String> {
+   ["/binary.bin", "/rowmap.bin", "/i8.bin"].iter().map(|suffix| suffix.to_string()).collect()
 }
 
 pub struct QueryHost {
@@ -70,7 +84,36 @@ impl QueryHost {
       let serving: Arc<dyn BlobStore> =
          Arc::new(ExpressStore::new(client.clone(), self.settings.serving_bucket.clone(), region, self.settings.max_sockets));
 
-      Tiers { client, serving }
+      Tiers { client, serving, replica: None }
+   }
+
+   /// The tiers a long-lived environment keeps, whose serving tier copies vector matrices
+   /// to local disk when a replica is configured.
+   async fn make_shared_tiers(&self) -> Tiers {
+      let tiers = self.make_tiers().await;
+      let Some(max_bytes) = self.settings.replica_bytes else {
+         return tiers;
+      };
+
+      let options = ReplicaOptions {
+         directory: REPLICA_DIRECTORY.into(),
+         max_bytes,
+         chunk_bytes: REPLICA_CHUNK_BYTES,
+         streams: self.settings.replica_streams,
+         suffixes: list_replica_suffixes(),
+      };
+
+      match ReplicaStore::new(tiers.serving.clone(), options) {
+         Ok(replica) => {
+            let replica = Arc::new(replica);
+
+            Tiers { serving: replica.clone(), replica: Some(replica), ..tiers }
+         }
+         Err(err) => {
+            eprintln!("no local replica: {err}");
+            tiers
+         }
+      }
    }
 
    async fn get_shared(&self) -> Tiers {
@@ -78,7 +121,7 @@ impl QueryHost {
          return tiers;
       }
 
-      let tiers = self.make_tiers().await;
+      let tiers = self.make_shared_tiers().await;
 
       *lock(&self.shared) = Some(tiers.clone());
       tiers
@@ -142,7 +185,14 @@ impl QueryHost {
          ("sinceLoadMs", json!(since_load_ms)),
       ];
       let mut answer: Map<String, Value> = timing.into_iter().map(|(key, value)| (key.to_string(), value)).collect();
+      let replica = lock(&self.shared).as_ref().and_then(|tiers| tiers.replica.as_ref().map(|replica| replica.get_stats()));
 
+      if let Some(stats) = replica {
+         answer.insert(
+            "replica".to_string(),
+            json!({ "readyObjects": stats.ready_objects, "readyBytes": stats.ready_bytes, "pendingObjects": stats.pending_objects }),
+         );
+      }
       answer.append(&mut out);
       Ok(Value::Object(answer))
    }
