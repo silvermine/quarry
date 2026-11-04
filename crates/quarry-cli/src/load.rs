@@ -65,9 +65,10 @@ pub async fn load(
    files: &[PathBuf],
    schema_path: &Path,
    replace_version: Option<u64>,
+   compress_parts: bool,
 ) -> Result<Value, String> {
    let schema = parse_index_schema(read_schema(schema_path)?).map_err(|err| format!("invalid schema: {err}"))?;
-   let producer = Producer::new(stores.durable.clone());
+   let producer = Producer::new(stores.durable.clone()).with_compressed_parts(compress_parts);
    let mut transaction = producer.begin_replace(index, Some(schema), replace_version).await.map_err(|err| err.to_string())?;
    let upserts = add_upserts(&mut transaction, files).await?;
    let commit = transaction.commit().await.map_err(|err| err.to_string())?;
@@ -83,8 +84,9 @@ pub async fn write(
    files: &[PathBuf],
    filters: &[Filter],
    delete_version: Option<u64>,
+   compress_parts: bool,
 ) -> Result<Value, String> {
-   let producer = Producer::new(stores.durable.clone());
+   let producer = Producer::new(stores.durable.clone()).with_compressed_parts(compress_parts);
    let mut transaction = producer.begin(index).await.map_err(|err| err.to_string())?;
 
    if !filters.is_empty() {

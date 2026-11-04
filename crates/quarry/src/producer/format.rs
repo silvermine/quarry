@@ -3,9 +3,12 @@
 //! record that lists them, the typed operations producers add, and the validation every
 //! operation passes, once when a producer adds it and again when a builder reads it.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::io::Read;
 
 use base64::Engine as _;
+use flate2::read::MultiGzDecoder;
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value};
@@ -1090,10 +1093,30 @@ fn split_lines(bytes: &[u8]) -> FormatResult<Vec<&str>> {
    Ok(lines)
 }
 
+/// The first bytes of a gzip stream, which no JSON Lines part starts with.
+pub(crate) const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+
+/// A part's JSON Lines: the stored bytes, or their contents when the producer compressed
+/// the part with gzip (docs/producers.md#parts).
+fn decode_part(bytes: &[u8]) -> FormatResult<Cow<'_, [u8]>> {
+   if !bytes.starts_with(&GZIP_MAGIC) {
+      return Ok(Cow::Borrowed(bytes));
+   }
+
+   let mut text = Vec::new();
+
+   // Reading one byte past the limit is enough for split_lines to reject an oversized part.
+   if MultiGzDecoder::new(bytes).take(MAX_PART_BYTES as u64 + 1).read_to_end(&mut text).is_err() {
+      return fail("part is not valid gzip", None);
+   }
+   Ok(Cow::Owned(text))
+}
+
 /// Parse and validate a whole part (docs/producers.md#validation). A part is rejected
 /// whole, never in part, and the error names the zero-based line at fault.
 pub fn parse_part(bytes: &[u8], schema: &IndexSchema) -> FormatResult<Vec<ParsedOperation>> {
-   let lines = split_lines(bytes)?;
+   let text = decode_part(bytes)?;
+   let lines = split_lines(&text)?;
 
    lines
       .iter()

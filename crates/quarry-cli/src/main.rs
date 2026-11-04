@@ -138,6 +138,10 @@ enum Command {
       /// required when the files' upserts carry their own versions
       #[arg(long)]
       replace_version: Option<u64>,
+
+      /// Compress each part with gzip before uploading it, for a slow link to storage
+      #[arg(long)]
+      compress_parts: bool,
    },
 
    /// Commit the upserts in JSON Lines files as one transaction, after optional filter deletes
@@ -154,6 +158,10 @@ enum Command {
       /// The filter deletes' version; required when the files' upserts carry their own
       #[arg(long)]
       delete_version: Option<u64>,
+
+      /// Compress each part with gzip before uploading it, for a slow link to storage
+      #[arg(long)]
+      compress_parts: bool,
    },
 
    /// Run one stored rebuild task (JSON); --rebuild-workers starts these
@@ -255,12 +263,12 @@ async fn run(cli: Cli) -> Result<(), String> {
          print_json(&engine.rollback(&index, epoch).await.map_err(|err| err.to_string())?);
          Ok(())
       }
-      Command::Load { index, files, schema, replace_version } => {
-         print_json(&load::load(&stores, &index, &files, &schema, replace_version).await?);
+      Command::Load { index, files, schema, replace_version, compress_parts } => {
+         print_json(&load::load(&stores, &index, &files, &schema, replace_version, compress_parts).await?);
          Ok(())
       }
-      Command::Write { index, files, delete_where, delete_version } => {
-         print_json(&load::write(&stores, &index, &files, &delete_where, delete_version).await?);
+      Command::Write { index, files, delete_where, delete_version, compress_parts } => {
+         print_json(&load::write(&stores, &index, &files, &delete_where, delete_version, compress_parts).await?);
          Ok(())
       }
       Command::RebuildTask { task } => {

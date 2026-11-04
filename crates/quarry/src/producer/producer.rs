@@ -18,6 +18,7 @@ use crate::build::state::{get_window_start, is_in_window, parse_state, StateObje
 use crate::clock::{Clock, SystemClock};
 use crate::errors::{QuarryError, Result};
 use crate::formats::crc64nvme::crc64nvme_base64;
+use crate::formats::document_store::gzip;
 use crate::ids::ksuid::{generate_ksuid_at, Ksuid, RandomSource, SystemRandom};
 use crate::manifest::manifest::{get_epoch_from_log_key, get_log_key, parse_manifest, EpochKind, Manifest};
 use crate::producer::format::{
@@ -57,6 +58,7 @@ pub struct Producer {
    store: Arc<dyn BlobStore>,
    clock: Arc<dyn Clock>,
    random: Arc<dyn RandomSource>,
+   is_compressed: bool,
 }
 
 /// An index's newest epoch, as the producer reads it.
@@ -118,7 +120,13 @@ impl Producer {
    /// A producer whose clock and randomness a test controls. The clock supplies begin
    /// times, which are default versions, and every KSUID's timestamp.
    pub fn with_sources(store: Arc<dyn BlobStore>, clock: Arc<dyn Clock>, random: Arc<dyn RandomSource>) -> Producer {
-      Producer { store, clock, random }
+      Producer { store, clock, random, is_compressed: false }
+   }
+
+   /// A producer that compresses every part it writes with gzip, or not, for a producer
+   /// whose link to storage is slower than its processor (docs/producers.md#parts).
+   pub fn with_compressed_parts(self, is_compressed: bool) -> Producer {
+      Producer { is_compressed, ..self }
    }
 
    async fn read_epoch(&self, index_id: &str, number: u64) -> Result<Option<Epoch>> {
@@ -171,6 +179,7 @@ impl Producer {
          ids: TransactionIds::default(),
          buffer: Vec::new(),
          buffer_operations: 0,
+         is_compressed: self.is_compressed,
          parts: Vec::new(),
          writes: Vec::new(),
          delete_where: Vec::new(),
@@ -378,6 +387,7 @@ pub struct Transaction {
    ids: TransactionIds,
    buffer: Vec<u8>,
    buffer_operations: u64,
+   is_compressed: bool,
    parts: Vec<PartEntry>,
    writes: Vec<PartWrite>,
    delete_where: Vec<DeleteWhere>,
@@ -438,7 +448,8 @@ impl Transaction {
       }
 
       let name = get_part_name(self.parts.len() + 1);
-      let body = Bytes::from(std::mem::take(&mut self.buffer));
+      let text = std::mem::take(&mut self.buffer);
+      let body = Bytes::from(if self.is_compressed { gzip(&text, flate2::Compression::default())? } else { text });
       let key = format!("{}{name}", get_parts_folder(&self.index_id, self.begin.as_str()));
 
       self.parts.push(PartEntry {
@@ -674,7 +685,7 @@ mod tests {
    use super::*;
    use crate::build::state::serialize_state;
    use crate::formats::permissions::Audience;
-   use crate::producer::format::{parse_part, FieldValue, ParsedOperation};
+   use crate::producer::format::{parse_part, FieldValue, ParsedOperation, GZIP_MAGIC};
    use crate::schema::index_schema::parse_index_schema;
    use crate::storage::blob_store::{BlobMetadata, ByteRange, ListOptions, ListResult};
    use crate::storage::fs_blob_store::FsBlobStore;
@@ -825,6 +836,26 @@ mod tests {
       assert_eq!(part.len() as u64, record.parts[0].bytes);
       assert_eq!(crc64nvme_base64(&part), record.parts[0].crc64nvme);
       assert_eq!(operations.iter().map(ParsedOperation::version).collect::<Vec<_>>(), vec![NOW as u64, 7, 9]);
+   }
+
+   #[tokio::test]
+   async fn compresses_parts_the_builder_reads_back() {
+      let store = live_store().await;
+      let (producer, _) = producer(store.clone());
+      let mut transaction = producer.with_compressed_parts(true).begin("news").await.unwrap();
+
+      transaction.upsert(&document("a", "c-1"), None).unwrap();
+      transaction.upsert(&document("b", "c-2"), Some(7)).unwrap();
+
+      let begin = transaction.begin_id().clone();
+      let commit = transaction.commit().await.unwrap();
+      let record = read_record(store.as_ref(), &commit).await;
+      let part = store.get(&format!("changes/news/parts/{begin}/00001.jsonl"), None).await.unwrap();
+
+      assert_eq!(&part[..2], &GZIP_MAGIC);
+      assert_eq!(part.len() as u64, record.parts[0].bytes);
+      assert_eq!(parse_part(&part, &schema()).unwrap().len(), 2);
+      assert!(parse_part(&[GZIP_MAGIC[0], GZIP_MAGIC[1], 0, 1], &schema()).is_err());
    }
 
    #[tokio::test]

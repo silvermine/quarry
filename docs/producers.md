@@ -339,6 +339,11 @@ A **part** holds a transaction's upserts and ID deletes, in the order they were 
    * UTF-8 [JSON Lines](https://jsonlines.org/): one [operation](#operations) per line.
      Every operation carries an explicit version.
    * At most 64 MB (67,108,864 bytes). There is no operation cap.
+   * Optionally compressed with gzip, for a producer whose link to storage is slower than
+     its processor: the library's `with_compressed_parts` compresses every part it
+     writes. The builder recognizes a compressed part by gzip's first two bytes, which no
+     JSON Lines part starts with, and the 64 MB limit applies to the uncompressed lines.
+     The commit record's length and checksum are of the stored bytes.
    * Named with five-digit numbers, consecutively from `00001`, so a transaction holds at
      most 99,999 parts.
    * Written once with create-if-absent, as a single request (see

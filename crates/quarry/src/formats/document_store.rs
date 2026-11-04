@@ -156,8 +156,10 @@ impl IDMap {
    }
 }
 
-fn gzip(json: &[u8]) -> Result<Vec<u8>> {
-   let mut encoder = GzEncoder::new(Vec::with_capacity(json.len() / 3), Compression::best());
+/// Gzip-compress bytes at a level: `Compression::best()` for data written once and read
+/// often, a faster level for data read once.
+pub(crate) fn gzip(json: &[u8], level: Compression) -> Result<Vec<u8>> {
+   let mut encoder = GzEncoder::new(Vec::with_capacity(json.len() / 3), level);
 
    encoder.write_all(json).and_then(|_| encoder.finish()).map_err(QuarryError::other)
 }
@@ -169,7 +171,7 @@ pub fn encode_row_group<T: JsJson>(rows: &[T]) -> Result<Vec<u8>> {
       return Err(QuarryError::InvalidRequest("a row group holds at most 2,000 rows".to_string()));
    }
 
-   gzip(rows.to_js_json().as_bytes())
+   gzip(rows.to_js_json().as_bytes(), Compression::best())
 }
 
 /// A child's key and anchor, as its document's display row lists it.
