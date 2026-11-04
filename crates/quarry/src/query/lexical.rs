@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use futures::future::try_join_all;
+use hashbrown::HashMap as HashbrownMap;
 
 use crate::errors::Result;
 use crate::formats::lexical::dictionary::DictionaryEntry;
@@ -361,86 +362,115 @@ trait Scratch {
    fn bytes(&self) -> usize;
 }
 
-/// Dense score accumulators for one segment and one unit kind: a score per ordinal, plus
-/// the list of ordinals touched, so iteration visits only matched units.
+/// A query that reaches fewer than one unit in this many of a segment's units keeps its
+/// sums in a hash map. Dense arrays sized to the segment cost a page fault for every page
+/// a scattered match lands on, which in a new process costs more than the scoring.
+const SPARSE_RATIO: usize = 8;
+
+/// Where each touched ordinal's slot is: an array sized to the segment, holding slot + 1
+/// (0 for untouched), or a hash map.
+enum Slots {
+   Dense(Vec<u32>),
+   Sparse(HashbrownMap<u32, u32>),
+}
+
+impl Slots {
+   fn new(size: usize, expected: usize) -> Slots {
+      if expected.saturating_mul(SPARSE_RATIO) < size {
+         return Slots::Sparse(HashbrownMap::with_capacity(expected));
+      }
+      Slots::Dense(SLOTS.take(size))
+   }
+
+   #[inline]
+   fn get(&self, ordinal: u32) -> Option<usize> {
+      match self {
+         Slots::Dense(slots) => slots[ordinal as usize].checked_sub(1).map(|slot| slot as usize),
+         Slots::Sparse(slots) => slots.get(&ordinal).map(|&slot| slot as usize),
+      }
+   }
+
+   #[inline]
+   fn insert(&mut self, ordinal: u32, slot: usize) {
+      match self {
+         Slots::Dense(slots) => slots[ordinal as usize] = slot as u32 + 1,
+         Slots::Sparse(slots) => {
+            slots.insert(ordinal, slot as u32);
+         }
+      }
+   }
+
+   /// Clear the given ordinals and keep dense arrays for reuse.
+   fn release(self, touched: &[u32]) {
+      let Slots::Dense(mut slots) = self else {
+         return;
+      };
+
+      for &ordinal in touched {
+         slots[ordinal as usize] = 0;
+      }
+      SLOTS.give(slots);
+   }
+}
+
+impl Scratch for Vec<u32> {
+   fn size(&self) -> usize {
+      self.len()
+   }
+
+   fn bytes(&self) -> usize {
+      self.len() * 4
+   }
+}
+
+/// Score sums for one segment and one unit kind, in the order units were first touched,
+/// so iteration visits only matched units.
 pub struct Accumulator {
-   pub scores: Vec<f64>,
    pub touched: Vec<u32>,
-   seen: Vec<u8>,
+   sums: Vec<f64>,
+   slots: Slots,
 }
 
 impl Accumulator {
-   pub fn new(size: usize) -> Accumulator {
-      Accumulator { scores: vec![0.0; size], touched: Vec::new(), seen: vec![0; size] }
+   /// `expected` bounds how many units the query can touch.
+   pub fn new(size: usize, expected: usize) -> Accumulator {
+      Accumulator { touched: Vec::new(), sums: Vec::new(), slots: Slots::new(size, expected) }
    }
 
    #[inline]
    pub fn add(&mut self, ordinal: u32, contribution: f64) {
-      let index = ordinal as usize;
+      let slot = match self.slots.get(ordinal) {
+         Some(slot) => slot,
+         None => {
+            let slot = self.touched.len();
 
-      if self.seen[index] == 0 {
-         self.seen[index] = 1;
-         self.touched.push(ordinal);
-      }
-      self.scores[index] += contribution;
+            self.slots.insert(ordinal, slot);
+            self.touched.push(ordinal);
+            self.sums.push(0.0);
+            slot
+         }
+      };
+
+      self.sums[slot] += contribution;
+   }
+
+   #[inline]
+   pub fn get(&self, ordinal: u32) -> f64 {
+      self.slots.get(ordinal).map(|slot| self.sums[slot]).unwrap_or(0.0)
    }
 
    #[inline]
    pub fn is_touched(&self, ordinal: u32) -> bool {
-      self.seen[ordinal as usize] != 0
+      self.slots.get(ordinal).is_some()
    }
 
-   /// Return to all zeros, clearing only what was touched.
-   pub fn reset(&mut self) {
-      for &ordinal in &self.touched {
-         self.scores[ordinal as usize] = 0.0;
-         self.seen[ordinal as usize] = 0;
-      }
-      self.touched.clear();
-   }
-}
-
-impl Scratch for Accumulator {
-   fn size(&self) -> usize {
-      self.scores.len()
+   /// Touched ordinals and their sums, in first-touched order.
+   pub fn iter(&self) -> impl Iterator<Item = (u32, f64)> + '_ {
+      self.touched.iter().copied().zip(self.sums.iter().copied())
    }
 
-   fn bytes(&self) -> usize {
-      (self.scores.len() * 8) + self.seen.len()
-   }
-}
-
-/// Per-document scratch arrays for folding children into documents, with every best child
-/// unset.
-pub struct CollapseScratch {
-   pub best_child: Vec<i64>,
-   pub best_score: Vec<f64>,
-   pub matching: Vec<u32>,
-}
-
-impl CollapseScratch {
-   pub fn new(size: usize) -> CollapseScratch {
-      CollapseScratch { best_child: vec![-1; size], best_score: vec![0.0; size], matching: vec![0; size] }
-   }
-
-   pub fn reset(&mut self, documents: &[u32]) {
-      for &document in documents {
-         let index = document as usize;
-
-         self.best_child[index] = -1;
-         self.best_score[index] = 0.0;
-         self.matching[index] = 0;
-      }
-   }
-}
-
-impl Scratch for CollapseScratch {
-   fn size(&self) -> usize {
-      self.best_child.len()
-   }
-
-   fn bytes(&self) -> usize {
-      self.best_child.len() * (8 + 8 + 4)
+   fn release(self) {
+      self.slots.release(&self.touched);
    }
 }
 
@@ -454,7 +484,7 @@ struct PoolState<T> {
 
 /// Dense arrays sized to a segment, kept between queries. Allocating them for every
 /// segment a query touches costs more time than the scoring itself, since each is zeroed
-/// new memory. Items come back reset, so any query may take any of them.
+/// new memory. Items come back cleared, so any query may take any of them.
 struct ScratchPool<T> {
    state: Mutex<PoolState<T>>,
    make: fn(usize) -> T,
@@ -479,7 +509,7 @@ impl<T: Scratch> ScratchPool<T> {
       pooled.unwrap_or_else(|| (self.make)(size))
    }
 
-   /// Keep a reset item for reuse, unless the pool is already at its bound.
+   /// Keep a cleared item for reuse, unless the pool is already at its bound.
    fn give(&self, item: T) {
       let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
@@ -492,8 +522,7 @@ impl<T: Scratch> ScratchPool<T> {
    }
 }
 
-static ACCUMULATORS: LazyLock<ScratchPool<Accumulator>> = LazyLock::new(|| ScratchPool::new(Accumulator::new));
-static COLLAPSES: LazyLock<ScratchPool<CollapseScratch>> = LazyLock::new(|| ScratchPool::new(CollapseScratch::new));
+static SLOTS: LazyLock<ScratchPool<Vec<u32>>> = LazyLock::new(|| ScratchPool::new(|size| vec![0; size]));
 
 #[derive(Default)]
 struct SegmentSums {
@@ -501,22 +530,13 @@ struct SegmentSums {
    children: Option<Accumulator>,
 }
 
-fn get_accumulator<'a>(sums: &'a mut SegmentSums, segment: &SegmentState, unit: Unit) -> &'a mut Accumulator {
+fn get_accumulator<'a>(sums: &'a mut SegmentSums, segment: &SegmentState, unit: Unit, expected: usize) -> &'a mut Accumulator {
    let entry = &segment.reader.entry;
 
    match unit {
-      Unit::Child => sums.children.get_or_insert_with(|| ACCUMULATORS.take(entry.child_count as usize)),
-      Unit::Document => sums.documents.get_or_insert_with(|| ACCUMULATORS.take(entry.doc_count as usize)),
+      Unit::Child => sums.children.get_or_insert_with(|| Accumulator::new(entry.child_count as usize, expected)),
+      Unit::Document => sums.documents.get_or_insert_with(|| Accumulator::new(entry.doc_count as usize, expected)),
    }
-}
-
-fn release_accumulator(accumulator: Option<Accumulator>) {
-   let Some(mut accumulator) = accumulator else {
-      return;
-   };
-
-   accumulator.reset();
-   ACCUMULATORS.give(accumulator);
 }
 
 #[derive(Clone, Copy)]
@@ -528,54 +548,38 @@ struct ChildBest {
 
 /// Fold matched children into their documents: each document's best child (ties to the
 /// lower child ordinal) and how many of its children matched, in the order documents are
-/// first reached. Dense per-document arrays avoid sorting the matched children.
+/// first reached.
 fn collapse_children(children: Option<&Accumulator>, segment: &SegmentState) -> Vec<(u32, ChildBest)> {
    let Some(children) = children else {
       return Vec::new();
    };
 
    let document_count = segment.reader.entry.doc_count as usize;
-
-   let mut scratch = COLLAPSES.take(document_count);
+   let mut slots = Slots::new(document_count, children.touched.len());
+   let mut best: Vec<(u32, ChildBest)> = Vec::new();
    let mut documents: Vec<u32> = Vec::new();
 
-   {
-      let CollapseScratch { best_child, best_score, matching } = &mut scratch;
+   for (child, score) in children.iter() {
+      let document = segment.get_document_of_child(child);
 
-      for &child in &children.touched {
-         let score = children.scores[child as usize];
-         let document = segment.get_document_of_child(child);
-         let index = document as usize;
-         let current = best_child[index];
+      let Some(slot) = slots.get(document) else {
+         slots.insert(document, best.len());
+         documents.push(document);
+         best.push((document, ChildBest { child, score, matching: 1 }));
+         continue;
+      };
 
-         if current < 0 {
-            documents.push(document);
-         }
+      let current = &mut best[slot].1;
+      let is_better = score > current.score || (score == current.score && child < current.child);
 
-         matching[index] += 1;
-
-         let is_better = current < 0 || score > best_score[index] || (score == best_score[index] && (child as i64) < current);
-
-         if is_better {
-            best_child[index] = child as i64;
-            best_score[index] = score;
-         }
+      current.matching += 1;
+      if is_better {
+         current.child = child;
+         current.score = score;
       }
    }
 
-   let best = documents
-      .iter()
-      .map(|&document| {
-         let index = document as usize;
-         let child_best =
-            ChildBest { child: scratch.best_child[index] as u32, score: scratch.best_score[index], matching: scratch.matching[index] };
-
-         (document, child_best)
-      })
-      .collect();
-
-   scratch.reset(&documents);
-   COLLAPSES.give(scratch);
+   slots.release(&documents);
    best
 }
 
@@ -595,9 +599,15 @@ pub fn score_documents(
 
    let mut sums: Vec<SegmentSums> = segments.iter().map(|_| SegmentSums::default()).collect();
    let mut scores: Vec<LexicalScore> = Vec::new();
+   let mut expected: HashMap<(usize, Unit), usize> = HashMap::new();
 
    for (index, term) in terms.iter().enumerate() {
-      let accumulator = get_accumulator(&mut sums[term.segment_index], &term.segment, term.unit);
+      *expected.entry((term.segment_index, term.unit)).or_default() += postings[index].ordinals.len();
+   }
+
+   for (index, term) in terms.iter().enumerate() {
+      let bound = expected[&(term.segment_index, term.unit)];
+      let accumulator = get_accumulator(&mut sums[term.segment_index], &term.segment, term.unit, bound);
       let PostingSlices { ordinals, impacts } = postings[index];
       let weight = term.weight;
       let scale = term.segment.reader.entry.impact_scale;
@@ -613,7 +623,7 @@ pub fn score_documents(
       let documents = segment_sums.documents.as_ref();
 
       let push_collapsed = |scores: &mut Vec<LexicalScore>, ordinal: u32, child_best: &ChildBest| {
-         let document_score = documents.map(|documents| documents.scores[ordinal as usize]).unwrap_or(0.0);
+         let document_score = documents.map(|documents| documents.get(ordinal)).unwrap_or(0.0);
          let multiplier = 1.0 + js_min(cap, per_extra_child * (child_best.matching as f64 - 1.0));
 
          scores.push(LexicalScore {
@@ -635,14 +645,10 @@ pub fn score_documents(
 
       let collapsed: HashMap<u32, ChildBest> = best.iter().copied().collect();
 
-      for &ordinal in &documents.touched {
+      for (ordinal, score) in documents.iter() {
          match collapsed.get(&ordinal) {
             Some(child_best) => push_collapsed(&mut scores, ordinal, child_best),
-            None => {
-               let score = documents.scores[ordinal as usize];
-
-               scores.push(LexicalScore { segment_index, ordinal, score, best_child_index: None });
-            }
+            None => scores.push(LexicalScore { segment_index, ordinal, score, best_child_index: None }),
          }
       }
 
@@ -654,8 +660,7 @@ pub fn score_documents(
    }
 
    for segment_sums in sums {
-      release_accumulator(segment_sums.documents);
-      release_accumulator(segment_sums.children);
+      segment_sums.documents.into_iter().chain(segment_sums.children).for_each(Accumulator::release);
    }
 
    scores
@@ -666,30 +671,44 @@ mod tests {
    use super::*;
 
    #[test]
-   fn accumulator_resets_only_what_it_touched() {
-      let mut accumulator = Accumulator::new(8);
+   fn accumulators_sum_the_same_dense_or_sparse() {
+      let sizes = [(8, 8), (1024, 2)];
 
-      accumulator.add(3, 1.5);
-      accumulator.add(5, 2.0);
-      accumulator.add(3, 0.25);
-      assert_eq!(accumulator.touched, vec![3, 5]);
-      assert_eq!(accumulator.scores[3], 1.75);
-      accumulator.reset();
-      assert!(accumulator.touched.is_empty());
-      assert!(accumulator.scores.iter().all(|score| *score == 0.0));
-      assert!(!accumulator.is_touched(3));
+      for (size, expected) in sizes {
+         let mut accumulator = Accumulator::new(size, expected);
+
+         accumulator.add(3, 1.5);
+         accumulator.add(5, 2.0);
+         accumulator.add(3, 0.25);
+         assert_eq!(accumulator.iter().collect::<Vec<_>>(), vec![(3, 1.75), (5, 2.0)]);
+         assert_eq!(accumulator.get(4), 0.0);
+         assert!(accumulator.is_touched(5));
+         assert!(!accumulator.is_touched(4));
+      }
+      assert!(matches!(Accumulator::new(1024, 2).slots, Slots::Sparse(_)));
+      assert!(matches!(Accumulator::new(8, 8).slots, Slots::Dense(_)));
+   }
+
+   #[test]
+   fn released_dense_slots_come_back_cleared() {
+      let mut accumulator = Accumulator::new(5, 5);
+
+      accumulator.add(1, 1.0);
+      accumulator.release();
+
+      let mut again = Accumulator::new(5, 5);
+
+      assert!(!again.is_touched(1));
+      again.add(2, 1.0);
+      assert_eq!(again.touched, vec![2]);
    }
 
    #[test]
    fn pool_reuses_items_of_the_same_size() {
-      let pool = ScratchPool::new(Accumulator::new);
+      let pool: ScratchPool<Vec<u32>> = ScratchPool::new(|size| vec![0; size]);
 
-      let mut item = pool.take(4);
-
-      item.add(1, 1.0);
-      item.reset();
-      pool.give(item);
-      assert_eq!(pool.state.lock().unwrap().bytes, 36);
+      pool.give(vec![0; 4]);
+      assert_eq!(pool.state.lock().unwrap().bytes, 16);
       assert_eq!(pool.take(4).size(), 4);
       assert_eq!(pool.state.lock().unwrap().bytes, 0);
    }
