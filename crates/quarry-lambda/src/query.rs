@@ -10,13 +10,15 @@
 //! * `warm` reuses this environment's engine.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use lambda_runtime::Diagnostic;
+use quarry::cache::index_heat::IndexHeat;
 use quarry::engine::{Engine, EngineOptions};
 use quarry::query::request::{Claim, SearchRequest};
 use quarry::storage::blob_store::BlobStore;
+use quarry::storage::disk_cache::{DiskCache, DiskCacheOptions, DEFAULT_MAX_OBJECT_BYTES};
 use quarry::storage::express_store::ExpressStore;
 use quarry::storage::replica_store::{ReplicaOptions, ReplicaStore};
 use quarry::storage::s3_blob_store::S3BlobStore;
@@ -26,6 +28,13 @@ use serde_json::{json, Map, Value};
 use crate::{cpu_millis, failure, loaded_at, make_s3_client, millis_since, Settings};
 
 static INVOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+static ENVIRONMENT: OnceLock<String> = OnceLock::new();
+
+/// A name for this execution environment, so a caller can tell environments apart.
+fn get_environment() -> &'static str {
+   ENVIRONMENT.get_or_init(|| format!("{:x}", SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos())))
+}
 
 #[derive(Deserialize)]
 struct QueryEvent {
@@ -49,11 +58,15 @@ struct Tiers {
    client: aws_sdk_s3::Client,
    serving: Arc<dyn BlobStore>,
    replica: Option<Arc<ReplicaStore>>,
+   disk_cache: Option<Arc<DiskCache>>,
 }
 
 /// Where the query host keeps whole copies of vector matrices: ephemeral storage, which
 /// lasts as long as the execution environment.
 const REPLICA_DIRECTORY: &str = "/tmp/quarry-replica";
+
+/// Where the query host keeps small reads, also on ephemeral storage.
+const DISK_CACHE_DIRECTORY: &str = "/tmp/quarry-disk-cache";
 
 /// Bytes per ranged read while copying a matrix.
 const REPLICA_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
@@ -65,8 +78,15 @@ fn list_replica_suffixes() -> Vec<String> {
 
 pub struct QueryHost {
    settings: Settings,
+   heat: Option<Arc<IndexHeat>>,
    shared: Mutex<Option<Tiers>>,
    warm: Mutex<Option<Arc<Engine>>>,
+}
+
+/// A local store that could be made, or none, saying why, since a host without one still
+/// answers every query.
+fn keep_or_log<S>(made: quarry::errors::Result<S>, name: &str) -> Option<Arc<S>> {
+   made.map(Arc::new).inspect_err(|err| eprintln!("no {name}: {err}")).ok()
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -75,7 +95,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl QueryHost {
    pub fn new(settings: Settings) -> QueryHost {
-      QueryHost { settings, shared: Mutex::new(None), warm: Mutex::new(None) }
+      let heat = settings.hot_indexes.map(|count| Arc::new(IndexHeat::new(count)));
+
+      QueryHost { settings, heat, shared: Mutex::new(None), warm: Mutex::new(None) }
    }
 
    async fn make_tiers(&self) -> Tiers {
@@ -84,36 +106,35 @@ impl QueryHost {
       let serving: Arc<dyn BlobStore> =
          Arc::new(ExpressStore::new(client.clone(), self.settings.serving_bucket.clone(), region, self.settings.max_sockets));
 
-      Tiers { client, serving, replica: None }
+      Tiers { client, serving, replica: None, disk_cache: None }
    }
 
-   /// The tiers a long-lived environment keeps, whose serving tier copies vector matrices
-   /// to local disk when a replica is configured.
+   /// The tiers a long-lived environment keeps, whose serving tier keeps small reads and
+   /// whole vector matrices on local disk when those are configured.
    async fn make_shared_tiers(&self) -> Tiers {
       let tiers = self.make_tiers().await;
-      let Some(max_bytes) = self.settings.replica_bytes else {
-         return tiers;
-      };
+      let disk_cache = self.settings.disk_cache_bytes.and_then(|max_bytes| {
+         let options = DiskCacheOptions { directory: DISK_CACHE_DIRECTORY.into(), max_bytes, max_object_bytes: DEFAULT_MAX_OBJECT_BYTES };
 
-      let options = ReplicaOptions {
-         directory: REPLICA_DIRECTORY.into(),
-         max_bytes,
-         chunk_bytes: REPLICA_CHUNK_BYTES,
-         streams: self.settings.replica_streams,
-         suffixes: list_replica_suffixes(),
-      };
+         keep_or_log(DiskCache::new(tiers.serving.clone(), options), "disk cache")
+      });
+      let serving = disk_cache.clone().map_or(tiers.serving.clone(), |cache| cache as Arc<dyn BlobStore>);
+      let replica = self.settings.replica_bytes.and_then(|max_bytes| {
+         let options = ReplicaOptions {
+            directory: REPLICA_DIRECTORY.into(),
+            max_bytes,
+            chunk_bytes: REPLICA_CHUNK_BYTES,
+            streams: self.settings.replica_streams,
+            suffixes: list_replica_suffixes(),
+            heat: self.heat.clone(),
+            min_queries: self.settings.replica_min_queries,
+         };
 
-      match ReplicaStore::new(tiers.serving.clone(), options) {
-         Ok(replica) => {
-            let replica = Arc::new(replica);
+         keep_or_log(ReplicaStore::new(serving.clone(), options), "local replica")
+      });
+      let serving = replica.clone().map_or(serving, |replica| replica as Arc<dyn BlobStore>);
 
-            Tiers { serving: replica.clone(), replica: Some(replica), ..tiers }
-         }
-         Err(err) => {
-            eprintln!("no local replica: {err}");
-            tiers
-         }
-      }
+      Tiers { serving, replica, disk_cache, ..tiers }
    }
 
    async fn get_shared(&self) -> Tiers {
@@ -141,7 +162,11 @@ impl QueryHost {
          });
       }
 
-      Engine::new(EngineOptions { cache_bytes: self.settings.cache_bytes, ..EngineOptions::new(durable, tiers.serving.clone()) })
+      Engine::new(EngineOptions {
+         cache_bytes: self.settings.cache_bytes,
+         index_heat: self.heat.clone(),
+         ..EngineOptions::new(durable, tiers.serving.clone())
+      })
    }
 
    async fn get_engine(&self, mode: &str) -> Arc<Engine> {
@@ -182,16 +207,23 @@ impl QueryHost {
          ("ms", json!(millis_since(started))),
          ("cpuMs", json!(cpu_millis() - cpu_started)),
          ("isNewEnvironment", json!(is_new_environment)),
+         ("environment", json!(get_environment())),
          ("sinceLoadMs", json!(since_load_ms)),
       ];
       let mut answer: Map<String, Value> = timing.into_iter().map(|(key, value)| (key.to_string(), value)).collect();
-      let replica = lock(&self.shared).as_ref().and_then(|tiers| tiers.replica.as_ref().map(|replica| replica.get_stats()));
+      let (replica, disk_cache) = lock(&self.shared)
+         .as_ref()
+         .map(|tiers| (tiers.replica.as_ref().map(|replica| replica.get_stats()), tiers.disk_cache.as_ref().map(|cache| cache.get_stats())))
+         .unwrap_or_default();
 
       if let Some(stats) = replica {
          answer.insert(
             "replica".to_string(),
             json!({ "readyObjects": stats.ready_objects, "readyBytes": stats.ready_bytes, "pendingObjects": stats.pending_objects }),
          );
+      }
+      if let Some(stats) = disk_cache {
+         answer.insert("diskCache".to_string(), json!({ "objects": stats.objects, "bytes": stats.bytes }));
       }
       answer.append(&mut out);
       Ok(Value::Object(answer))

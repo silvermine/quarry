@@ -5,6 +5,11 @@
 //! that object, of any range, comes from the local file. Objects are immutable, so a copy
 //! is correct for as long as it exists, and a copy that fails only leaves reads where
 //! they were.
+//!
+//! When one worker serves many indexes, the replica is given their query counts: it copies
+//! only objects of indexes queried often enough recently, and makes room by removing the
+//! copies of indexes queried less than the one that needs it, so a rarely searched index
+//! never displaces a popular one.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -18,6 +23,7 @@ use bytes::Bytes;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use sha2::{Digest, Sha256};
 
+use crate::cache::index_heat::IndexHeat;
 use crate::errors::{QuarryError, Result};
 use crate::metrics::read_context::record_local_read;
 use crate::storage::blob_store::{BlobMetadata, BlobStore, ByteRange, ListOptions, ListResult, PutResult};
@@ -41,6 +47,11 @@ pub struct ReplicaOptions {
    /// Key suffixes of the objects to copy, most wanted first: a copy of an object whose
    /// suffix comes earlier starts before one whose suffix comes later.
    pub suffixes: Vec<String>,
+   /// Query counts per index, when the worker serves many; without them every chosen
+   /// object is copied on its first read and room is made by least-recent read.
+   pub heat: Option<Arc<IndexHeat>>,
+   /// With `heat`, the decayed query count an index needs before its objects are copied.
+   pub min_queries: f64,
 }
 
 enum Entry {
@@ -127,11 +138,20 @@ impl Shared {
       }
    }
 
+   /// The query count of the key's index, or `None` without counts.
+   fn get_key_weight(&self, key: &str) -> Option<f64> {
+      self.options.heat.as_ref().map(|heat| heat.get_key_weight(key))
+   }
+
    /// Queue a copy of a chosen key that has none, and start the copier if it is idle.
    fn queue(self: &Arc<Self>, key: &str) {
       let Some(priority) = self.get_priority(key) else {
          return;
       };
+
+      if self.get_key_weight(key).is_some_and(|weight| weight < self.options.min_queries) {
+         return;
+      }
 
       let mut state = self.lock();
       let is_wanted = match state.entries.get(key) {
@@ -183,28 +203,34 @@ impl Shared {
       }
    }
 
-   /// Remove the least recently read copies until `size` more bytes fit; false when the
-   /// object cannot fit at all.
-   fn make_room(&self, size: u64) -> bool {
+   /// Remove copies until `size` more bytes fit for `key`; false when the object cannot fit.
+   /// Copies of the least queried index go first, then the least recently read, and with
+   /// query counts a copy is removed only for an index queried more than its own.
+   fn make_room(&self, key: &str, size: u64) -> bool {
       if size > self.options.max_bytes {
          return false;
       }
 
+      let wanted = self.get_key_weight(key);
       let mut state = self.lock();
 
       while state.bytes + size > self.options.max_bytes {
-         let oldest = state
+         let victim = state
             .entries
             .iter()
             .filter_map(|(key, entry)| match entry {
-               Entry::Ready { last_read, .. } => Some((*last_read, key.clone())),
+               Entry::Ready { last_read, .. } => Some((self.get_key_weight(key).unwrap_or(0.0), *last_read, key.clone())),
                _ => None,
             })
-            .min();
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
 
-         let Some((_, key)) = oldest else {
+         let Some((weight, _, key)) = victim else {
             return false;
          };
+
+         if wanted.is_some_and(|wanted| weight >= wanted) {
+            return false;
+         }
 
          if let Some(Entry::Ready { size: removed, .. }) = state.entries.remove(&key) {
             state.bytes -= removed;
@@ -224,7 +250,7 @@ impl Shared {
 
       let size = metadata.size;
 
-      if !self.make_room(size) {
+      if !self.make_room(key, size) {
          return Ok(None);
       }
 
@@ -332,7 +358,15 @@ mod tests {
    }
 
    fn make_options(directory: PathBuf, max_bytes: u64) -> ReplicaOptions {
-      ReplicaOptions { directory, max_bytes, chunk_bytes: 7, streams: 2, suffixes: vec!["binary.bin".to_string(), "i8.bin".to_string()] }
+      ReplicaOptions {
+         directory,
+         max_bytes,
+         chunk_bytes: 7,
+         streams: 2,
+         suffixes: vec!["binary.bin".to_string(), "i8.bin".to_string()],
+         heat: None,
+         min_queries: 0.0,
+      }
    }
 
    async fn wait_until_idle(store: &ReplicaStore) {
@@ -390,6 +424,42 @@ mod tests {
       store.get("b/binary.bin", None).await.unwrap();
       wait_until_idle(&store).await;
       assert_eq!((store.get_stats().ready_objects, store.get_stats().ready_bytes), (1, 50));
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn copies_only_indexes_queried_enough_and_keeps_the_busier_one() {
+      let root = make_root();
+      let inner = Arc::new(FsBlobStore::with_sync(root.join("store"), false));
+      let body = Bytes::from(vec![7u8; 50]);
+      let crc = crate::formats::crc64nvme::crc64nvme_base64(&body);
+      let heat = Arc::new(IndexHeat::new(10));
+
+      for key in ["indexes/busy/s/binary.bin", "indexes/rare/s/binary.bin"] {
+         inner.put_if_absent(key, body.clone(), &crc).await.unwrap();
+      }
+
+      let options = ReplicaOptions { heat: Some(heat.clone()), min_queries: 2.0, ..make_options(root.join("replica"), 60) };
+      let store = ReplicaStore::new(inner, options).unwrap();
+
+      // One query is not enough to copy.
+      heat.record("busy");
+      store.get("indexes/busy/s/binary.bin", None).await.unwrap();
+      wait_until_idle(&store).await;
+      assert_eq!(store.get_stats().ready_objects, 0);
+
+      for index in ["busy", "busy", "rare", "rare"] {
+         heat.record(index);
+      }
+      store.get("indexes/busy/s/binary.bin", None).await.unwrap();
+      wait_until_idle(&store).await;
+      assert_eq!(store.get_stats().ready_bytes, 50);
+
+      // The rarer index does not displace the busier one's copy.
+      store.get("indexes/rare/s/binary.bin", None).await.unwrap();
+      wait_until_idle(&store).await;
+      assert!(store.shared.get_ready("indexes/busy/s/binary.bin").is_some());
+      assert!(store.shared.get_ready("indexes/rare/s/binary.bin").is_none());
       std::fs::remove_dir_all(&root).unwrap();
    }
 }

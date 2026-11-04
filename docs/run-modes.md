@@ -47,13 +47,16 @@ same region as the query workers.
 
 **Query workers on a function host.** One search function serves every index, and an
 instance's memory cannot hold them all. A function host usually gives each instance
-ephemeral local storage that lasts across its invocations, so the search host configures
-the engine's `disk_cache` with a folder there, a `max_bytes` that leaves room for anything
-else using that storage, and, when segment metadata or other small reads are larger than
-4 MiB, a larger `max_object_bytes`. When the function serves many indexes with uneven
-traffic, such as one index per language, it also sets `hot_indexes` to the number of
-indexes whose data should stay in memory, so a rarely searched index does not evict a
-popular one's. Both are optional, and neither changes results
+ephemeral local storage that lasts across its invocations, so the search host wraps its
+serving tier in a disk cache with a folder there, a `max_bytes` that leaves room for
+anything else using that storage, and, when segment metadata or other small reads are
+larger than 4 MiB, a larger `max_object_bytes`. When the function serves many indexes
+with uneven traffic, such as one index per language, it also counts queries per index
+with an `IndexHeat` whose `hot_count` is the number of indexes whose data should stay in
+memory, and gives it to the engine and the local replica, so a rarely searched index does
+not evict a popular one's
+([sharing one worker](query.md#sharing-one-worker-across-many-indexes)). All are
+optional, and none changes results
 ([caches](query.md#caches-cold-workers-and-warm-workers)).
 
 ## Change sources

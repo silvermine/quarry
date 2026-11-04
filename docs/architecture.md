@@ -132,11 +132,11 @@ and the first few are just slower.
      tables, manifests, and similar structures. A worker therefore never re-decompresses
      or re-parses the same data on every query. The rule generalizes: for immutable data,
      cache the most-processed form you will reuse.
-   * **The disk cache**, when the engine is given `disk_cache`, keeps small reads (up to
-     4 MiB by default) as local files, such as on a function host's ephemeral storage, so
-     an instance's later queries skip those reads even after memory has let them go. It
-     copies a read to disk after the read returns, so no request waits on it, and on start
-     it indexes the files a previous invocation on the same host left behind
+   * **The disk cache**, when a host wraps its serving tier in one, keeps small reads (up
+     to 4 MiB by default) that repeat as local files, such as on a function host's
+     ephemeral storage, so an instance's later queries skip those reads even after memory
+     has let them go. It keeps a read the second time it is seen, and copies it to disk
+     after the read returns, so no request waits on it
      ([the disk cache](query.md#the-disk-cache)).
 
 Because blocks are immutable and their names include the immutable segment they belong to,
@@ -161,9 +161,9 @@ default), and a cached manifest is valid as long as its log entry exists.
    ranged read, durable tier ── ok ────────────────────┘
 ```
 
-*The read path through the caches. When a disk cache is configured, each tier's reads
-pass through it first. Every cache is keyed by immutable object names, so none ever needs
-invalidating.*
+*The read path through the caches. When a host adds a disk cache or a local replica,
+serving tier reads pass through them first. Every cache is keyed by immutable object
+names, so none ever needs invalidating.*
 
 A worker also keeps some structures resident once read, because every query on the index
 needs them: the manifest, each segment's [metadata](formats/README.md#segment-metadata)
@@ -174,12 +174,12 @@ query workers are stateless and each one serves every index, so a worker can nev
 on any index being cached, and every query reads only the vector ranges it needs. A host
 with local disk may also keep a [local replica](query.md#the-local-replica): whole copies
 of the vector matrices its queries read, made in the background and used once complete.
-A worker serving several large indexes evicts by least-recent use, unless the
-engine is given `hot_indexes`: then memory keeps only the objects of the most queried
-indexes, and the others' objects serve their query and are let go, so a rarely searched
-index never evicts a popular one's data ([hot
-indexes](query.md#memory-for-the-most-queried-indexes)). The cost of thrashing is latency,
-never correctness.
+A worker serving several large indexes evicts by least-recent use, unless the host gives
+it query counts per index (`IndexHeat`): then memory keeps only the objects of the most
+queried indexes, the replica copies only indexes queried often enough, and a rarely
+searched index never evicts a popular one's data ([sharing one
+worker](query.md#sharing-one-worker-across-many-indexes)). The cost of thrashing is
+latency, never correctness.
 
 ## The block model
 

@@ -14,7 +14,8 @@ use crate::build::builder::{BuildRecord, Builder, BuilderHost, BuilderOptions};
 use crate::build::log::{get_index_prefix, list_all};
 use crate::build::rebuild_job::{RebuildMode, RebuildTask};
 use crate::build::settings::get_effective_settings;
-use crate::cache::lru_cache::LruCache;
+use crate::cache::index_heat::IndexHeat;
+use crate::cache::lru_cache::{Admit, LruCache};
 use crate::clock::{Clock, SystemClock};
 use crate::errors::{QuarryError, Result};
 use crate::gc::collect::{collect, CollectOptions, CollectionRecord};
@@ -57,6 +58,12 @@ pub struct EngineOptions {
 
    /// In `serial` mode, how long one invocation keeps starting rebuild tasks.
    pub rebuild_budget_millis: Option<u64>,
+
+   /// When one worker serves many indexes: the queries counted per index, which the memory
+   /// cache consults to keep only hot indexes' objects
+   /// (docs/query.md#sharing-one-worker-across-many-indexes). The host may share it with
+   /// its local replica.
+   pub index_heat: Option<Arc<IndexHeat>>,
 }
 
 impl EngineOptions {
@@ -72,6 +79,7 @@ impl EngineOptions {
          max_segment_units: None,
          rebuild_mode: None,
          rebuild_budget_millis: None,
+         index_heat: None,
       }
    }
 }
@@ -124,6 +132,7 @@ pub struct Engine {
    max_segment_units: Option<u64>,
    rebuild_mode: Option<RebuildMode>,
    rebuild_budget_millis: Option<u64>,
+   index_heat: Option<Arc<IndexHeat>>,
    context: SearchContext,
    epochs: Mutex<HashMap<String, CachedEpoch>>,
    manifests: Mutex<HashMap<String, Arc<CachedManifest>>>,
@@ -132,7 +141,8 @@ pub struct Engine {
 impl Engine {
    pub fn new(options: EngineOptions) -> Engine {
       let store = TieredStore::new(options.serving.clone(), options.durable.clone());
-      let cache: LruCache<CachedObject> = LruCache::new(options.cache_bytes.unwrap_or(DEFAULT_CACHE_BYTES));
+      let admit = options.index_heat.clone().map(|heat| -> Admit { Box::new(move |key: &str| heat.is_key_hot(key)) });
+      let cache: LruCache<CachedObject> = LruCache::with_admit(options.cache_bytes.unwrap_or(DEFAULT_CACHE_BYTES), admit);
 
       Engine {
          durable: options.durable,
@@ -143,14 +153,23 @@ impl Engine {
          max_segment_units: options.max_segment_units,
          rebuild_mode: options.rebuild_mode,
          rebuild_budget_millis: options.rebuild_budget_millis,
+         index_heat: options.index_heat,
          context: SearchContext { store: Arc::new(store), cache: Arc::new(cache) },
          epochs: Mutex::new(HashMap::new()),
          manifests: Mutex::new(HashMap::new()),
       }
    }
 
+   fn record_query(&self, index: &str) {
+      if let Some(heat) = &self.index_heat {
+         heat.record(index);
+      }
+   }
+
    /// Run one query (docs/query.md#request).
    pub async fn search(&self, request: SearchRequest) -> Result<SearchResponse> {
+      self.record_query(&request.index);
+
       let epoch = match request.epoch {
          Some(epoch) => epoch as u64,
          None => self.get_newest_epoch(&request.index).await?,
@@ -164,6 +183,8 @@ impl Engine {
    /// Fetch documents by ID (docs/query.md#get-by-id): the stored fields and version of
    /// each ID eligible in the epoch, the newest when `epoch` is `None`, for `claims`.
    pub async fn get(&self, index_id: &str, ids: &[String], epoch: Option<u64>, claims: Option<Vec<Claim>>) -> Result<GetResponse> {
+      self.record_query(index_id);
+
       let epoch = match epoch {
          Some(epoch) => epoch,
          None => self.get_newest_epoch(index_id).await?,

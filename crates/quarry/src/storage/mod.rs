@@ -1,5 +1,6 @@
 pub mod blob_store;
 pub mod create_with_confirmation;
+pub mod disk_cache;
 #[cfg(feature = "s3")]
 pub mod express_store;
 pub mod fs_blob_store;

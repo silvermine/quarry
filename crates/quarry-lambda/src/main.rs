@@ -6,8 +6,9 @@
 //! * `task` runs one stored rebuild task ([`task`]).
 //!
 //! Every host reads `DURABLE_BUCKET`, `SERVING_BUCKET`, `THREADS`, `MAX_SOCKETS`, and
-//! `CACHE_MB`; the query host also reads `REPLICA_MB` and `REPLICA_STREAMS`, and the build
-//! host `TASK_FUNCTION`.
+//! `CACHE_MB`; the query host also reads `REPLICA_MB`, `REPLICA_STREAMS`,
+//! `REPLICA_MIN_QUERIES`, `DISK_CACHE_MB`, and `HOT_INDEXES` (which turns on query counts
+//! per index), and the build host `TASK_FUNCTION`.
 
 mod build;
 mod query;
@@ -32,10 +33,22 @@ pub struct Settings {
    pub task_function: Option<String>,
    pub replica_bytes: Option<u64>,
    pub replica_streams: usize,
+   pub replica_min_queries: f64,
+   pub disk_cache_bytes: Option<u64>,
+   pub hot_indexes: Option<usize>,
+}
+
+pub fn env_opt<T: std::str::FromStr>(name: &str) -> Option<T> {
+   std::env::var(name).ok().and_then(|value| value.parse().ok())
 }
 
 pub fn env_or<T: std::str::FromStr>(name: &str, fallback: T) -> T {
-   std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(fallback)
+   env_opt(name).unwrap_or(fallback)
+}
+
+/// A size in MiB from the environment, in bytes.
+fn env_mb(name: &str) -> Option<u64> {
+   env_opt::<u64>(name).map(|mb| mb * 1024 * 1024)
 }
 
 /// Processor time this process has used, across every thread, in milliseconds.
@@ -97,17 +110,18 @@ fn read_host_kind() -> Result<HostKind, Error> {
 }
 
 fn read_settings() -> Result<Settings, Error> {
-   let cache_mb: Option<u64> = std::env::var("CACHE_MB").ok().and_then(|value| value.parse().ok());
-
    Ok(Settings {
       durable_bucket: std::env::var("DURABLE_BUCKET")?,
       serving_bucket: std::env::var("SERVING_BUCKET")?,
       max_sockets: env_or("MAX_SOCKETS", 64),
-      cache_bytes: cache_mb.map(|mb| mb * 1024 * 1024),
+      cache_bytes: env_mb("CACHE_MB"),
       warm_serving: std::env::var("WARM_SERVING").map_or(true, |value| value != "false"),
       task_function: std::env::var("TASK_FUNCTION").ok().filter(|name| !name.is_empty()),
-      replica_bytes: std::env::var("REPLICA_MB").ok().and_then(|value| value.parse::<u64>().ok()).map(|mb| mb * 1024 * 1024),
+      replica_bytes: env_mb("REPLICA_MB"),
       replica_streams: env_or("REPLICA_STREAMS", 1),
+      replica_min_queries: env_or("REPLICA_MIN_QUERIES", 4.0),
+      disk_cache_bytes: env_mb("DISK_CACHE_MB"),
+      hot_indexes: env_opt("HOT_INDEXES"),
    })
 }
 

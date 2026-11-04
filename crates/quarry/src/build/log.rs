@@ -55,6 +55,12 @@ pub fn get_index_prefix(index_id: &str) -> String {
    format!("indexes/{index_id}/")
 }
 
+/// The index a key under `indexes/{indexId}/` belongs to, the inverse of
+/// `get_index_prefix`.
+pub fn get_key_index(key: &str) -> Option<&str> {
+   key.strip_prefix("indexes/")?.split_once('/').map(|(index, _)| index)
+}
+
 /// `indexes/{indexId}/log/`, the commit log.
 pub fn get_log_prefix(index_id: &str) -> String {
    format!("{}log/", get_index_prefix(index_id))

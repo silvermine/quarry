@@ -151,8 +151,8 @@ answers every query correctly, only more slowly.
      as decompressed document store row groups and parsed string tables, so a worker does
      not re-decompress or re-parse the same data on every query. The rule is general: for
      immutable data, cache the most-processed form you will reuse.
-   * **The disk cache**, when configured, keeps small reads in local files, so a worker's
-     later queries skip those reads even after they leave memory
+   * **The disk cache**, when a host adds one, keeps small reads that repeat in local
+     files, so a worker's later queries skip those reads even after they leave memory
      ([the disk cache](#the-disk-cache)).
 
 No cache needs invalidation. Every block is immutable and lives in an immutable
@@ -163,8 +163,8 @@ the reader protocol below.
 
 A worker that serves several large indexes evicts by least-recent use across all of them,
 unless it keeps its memory for the indexes it serves most
-([hot indexes](#memory-for-the-most-queried-indexes)). The cost of thrashing is latency,
-never correctness.
+([sharing one worker](#sharing-one-worker-across-many-indexes)). The cost of thrashing is
+latency, never correctness.
 
 ```text
 block request
@@ -182,47 +182,46 @@ ranged read from the serving tier ──ok──► insert bytes into the raw-bl
 ranged read from the durable tier ──ok─────────────┘
 ```
 
-*Figure 2. The block read path. When a disk cache is configured, each tier's reads pass
-through it first. Every cache is keyed by immutable names, so none ever needs
-invalidating.*
+*Figure 2. The block read path. When a host adds a disk cache or a local replica, serving
+tier reads pass through them first. Every cache is keyed by immutable names, so none ever
+needs invalidating.*
 
 ### The disk cache
 
 Memory is the scarcest thing a worker has: one worker serves every index, and its memory
 cannot hold them all. A function host usually also gives each instance some ephemeral
 local storage, which outlives a single request and costs little. The disk cache puts it to
-use. A deployment configures it with `disk_cache` in the engine's options: `directory`,
-the folder to keep files in, such as the host's ephemeral storage; `max_bytes`, the most
-bytes it keeps; and `max_object_bytes`, the largest read it keeps (4 MiB by default).
+use. A host wraps its serving tier in a `DiskCache` with `directory`, the folder to keep
+files in, such as the host's ephemeral storage; `max_bytes`, the most bytes it keeps; and
+`max_object_bytes`, the largest read it keeps (4 MiB by default).
 
-   * **It keeps small reads.** A whole read, or a ranged read, of at most
+   * **It keeps small reads that repeat.** A whole read, or a ranged read, of at most
      `max_object_bytes` is kept as a file named by the SHA-256 hash of its key and byte
-     range, and a later read of the same key and range is served from that file. Larger
-     reads pass through, so a vector matrix range or a large posting block never fills the
-     disk.
+     range the second time it is read, and later reads of the same key and range are
+     served from that file. A read seen only once is never kept, so the one query a rarely
+     searched index gets does not displace reads that popular indexes repeat. Larger reads
+     pass through, so a vector matrix range or a large posting block never fills the disk.
    * **It never delays a request.** The copy to disk starts after the read returns, so a
      request never waits on it, and a failed copy only loses that entry.
    * **It passes the rest through.** Listings, existence checks, and writes always go to
      the store.
    * **It evicts by least-recent use.** When the files pass `max_bytes`, the least
      recently used are removed until they fit in 90% of it, so eviction is rare.
-   * **It survives the instance's next invocation.** On start it indexes the files a
-     previous invocation on the same host left behind, so a reused instance starts warm.
+   * **It lasts as long as the instance.** It starts empty, removing anything a previous
+     process left in its folder.
 
-The engine gives each tier its own folder, `{directory}/serving` and
-`{directory}/durable`. Caching reads this way is safe because every object a query reads
-is immutable ([Storage](storage.md)): a kept read is correct forever. The commit log
-listing, the only thing that changes, is a listing, which the cache never keeps.
+Caching reads this way is safe because every object a query reads is immutable
+([Storage](storage.md)): a kept read is correct forever. The commit log listing, the only
+thing that changes, is a listing, which the cache never keeps.
 
 ### The local replica
 
 A vector query reads scattered ranges of three large objects per segment: the probed
-signature ranges, their row map entries, and the rescore rows. They are too large for the
-caches to keep, and the disk cache passes reads that large through, so every vector query
-pays for them in storage requests, and those requests are most of what a hybrid query
-waits on and most of what it costs. A host whose instances have local disk and serve one
-index's queries for a while can wrap the serving tier in a local replica
-(`ReplicaStore`), which keeps whole copies of those objects on that disk.
+signature ranges, their row map entries, and the rescore rows. Most are too large for the
+caches to keep, so every vector query pays for them in storage requests, and those
+requests are most of what a hybrid query waits on and most of what it costs. A host whose
+instances have local disk can wrap the serving tier in a local replica (`ReplicaStore`),
+which keeps whole copies of those objects on that disk.
 
    * **It copies what queries read.** The first read of an object whose key ends with one
      of the replica's suffixes queues a copy of the whole object, and is itself answered
@@ -235,31 +234,46 @@ index's queries for a while can wrap the serving tier in a local replica
    * **It answers from a copy only once the copy is whole.** Until then every read goes to
      the store, so a partial copy is never read. After that, every ranged read of the
      object comes from the local file.
-   * **It keeps within a byte bound.** When a new copy does not fit, the least recently
-     read copies are removed to make room, and an object larger than the bound is never
-     copied.
+   * **It keeps within a byte bound.** When a new copy does not fit, copies are removed to
+     make room, and an object larger than the bound is never copied.
    * **It changes nothing a query returns.** Objects are immutable, so a copy holds the
      same bytes as the store. A failed copy only leaves that object's reads where they
      were, and a read may queue it again later.
 
+Without query counts, the replica copies every chosen object on its first read and makes
+room by least-recent read, which suits a worker that serves one index for a while. A
+worker shared by many indexes gives it their counts
+([sharing one worker](#sharing-one-worker-across-many-indexes)).
+
 The replica lasts as long as the instance. It starts empty, removing anything a previous
 process left in its folder, so its copies always come from the store it wraps.
 
-### Memory for the most queried indexes
+### Sharing one worker across many indexes
 
 Least-recent use alone suits a worker whose queries spread evenly over its indexes. When
 one worker serves many indexes (an index per language, say) and traffic is uneven, a burst
 of queries for a rarely searched index evicts the data of a popular one, and the popular
-index's next queries pay cold reads again.
+index's next queries pay cold reads again. Requests cannot be routed by index, so every
+worker sees the whole mix, and each must decide for itself which indexes deserve room.
 
-`hot_indexes` in the engine's options sets how many indexes keep memory. The engine keeps
-an exponentially decayed count of queries per index, whose weight halves every 10
-minutes, so it follows recent traffic. The in-process cache keeps a newly loaded object
-only when its key belongs to one of the `hot_indexes` most queried indexes; keys outside
-`indexes/` are always kept. Objects of other indexes are used for the query that loaded
-them but not kept in memory; the disk cache, when configured, still keeps them, so those
-indexes' queries stay fast without displacing the popular ones. Without `hot_indexes`,
-every index shares the in-process cache by least-recent use.
+An `IndexHeat` counts the queries of each index, with a weight that halves every 10
+minutes, so it follows recent traffic, and names the `hot_count` most queried indexes as
+hot. A host creates one and gives it to every layer that keeps data:
+
+   * **Memory.** Given as `index_heat` in the engine's options, the engine counts each
+     search and get, and the in-process cache keeps a newly loaded object only when its
+     key belongs to a hot index; keys outside `indexes/` are always kept. Objects of other
+     indexes are used for the query that loaded them but not kept in memory.
+   * **The local replica.** Given as `heat` in its options, the replica copies an index's
+     objects only once its count reaches `min_queries`, so a rarely searched index never
+     starts a copy. To make room it removes the copies of the least queried index first,
+     and only for an index queried more than that one; otherwise the new copy waits.
+   * **The disk cache** needs no counts: keeping only reads seen twice already keeps a
+     rarely searched index's one-off reads out.
+
+Since every worker sees the same mix, their caches settle on the same popular indexes
+without any routing. An index outside them still answers every query correctly; its reads
+go to storage, as a cold worker's do.
 
 ### What a worker keeps warm
 
