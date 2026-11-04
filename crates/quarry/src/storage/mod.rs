@@ -4,6 +4,7 @@ pub mod create_with_confirmation;
 pub mod express_store;
 pub mod fs_blob_store;
 pub mod keys;
+pub mod replica_store;
 pub mod run_bounded;
 #[cfg(feature = "s3")]
 pub mod s3_blob_store;

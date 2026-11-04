@@ -169,9 +169,11 @@ A worker also keeps some structures resident once read, because every query on t
 needs them: the manifest, each segment's [metadata](formats/README.md#segment-metadata)
 (one object holding the dictionary index, the vector partition directories, the child map,
 the permission index and string table, and the row group offsets), and recently used
-dictionary blocks. A worker never loads a whole vector matrix or row
-map: query workers are stateless and each one serves every index, so a worker can never
-count on any index being cached, and every query reads only the vector ranges it needs.
+dictionary blocks. A worker never loads a whole vector matrix or row map into memory:
+query workers are stateless and each one serves every index, so a worker can never count
+on any index being cached, and every query reads only the vector ranges it needs. A host
+with local disk may also keep a [local replica](query.md#the-local-replica): whole copies
+of the vector matrices its queries read, made in the background and used once complete.
 A worker serving several large indexes evicts by least-recent use, unless the
 engine is given `hot_indexes`: then memory keeps only the objects of the most queried
 indexes, and the others' objects serve their query and are let go, so a rarely searched
@@ -312,10 +314,9 @@ the build host, not the core.
 | `build` | The build entry point: the builder loop, rebuild, merge, delta, advance, and rollback epochs, the watermark and its window, settings order, claims and failed claims, back-pressure, the version rule, quarantine, segment writing, partition build, mirroring, and commit | [Builder](builder.md) and [producers](producers.md) |
 | `gc` | The collection entry point: the retention set, gc markers, grace periods, the deletion of log entries, data objects, claims, reports, commit records and their parts, and orphaned parts folders, and the daily serving-tier sweep | [Garbage collection](garbage-collection.md) |
 | `cache` | The raw-block LRU, the parsed-object cache, hot-index admission, resident structures, range coalescing, and tier fallback | This document |
-| `storage` | The `BlobStore` interface, storage keys, and the disk cache | [Storage](storage.md) and [query](query.md#the-disk-cache) |
-| `metrics` | The query, build, and collection record types and their per-round accounting | [Observability](observability.md) |
+| `storage` | The `BlobStore` interface, storage keys, the disk cache, and the local replica | [Storage](storage.md) and [query](query.md#the-disk-cache) |
+| `metrics` | Counting a query's reads, for the response's `reads`. Build records live in `build`, and collection records in `gc`. **Planned, not built:** query records and their per-round accounting | [Observability](observability.md) |
 
-The file-system adapter and, with the `s3` feature, the S3 adapters implement `BlobStore`
-and the change sources, and the `producer` module shares the core's `formats` for KSUIDs,
-parts, and commit records, so a producer and a builder can never disagree about a name or
-a line.
+The file-system adapter and, with the `s3` feature, the S3 adapters implement `BlobStore`,
+and the `producer` module shares the core's `formats` for KSUIDs, parts, and commit
+records, so a producer and a builder can never disagree about a name or a line.

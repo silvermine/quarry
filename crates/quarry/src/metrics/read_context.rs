@@ -14,6 +14,8 @@ use serde::Serialize;
 pub struct ReadStats {
    requests: AtomicU64,
    bytes: AtomicU64,
+   local_requests: AtomicU64,
+   local_bytes: AtomicU64,
 }
 
 impl ReadStats {
@@ -30,7 +32,12 @@ impl ReadStats {
    }
 
    pub fn snapshot(&self) -> ReadSnapshot {
-      ReadSnapshot { requests: self.requests(), bytes: self.bytes() }
+      ReadSnapshot {
+         requests: self.requests(),
+         bytes: self.bytes(),
+         local_requests: self.local_requests.load(Ordering::Relaxed),
+         local_bytes: self.local_bytes.load(Ordering::Relaxed),
+      }
    }
 }
 
@@ -39,9 +46,13 @@ pub type ReadCounter = ReadStats;
 
 /// The counts in a `ReadStats` at one moment, as plain values.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReadSnapshot {
    pub requests: u64,
    pub bytes: u64,
+   /// The part of `requests` and `bytes` a local copy answered instead of storage.
+   pub local_requests: u64,
+   pub local_bytes: u64,
 }
 
 tokio::task_local! {
@@ -66,6 +77,14 @@ pub fn record_read(bytes: u64) {
    let _ = STATS.try_with(|stats| {
       stats.requests.fetch_add(1, Ordering::Relaxed);
       stats.bytes.fetch_add(bytes, Ordering::Relaxed);
+   });
+}
+
+/// Record that a read counted by `record_read` came from a local copy, not storage.
+pub fn record_local_read(bytes: u64) {
+   let _ = STATS.try_with(|stats| {
+      stats.local_requests.fetch_add(1, Ordering::Relaxed);
+      stats.local_bytes.fetch_add(bytes, Ordering::Relaxed);
    });
 }
 

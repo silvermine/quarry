@@ -470,7 +470,8 @@ fold each row into the document collector by row map (max per document; best chi
 reads: read the probed rows' row map entries with their signatures, in the same round, never
        the whole row map; merge probed binary ranges at most 64 KiB apart, probed row map
        ranges at most 8 KiB apart, and int8 rows at most 32 KiB apart into one read; never
-       load a whole matrix or row map
+       load a whole matrix or row map into memory (a local replica may answer these reads
+       from whole copies on disk)
 ```
 
    * **Ineligible rows never take a place.** A row whose document is tombstoned, fails a

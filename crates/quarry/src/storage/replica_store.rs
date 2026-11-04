@@ -1,0 +1,395 @@
+//! A store that keeps whole local copies of chosen objects, such as a segment's vector
+//! matrices, on local disk (a function host's ephemeral storage). The first read of a
+//! chosen object queues a copy and goes to the inner store; a background task copies the
+//! object in large ranged reads, a few at a time; once the copy is whole, every read of
+//! that object, of any range, comes from the local file. Objects are immutable, so a copy
+//! is correct for as long as it exists, and a copy that fails only leaves reads where
+//! they were.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::stream::{self, StreamExt, TryStreamExt};
+use sha2::{Digest, Sha256};
+
+use crate::errors::{QuarryError, Result};
+use crate::metrics::read_context::record_local_read;
+use crate::storage::blob_store::{BlobMetadata, BlobStore, ByteRange, ListOptions, ListResult, PutResult};
+
+fn to_error(err: std::io::Error) -> QuarryError {
+   QuarryError::Other(format!("local replica: {err}"))
+}
+
+/// How long a failed copy waits before a read may queue it again.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
+
+pub struct ReplicaOptions {
+   /// The folder that holds the copies; it is emptied when the store starts.
+   pub directory: PathBuf,
+   /// The most bytes of copies kept; the least recently read are removed to make room.
+   pub max_bytes: u64,
+   /// Bytes per ranged read while copying.
+   pub chunk_bytes: u64,
+   /// Ranged reads in flight while copying, kept low so copies leave queries the network.
+   pub streams: usize,
+   /// Key suffixes of the objects to copy, most wanted first: a copy of an object whose
+   /// suffix comes earlier starts before one whose suffix comes later.
+   pub suffixes: Vec<String>,
+}
+
+enum Entry {
+   Queued,
+   Copying,
+   Ready { file: Arc<File>, size: u64, last_read: u64 },
+   Failed { at: Instant },
+}
+
+#[derive(Default)]
+struct State {
+   entries: HashMap<String, Entry>,
+   queues: Vec<VecDeque<String>>,
+   bytes: u64,
+   reads: u64,
+   is_copying: bool,
+}
+
+struct Shared {
+   inner: Arc<dyn BlobStore>,
+   options: ReplicaOptions,
+   state: Mutex<State>,
+}
+
+/// What a replica holds, for reporting.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReplicaStats {
+   pub ready_objects: usize,
+   pub ready_bytes: u64,
+   pub pending_objects: usize,
+}
+
+pub struct ReplicaStore {
+   shared: Arc<Shared>,
+}
+
+impl ReplicaStore {
+   pub fn new(inner: Arc<dyn BlobStore>, options: ReplicaOptions) -> Result<ReplicaStore> {
+      let _ = std::fs::remove_dir_all(&options.directory);
+
+      std::fs::create_dir_all(&options.directory).map_err(to_error)?;
+
+      let state = State { queues: options.suffixes.iter().map(|_| VecDeque::new()).collect(), ..State::default() };
+
+      Ok(ReplicaStore { shared: Arc::new(Shared { inner, options, state: Mutex::new(state) }) })
+   }
+
+   pub fn get_stats(&self) -> ReplicaStats {
+      let state = self.shared.lock();
+      let ready = state.entries.values().filter(|entry| matches!(entry, Entry::Ready { .. })).count();
+      let pending = state.entries.values().filter(|entry| matches!(entry, Entry::Queued | Entry::Copying)).count();
+
+      ReplicaStats { ready_objects: ready, ready_bytes: state.bytes, pending_objects: pending }
+   }
+}
+
+impl Shared {
+   fn lock(&self) -> MutexGuard<'_, State> {
+      self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+   }
+
+   fn get_priority(&self, key: &str) -> Option<usize> {
+      self.options.suffixes.iter().position(|suffix| key.ends_with(suffix.as_str()))
+   }
+
+   fn get_path(&self, key: &str, suffix: &str) -> PathBuf {
+      self.options.directory.join(format!("{}{suffix}", hex::encode(Sha256::digest(key.as_bytes()))))
+   }
+
+   /// The local copy of a key, if it is whole, marked as just read.
+   fn get_ready(&self, key: &str) -> Option<(Arc<File>, u64)> {
+      let mut state = self.lock();
+
+      state.reads += 1;
+
+      let reads = state.reads;
+
+      match state.entries.get_mut(key) {
+         Some(Entry::Ready { file, size, last_read }) => {
+            *last_read = reads;
+            Some((file.clone(), *size))
+         }
+         _ => None,
+      }
+   }
+
+   /// Queue a copy of a chosen key that has none, and start the copier if it is idle.
+   fn queue(self: &Arc<Self>, key: &str) {
+      let Some(priority) = self.get_priority(key) else {
+         return;
+      };
+
+      let mut state = self.lock();
+      let is_wanted = match state.entries.get(key) {
+         None => true,
+         Some(Entry::Failed { at }) => at.elapsed() >= RETRY_AFTER,
+         Some(_) => false,
+      };
+
+      if !is_wanted {
+         return;
+      }
+
+      state.entries.insert(key.to_string(), Entry::Queued);
+      state.queues[priority].push_back(key.to_string());
+
+      if state.is_copying {
+         return;
+      }
+
+      state.is_copying = true;
+      drop(state);
+
+      let shared = self.clone();
+
+      tokio::spawn(async move { shared.copy_queued().await });
+   }
+
+   fn take_next(&self) -> Option<String> {
+      let mut state = self.lock();
+      let next = state.queues.iter_mut().find_map(|queue| queue.pop_front());
+
+      match &next {
+         Some(key) => {
+            state.entries.insert(key.clone(), Entry::Copying);
+         }
+         None => state.is_copying = false,
+      }
+      next
+   }
+
+   async fn copy_queued(self: Arc<Self>) {
+      while let Some(key) = self.take_next() {
+         let entry = match self.copy(&key).await {
+            Ok(Some((file, size))) => Entry::Ready { file: Arc::new(file), size, last_read: self.lock().reads },
+            Ok(None) | Err(_) => Entry::Failed { at: Instant::now() },
+         };
+
+         self.lock().entries.insert(key, entry);
+      }
+   }
+
+   /// Remove the least recently read copies until `size` more bytes fit; false when the
+   /// object cannot fit at all.
+   fn make_room(&self, size: u64) -> bool {
+      if size > self.options.max_bytes {
+         return false;
+      }
+
+      let mut state = self.lock();
+
+      while state.bytes + size > self.options.max_bytes {
+         let oldest = state
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| match entry {
+               Entry::Ready { last_read, .. } => Some((*last_read, key.clone())),
+               _ => None,
+            })
+            .min();
+
+         let Some((_, key)) = oldest else {
+            return false;
+         };
+
+         if let Some(Entry::Ready { size: removed, .. }) = state.entries.remove(&key) {
+            state.bytes -= removed;
+            let _ = std::fs::remove_file(self.get_path(&key, ""));
+         }
+      }
+
+      state.bytes += size;
+      true
+   }
+
+   /// Copy one object whole into a local file, or `None` when it is gone or cannot fit.
+   async fn copy(&self, key: &str) -> Result<Option<(File, u64)>> {
+      let Some(metadata) = self.inner.head(key).await? else {
+         return Ok(None);
+      };
+
+      let size = metadata.size;
+
+      if !self.make_room(size) {
+         return Ok(None);
+      }
+
+      let partial = self.get_path(key, ".part");
+      let path = self.get_path(key, "");
+      let copied = self.copy_ranges(key, size, &partial).await;
+
+      if let Err(err) = copied {
+         let _ = std::fs::remove_file(&partial);
+
+         self.lock().bytes -= size;
+         return Err(err);
+      }
+
+      std::fs::rename(&partial, &path).map_err(to_error)?;
+      Ok(Some((File::open(&path).map_err(to_error)?, size)))
+   }
+
+   async fn copy_ranges(&self, key: &str, size: u64, partial: &std::path::Path) -> Result<()> {
+      let file = Arc::new(File::create(partial).map_err(to_error)?);
+      let chunk = self.options.chunk_bytes.max(1);
+      let offsets: Vec<u64> = (0..size).step_by(chunk as usize).collect();
+
+      file.set_len(size).map_err(to_error)?;
+
+      stream::iter(offsets)
+         .map(|offset| {
+            let file = file.clone();
+            let range = ByteRange { offset, length: chunk.min(size - offset) };
+
+            async move {
+               let bytes = self.inner.get(key, Some(range)).await?;
+
+               if bytes.len() as u64 != range.length {
+                  return Err(QuarryError::Other(format!("short read copying {key} at {offset}")));
+               }
+
+               tokio::task::spawn_blocking(move || file.write_all_at(&bytes, offset))
+                  .await
+                  .map_err(|err| QuarryError::Other(format!("copy task failed: {err}")))?
+                  .map_err(to_error)?;
+               Ok(())
+            }
+         })
+         .buffer_unordered(self.options.streams.max(1))
+         .try_collect::<Vec<()>>()
+         .await?;
+      Ok(())
+   }
+}
+
+fn read_local(file: &File, size: u64, range: Option<ByteRange>) -> Result<Bytes> {
+   let (offset, length) = match range {
+      Some(range) => (range.offset.min(size), range.length.min(size.saturating_sub(range.offset))),
+      None => (0, size),
+   };
+
+   let mut buffer = vec![0u8; length as usize];
+
+   file.read_exact_at(&mut buffer, offset).map_err(to_error)?;
+   Ok(Bytes::from(buffer))
+}
+
+#[async_trait]
+impl BlobStore for ReplicaStore {
+   async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes> {
+      if let Some((file, size)) = self.shared.get_ready(key) {
+         let bytes = read_local(&file, size, range)?;
+
+         record_local_read(bytes.len() as u64);
+         return Ok(bytes);
+      }
+
+      self.shared.queue(key);
+      self.shared.inner.get(key, range).await
+   }
+
+   async fn head(&self, key: &str) -> Result<Option<BlobMetadata>> {
+      self.shared.inner.head(key).await
+   }
+
+   async fn list(&self, prefix: &str, options: ListOptions) -> Result<ListResult> {
+      self.shared.inner.list(prefix, options).await
+   }
+
+   async fn put_if_absent(&self, key: &str, body: Bytes, crc64nvme: &str) -> Result<PutResult> {
+      self.shared.inner.put_if_absent(key, body, crc64nvme).await
+   }
+
+   async fn delete(&self, key: &str) -> Result<()> {
+      self.shared.inner.delete(key).await
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+   use crate::storage::fs_blob_store::FsBlobStore;
+
+   fn make_root() -> PathBuf {
+      let mut random = [0u8; 8];
+
+      getrandom::fill(&mut random).unwrap();
+      std::env::temp_dir().join(format!("quarry-replica-test-{}", hex::encode(random)))
+   }
+
+   fn make_options(directory: PathBuf, max_bytes: u64) -> ReplicaOptions {
+      ReplicaOptions { directory, max_bytes, chunk_bytes: 7, streams: 2, suffixes: vec!["binary.bin".to_string(), "i8.bin".to_string()] }
+   }
+
+   async fn wait_until_idle(store: &ReplicaStore) {
+      for _ in 0..200 {
+         if store.get_stats().pending_objects == 0 {
+            return;
+         }
+         tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+      panic!("copies never finished");
+   }
+
+   #[tokio::test]
+   async fn serves_ranges_from_a_whole_copy_once_it_is_made() {
+      let root = make_root();
+      let inner = Arc::new(FsBlobStore::with_sync(root.join("store"), false));
+      let body = Bytes::from((0u8..=200).collect::<Vec<u8>>());
+
+      inner.put_if_absent("s/vec/f/i8.bin", body.clone(), &crate::formats::crc64nvme::crc64nvme_base64(&body)).await.unwrap();
+
+      let store = ReplicaStore::new(inner, make_options(root.join("replica"), 1000)).unwrap();
+      let range = Some(ByteRange { offset: 10, length: 20 });
+
+      assert_eq!(store.get("s/vec/f/i8.bin", range).await.unwrap(), body.slice(10..30));
+      wait_until_idle(&store).await;
+      assert_eq!(store.get_stats().ready_bytes, 201);
+
+      // Served locally now, even with the inner object gone.
+      std::fs::remove_dir_all(root.join("store")).unwrap();
+      assert_eq!(store.get("s/vec/f/i8.bin", range).await.unwrap(), body.slice(10..30));
+      assert_eq!(store.get("s/vec/f/i8.bin", None).await.unwrap(), body);
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn copies_only_chosen_objects_within_the_byte_bound() {
+      let root = make_root();
+      let inner = Arc::new(FsBlobStore::with_sync(root.join("store"), false));
+      let body = Bytes::from(vec![7u8; 50]);
+      let crc = crate::formats::crc64nvme::crc64nvme_base64(&body);
+
+      for key in ["a/meta.bin", "a/binary.bin", "b/binary.bin"] {
+         inner.put_if_absent(key, body.clone(), &crc).await.unwrap();
+      }
+
+      let store = ReplicaStore::new(inner, make_options(root.join("replica"), 60)).unwrap();
+
+      for key in ["a/meta.bin", "a/binary.bin"] {
+         store.get(key, None).await.unwrap();
+      }
+      wait_until_idle(&store).await;
+      assert_eq!((store.get_stats().ready_objects, store.get_stats().ready_bytes), (1, 50));
+
+      // A second copy displaces the first, since both do not fit.
+      store.get("b/binary.bin", None).await.unwrap();
+      wait_until_idle(&store).await;
+      assert_eq!((store.get_stats().ready_objects, store.get_stats().ready_bytes), (1, 50));
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+}

@@ -95,11 +95,28 @@ impl Serialize for StoredFields {
    }
 }
 
-/// Storage reads made on behalf of one query, as the response reports them.
+/// Storage reads made on behalf of one query, as the response reports them, and the
+/// reads a local copy answered instead.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReadCounts {
    pub requests: u64,
    pub bytes: u64,
+   pub local_requests: u64,
+   pub local_bytes: u64,
+}
+
+impl ReadCounts {
+   pub fn from_stats(stats: &ReadStats) -> ReadCounts {
+      let snapshot = stats.snapshot();
+
+      ReadCounts {
+         requests: snapshot.requests - snapshot.local_requests,
+         bytes: snapshot.bytes - snapshot.local_bytes,
+         local_requests: snapshot.local_requests,
+         local_bytes: snapshot.local_bytes,
+      }
+   }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -837,7 +854,7 @@ pub async fn search_epoch(context: &SearchContext, view: &EpochView, request: No
       depth: request.depth,
       hits,
       candidates,
-      reads: ReadCounts { requests: stats.requests(), bytes: stats.bytes() },
+      reads: ReadCounts::from_stats(&stats),
    })
 }
 

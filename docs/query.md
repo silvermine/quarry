@@ -214,6 +214,37 @@ The engine gives each tier its own folder, `{directory}/serving` and
 is immutable ([Storage](storage.md)): a kept read is correct forever. The commit log
 listing, the only thing that changes, is a listing, which the cache never keeps.
 
+### The local replica
+
+A vector query reads scattered ranges of three large objects per segment: the probed
+signature ranges, their row map entries, and the rescore rows. They are too large for the
+caches to keep, and the disk cache passes reads that large through, so every vector query
+pays for them in storage requests, and those requests are most of what a hybrid query
+waits on and most of what it costs. A host whose instances have local disk and serve one
+index's queries for a while can wrap the serving tier in a local replica
+(`ReplicaStore`), which keeps whole copies of those objects on that disk.
+
+   * **It copies what queries read.** The first read of an object whose key ends with one
+     of the replica's suffixes queues a copy of the whole object, and is itself answered
+     by the store. Suffixes come most wanted first: the query host copies every segment's
+     signature matrix and row map before any rescore matrix, since the probe scan makes
+     most of a vector query's requests.
+   * **It copies in the background, gently.** One task copies queued objects one at a
+     time, in large ranged reads with only a few in flight, so the copy leaves the network
+     to the queries running beside it.
+   * **It answers from a copy only once the copy is whole.** Until then every read goes to
+     the store, so a partial copy is never read. After that, every ranged read of the
+     object comes from the local file.
+   * **It keeps within a byte bound.** When a new copy does not fit, the least recently
+     read copies are removed to make room, and an object larger than the bound is never
+     copied.
+   * **It changes nothing a query returns.** Objects are immutable, so a copy holds the
+     same bytes as the store. A failed copy only leaves that object's reads where they
+     were, and a read may queue it again later.
+
+The replica lasts as long as the instance. It starts empty, removing anything a previous
+process left in its folder, so its copies always come from the store it wraps.
+
 ### Memory for the most queried indexes
 
 Least-recent use alone suits a worker whose queries spread evenly over its indexes. When
@@ -240,7 +271,8 @@ index, the dictionary blocks for common terms, the tombstone bitmaps,
 and the filter columns.
 Posting lists are cached as they are read. Vector data is not: every vector query reads
 its probed signature ranges, their row map entries, and its rescore rows by ranged reads,
-and no worker ever loads a whole matrix or row map.
+and no worker loads a whole matrix or row map into memory. A host with local disk may keep
+whole copies of them on that disk instead ([the local replica](#the-local-replica)).
 
 A worker also keeps the visibility bitset it computed for each claim set it has served,
 keyed by the segment's permission index and the request's claims, compared as sets. A
@@ -281,8 +313,9 @@ by ranged reads, and never downloads a whole structure before answering:
      quickly; row map entries are small, so a narrow gap already merges most of them.
      The binary matrix keeps a wide gap because probed partitions are long runs of rows,
      so its gaps are few. Each request also has a price, which the merging lowers.
-   * It never loads a whole vector matrix or row map, on the query path or in the
-     background.
+   * It never loads a whole vector matrix or row map into memory, on the query path or in
+     the background. A [local replica](#the-local-replica) answers these same ranged
+     reads from whole copies on local disk, once it has them.
 
 Coalescing changes which reads happen, never what a query returns: a cold worker and a
 warm worker produce identical results for the same request against the same epoch
@@ -544,8 +577,7 @@ page, along with the pinned epoch.
       }
    ],
    "candidates": 2417,
-   "reads": { "requests": 3, "bytes": 412331, "cacheHits": 41 },
-   "timingsMs": { "total": 38, "lexical": 9, "vector": 27, "docstore": 2 }
+   "reads": { "requests": 3, "bytes": 412331, "localRequests": 0, "localBytes": 0 }
 }
 ```
 
@@ -562,7 +594,7 @@ The values above are illustrative.
 | `hits[].bestChild` | The child that best matched (`key` and `anchor` from the document store), for deep-linking; omitted when the match was on the document itself |
 | `hits[].stored` | The schema's `stored` fields from the document store |
 | `candidates` | Distinct eligible documents across both retrieval lists before paging |
-| `reads` | Storage requests, bytes, and cache hits for this query; the query record has the per-round breakdown |
+| `reads` | Storage requests, bytes, and cache hits for this query; the query record has the per-round breakdown. `localRequests` and `localBytes` count the reads a [local replica](#the-local-replica) answered, which `requests` and `bytes` leave out |
 | `timingsMs` | Wall time in total and per phase |
 
 Because ranks are absolute, a caller that searches several indexes can merge their results

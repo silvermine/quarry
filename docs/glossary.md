@@ -141,6 +141,7 @@ ranking's plan, where it is that pair in one segment; its entry gives both sense
 | Least recently used (LRU) | A cache eviction policy that discards the longest-unused item first | [Architecture](architecture.md) |
 | Lexical best child | The child with the largest child-level score c(*x*), ties to the lower child ordinal, when any child has c(*x*) > 0 | [Ranking](ranking.md#document-and-child-scores) |
 | Live epoch | The epoch of the newest commit-log entry | [Builder](builder.md) |
+| Local replica | An optional wrapper around the serving tier (`ReplicaStore`) that keeps whole copies of chosen objects, such as vector matrices, on local disk; it copies in the background after a first read, and answers reads from a copy only once it is whole | [Query](query.md#the-local-replica) |
 | Log-structured merge (LSM) | The write pattern of immutable layers plus background compaction | [Architecture](architecture.md) |
 | Magic | The four ASCII bytes at the start of every binary object that name its file type, such as `BSDI` | [Format conventions](formats/README.md) |
 | Manifest | The JSON file describing one epoch: its schema, settings, statistics, segments, tombstones, object checksums, and the key of its state object. Epoch *N*'s manifest is commit-log entry *N* | [Manifest](formats/manifest.md) |

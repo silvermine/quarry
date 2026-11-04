@@ -110,12 +110,7 @@ pub async fn get_epoch(context: &SearchContext, view: &EpochView, ids: &[String]
    let stats = Arc::new(ReadStats::new());
    let documents = run_with_read_stats(stats.clone(), get_in_scope(context, view, &distinct, claims)).await?;
 
-   Ok(GetResponse {
-      index: view.index.clone(),
-      epoch: view.epoch,
-      documents,
-      reads: ReadCounts { requests: stats.requests(), bytes: stats.bytes() },
-   })
+   Ok(GetResponse { index: view.index.clone(), epoch: view.epoch, documents, reads: ReadCounts::from_stats(&stats) })
 }
 
 #[cfg(test)]
