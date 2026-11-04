@@ -55,6 +55,11 @@ pub fn get_index_prefix(index_id: &str) -> String {
    format!("indexes/{index_id}/")
 }
 
+/// `indexes/{indexId}/segments/{segmentId}/`, the folder of one segment's objects.
+pub fn get_segment_prefix(index_id: &str, segment_id: &str) -> String {
+   format!("{}segments/{segment_id}/", get_index_prefix(index_id))
+}
+
 /// The index a key under `indexes/{indexId}/` belongs to, the inverse of
 /// `get_index_prefix`.
 pub fn get_key_index(key: &str) -> Option<&str> {

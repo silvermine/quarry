@@ -9,13 +9,15 @@
 //!   are open;
 //! * `warm` reuses this environment's engine.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use futures::stream::{self, StreamExt};
 use lambda_runtime::Diagnostic;
 use quarry::cache::index_heat::IndexHeat;
 use quarry::engine::{Engine, EngineOptions};
+use quarry::manifest::segment_entry::ObjectRole;
 use quarry::query::request::{Claim, SearchRequest};
 use quarry::storage::blob_store::BlobStore;
 use quarry::storage::disk_cache::{DiskCache, DiskCacheOptions, DEFAULT_MAX_OBJECT_BYTES};
@@ -65,6 +67,9 @@ struct Tiers {
 /// lasts as long as the execution environment.
 const REPLICA_DIRECTORY: &str = "/tmp/quarry-replica";
 
+/// Warm indexes listed at once as an environment starts.
+const WARM_LISTINGS: usize = 8;
+
 /// Where the query host keeps small reads, also on ephemeral storage.
 const DISK_CACHE_DIRECTORY: &str = "/tmp/quarry-disk-cache";
 
@@ -79,6 +84,7 @@ fn list_replica_suffixes() -> Vec<String> {
 pub struct QueryHost {
    settings: Settings,
    heat: Option<Arc<IndexHeat>>,
+   seeding: Arc<AtomicBool>,
    shared: Mutex<Option<Tiers>>,
    warm: Mutex<Option<Arc<Engine>>>,
 }
@@ -97,7 +103,7 @@ impl QueryHost {
    pub fn new(settings: Settings) -> QueryHost {
       let heat = settings.hot_indexes.map(|count| Arc::new(IndexHeat::new(count)));
 
-      QueryHost { settings, heat, shared: Mutex::new(None), warm: Mutex::new(None) }
+      QueryHost { settings, heat, seeding: Arc::new(AtomicBool::new(false)), shared: Mutex::new(None), warm: Mutex::new(None) }
    }
 
    async fn make_tiers(&self) -> Tiers {
@@ -148,6 +154,59 @@ impl QueryHost {
       tiers
    }
 
+   /// Queues copies of the warm indexes' objects, so the environment's first responses and
+   /// the time after them fill its disk before their queries arrive. The listing goes
+   /// through the warm engine, so its queries find the manifests already loaded.
+   fn seed_warm_indexes(&self, engine: Arc<Engine>, tiers: &Tiers) {
+      if self.settings.warm_indexes.is_empty() {
+         return;
+      }
+
+      let Some(replica) = tiers.replica.clone() else {
+         return;
+      };
+      let indexes = self.settings.warm_indexes.clone();
+      let seeding = self.seeding.clone();
+
+      seeding.store(true, Ordering::SeqCst);
+      tokio::spawn(async move {
+         let listings: Vec<_> = stream::iter(indexes.into_iter().enumerate())
+            .map(|(rank, index)| {
+               let engine = engine.clone();
+
+               async move {
+                  let listing = engine.list_query_objects(&index).await;
+
+                  (rank, index, listing)
+               }
+            })
+            .buffered(WARM_LISTINGS)
+            .collect()
+            .await;
+         let mut objects = Vec::new();
+
+         for (rank, index, listing) in listings {
+            match listing {
+               Ok(listed) => objects.extend(listed.into_iter().map(|object| (rank, object))),
+               Err(err) => eprintln!("cannot warm {index}: {err}"),
+            }
+         }
+
+         // Every warm index's small objects first, since every query reads them; then whole
+         // indexes, most searched first, so the copies that run out of room are the least
+         // searched index's.
+         objects.sort_by_key(|(rank, object)| (object.role != ObjectRole::Small, *rank, object.role));
+         replica.seed(objects.into_iter().map(|(_, object)| (object.key, object.bytes)));
+         seeding.store(false, Ordering::SeqCst);
+      });
+   }
+
+   /// Whether background copies remain, for the time after a response.
+   pub fn is_busy(&self) -> bool {
+      self.seeding.load(Ordering::SeqCst)
+         || lock(&self.shared).as_ref().and_then(|tiers| tiers.replica.as_ref()).is_some_and(|replica| replica.is_copying())
+   }
+
    fn make_engine(&self, tiers: &Tiers) -> Engine {
       let durable: Arc<dyn BlobStore> = Arc::new(S3BlobStore::new(tiers.client.clone(), self.settings.durable_bucket.clone()));
 
@@ -175,9 +234,11 @@ impl QueryHost {
             return engine;
          }
 
-         let engine = Arc::new(self.make_engine(&self.get_shared().await));
+         let tiers = self.get_shared().await;
+         let engine = Arc::new(self.make_engine(&tiers));
 
          *lock(&self.warm) = Some(engine.clone());
+         self.seed_warm_indexes(engine.clone(), &tiers);
          return engine;
       }
 

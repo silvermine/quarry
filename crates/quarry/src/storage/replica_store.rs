@@ -64,6 +64,11 @@ enum Entry {
 #[derive(Default)]
 struct State {
    entries: HashMap<String, Entry>,
+   /// Keys a host seeded, copied ahead of every suffix's queue.
+   seeds: VecDeque<String>,
+   /// Every seeded key, with its size when the host knew it. Their copies are pinned:
+   /// never removed for another key's.
+   seeded: HashMap<String, Option<u64>>,
    queues: Vec<VecDeque<String>>,
    bytes: u64,
    reads: u64,
@@ -97,6 +102,30 @@ impl ReplicaStore {
       let state = State { queues: options.suffixes.iter().map(|_| VecDeque::new()).collect(), ..State::default() };
 
       Ok(ReplicaStore { shared: Arc::new(Shared { inner, options, state: Mutex::new(state) }) })
+   }
+
+   /// Queue copies of these keys, with their sizes when known, in order, ahead of any a
+   /// read queued, whatever their suffixes and query counts, and pin them: a host seeds the
+   /// objects of the indexes it expects to be busy before their queries arrive
+   /// (docs/query.md#warming-a-new-worker). Between two pinned copies, the one made first
+   /// stays.
+   pub fn seed(&self, keys: impl IntoIterator<Item = (String, Option<u64>)>) {
+      let mut state = self.shared.lock();
+
+      for (key, size) in keys {
+         if !is_wanted(&state, &key) {
+            continue;
+         }
+         state.entries.insert(key.clone(), Entry::Queued);
+         state.seeds.push_back(key.clone());
+         state.seeded.insert(key, size);
+      }
+      self.shared.start_copier(state);
+   }
+
+   /// Whether copies are queued or running.
+   pub fn is_copying(&self) -> bool {
+      self.shared.lock().is_copying
    }
 
    pub fn get_stats(&self) -> ReplicaStats {
@@ -143,7 +172,7 @@ impl Shared {
       self.options.heat.as_ref().map(|heat| heat.get_key_weight(key))
    }
 
-   /// Queue a copy of a chosen key that has none, and start the copier if it is idle.
+   /// Queue a copy of a chosen key, when its index is queried enough.
    fn queue(self: &Arc<Self>, key: &str) {
       let Some(priority) = self.get_priority(key) else {
          return;
@@ -154,20 +183,18 @@ impl Shared {
       }
 
       let mut state = self.lock();
-      let is_wanted = match state.entries.get(key) {
-         None => true,
-         Some(Entry::Failed { at }) => at.elapsed() >= RETRY_AFTER,
-         Some(_) => false,
-      };
 
-      if !is_wanted {
+      if !is_wanted(&state, key) {
          return;
       }
 
       state.entries.insert(key.to_string(), Entry::Queued);
       state.queues[priority].push_back(key.to_string());
+      self.start_copier(state);
+   }
 
-      if state.is_copying {
+   fn start_copier(self: &Arc<Self>, mut state: MutexGuard<'_, State>) {
+      if state.is_copying || (state.seeds.is_empty() && state.queues.iter().all(VecDeque::is_empty)) {
          return;
       }
 
@@ -181,7 +208,7 @@ impl Shared {
 
    fn take_next(&self) -> Option<String> {
       let mut state = self.lock();
-      let next = state.queues.iter_mut().find_map(|queue| queue.pop_front());
+      let next = state.seeds.pop_front().or_else(|| state.queues.iter_mut().find_map(|queue| queue.pop_front()));
 
       match &next {
          Some(key) => {
@@ -205,19 +232,21 @@ impl Shared {
 
    /// Remove copies until `size` more bytes fit for `key`; false when the object cannot fit.
    /// Copies of the least queried index go first, then the least recently read, and with
-   /// query counts a copy is removed only for an index queried more than its own.
+   /// query counts a copy is removed only for an index queried more than its own. Pinned
+   /// copies are never removed, and a pinned key outweighs every other.
    fn make_room(&self, key: &str, size: u64) -> bool {
       if size > self.options.max_bytes {
          return false;
       }
 
-      let wanted = self.get_key_weight(key);
       let mut state = self.lock();
+      let wanted = if state.seeded.contains_key(key) { Some(f64::INFINITY) } else { self.get_key_weight(key) };
 
       while state.bytes + size > self.options.max_bytes {
          let victim = state
             .entries
             .iter()
+            .filter(|(key, _)| !state.seeded.contains_key(*key))
             .filter_map(|(key, entry)| match entry {
                Entry::Ready { last_read, .. } => Some((self.get_key_weight(key).unwrap_or(0.0), *last_read, key.clone())),
                _ => None,
@@ -244,11 +273,14 @@ impl Shared {
 
    /// Copy one object whole into a local file, or `None` when it is gone or cannot fit.
    async fn copy(&self, key: &str) -> Result<Option<(File, u64)>> {
-      let Some(metadata) = self.inner.head(key).await? else {
-         return Ok(None);
+      let known = self.lock().seeded.get(key).copied().flatten();
+      let size = match known {
+         Some(size) => size,
+         None => match self.inner.head(key).await? {
+            Some(metadata) => metadata.size,
+            None => return Ok(None),
+         },
       };
-
-      let size = metadata.size;
 
       if !self.make_room(key, size) {
          return Ok(None);
@@ -299,6 +331,15 @@ impl Shared {
          .try_collect::<Vec<()>>()
          .await?;
       Ok(())
+   }
+}
+
+/// Whether a key needs a copy queued: it has none, or its last copy failed a while ago.
+fn is_wanted(state: &State, key: &str) -> bool {
+   match state.entries.get(key) {
+      None => true,
+      Some(Entry::Failed { at }) => at.elapsed() >= RETRY_AFTER,
+      Some(_) => false,
    }
 }
 
@@ -460,6 +501,32 @@ mod tests {
       wait_until_idle(&store).await;
       assert!(store.shared.get_ready("indexes/busy/s/binary.bin").is_some());
       assert!(store.shared.get_ready("indexes/rare/s/binary.bin").is_none());
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn copies_seeded_objects_first_and_keeps_pinned_copies() {
+      let root = make_root();
+      let inner = Arc::new(FsBlobStore::with_sync(root.join("store"), false));
+      let body = Bytes::from(vec![7u8; 50]);
+      let crc = crate::formats::crc64nvme::crc64nvme_base64(&body);
+
+      for key in ["indexes/warm/s/post/0000.bin", "indexes/other/s/binary.bin"] {
+         inner.put_if_absent(key, body.clone(), &crc).await.unwrap();
+      }
+
+      let store = ReplicaStore::new(inner, make_options(root.join("replica"), 60)).unwrap();
+
+      // Seeded objects copy whatever their suffix, before any read asks for them.
+      store.seed([("indexes/warm/s/post/0000.bin".to_string(), Some(50))]);
+      wait_until_idle(&store).await;
+      assert!(store.shared.get_ready("indexes/warm/s/post/0000.bin").is_some());
+
+      // Another index's copy cannot displace a pinned one.
+      store.get("indexes/other/s/binary.bin", None).await.unwrap();
+      wait_until_idle(&store).await;
+      assert!(store.shared.get_ready("indexes/warm/s/post/0000.bin").is_some());
+      assert!(store.shared.get_ready("indexes/other/s/binary.bin").is_none());
       std::fs::remove_dir_all(&root).unwrap();
    }
 }

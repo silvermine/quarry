@@ -7,9 +7,12 @@
 //!
 //! Every host reads `DURABLE_BUCKET`, `SERVING_BUCKET`, `THREADS`, `MAX_SOCKETS`, and
 //! `CACHE_MB`; the query host also reads `REPLICA_MB`, `REPLICA_STREAMS`,
-//! `REPLICA_MIN_QUERIES`, `DISK_CACHE_MB`, and `HOT_INDEXES` (which turns on query counts
-//! per index), and the build host `TASK_FUNCTION`.
+//! `REPLICA_MIN_QUERIES`, `DISK_CACHE_MB`, `HOT_INDEXES` (which turns on query counts
+//! per index), `WARM_INDEXES` (indexes to copy to the replica as an environment starts,
+//! most wanted first), and `WARM_AFTER_MS` (how long after each response background
+//! copies may run), and the build host `TASK_FUNCTION`.
 
+mod after_response;
 mod build;
 mod query;
 mod task;
@@ -36,6 +39,8 @@ pub struct Settings {
    pub replica_min_queries: f64,
    pub disk_cache_bytes: Option<u64>,
    pub hot_indexes: Option<usize>,
+   pub warm_indexes: Vec<String>,
+   pub warm_after: std::time::Duration,
 }
 
 pub fn env_opt<T: std::str::FromStr>(name: &str) -> Option<T> {
@@ -44,6 +49,11 @@ pub fn env_opt<T: std::str::FromStr>(name: &str) -> Option<T> {
 
 pub fn env_or<T: std::str::FromStr>(name: &str, fallback: T) -> T {
    env_opt(name).unwrap_or(fallback)
+}
+
+/// A comma-separated list from the environment, empty when unset.
+fn env_list(name: &str) -> Vec<String> {
+   std::env::var(name).unwrap_or_default().split(',').map(str::trim).filter(|item| !item.is_empty()).map(String::from).collect()
 }
 
 /// A size in MiB from the environment, in bytes.
@@ -122,18 +132,31 @@ fn read_settings() -> Result<Settings, Error> {
       replica_min_queries: env_or("REPLICA_MIN_QUERIES", 4.0),
       disk_cache_bytes: env_mb("DISK_CACHE_MB"),
       hot_indexes: env_opt("HOT_INDEXES"),
+      warm_indexes: env_list("WARM_INDEXES"),
+      warm_after: std::time::Duration::from_millis(env_or("WARM_AFTER_MS", 5000)),
    })
 }
 
 async fn serve(kind: HostKind, settings: Settings) -> Result<(), Error> {
    match kind {
       HostKind::Query => {
+         let warm_after = settings.warm_after;
          let host = Arc::new(query::QueryHost::new(settings));
+         let busy = host.clone();
+         let responses = if warm_after.is_zero() { None } else { Some(after_response::start(warm_after, move || busy.is_busy()).await?) };
 
          lambda_runtime::run(service_fn(move |event: LambdaEvent<Value>| {
             let host = host.clone();
+            let responses = responses.clone();
 
-            async move { host.handle(event.payload).await }
+            async move {
+               let answer = host.handle(event.payload).await;
+
+               if let Some(responses) = responses {
+                  responses.record();
+               }
+               answer
+            }
          }))
          .await
       }

@@ -10,6 +10,7 @@ use bytes::Bytes;
 use futures::future::try_join_all;
 use futures::{StreamExt, TryStreamExt};
 
+use crate::build::log::get_segment_prefix;
 use crate::cache::lru_cache::LruCache;
 use crate::errors::{QuarryError, Result};
 use crate::formats::byte_reader::ByteReader;
@@ -140,7 +141,7 @@ impl SegmentReader {
       cache: Arc<LruCache<CachedObject>>,
       shared: Option<Arc<SharedDictionary>>,
    ) -> SegmentReader {
-      let prefix = format!("indexes/{}/segments/{}/", index_id, entry.id);
+      let prefix = get_segment_prefix(index_id, &entry.id);
       let shared = shared.filter(|dictionary| dictionary.is_covering(&entry.id));
 
       SegmentReader { entry, store, prefix, cache, shared }

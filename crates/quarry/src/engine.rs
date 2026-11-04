@@ -11,7 +11,7 @@ use std::time::Duration;
 use indexmap::IndexMap;
 
 use crate::build::builder::{BuildRecord, Builder, BuilderHost, BuilderOptions};
-use crate::build::log::{get_index_prefix, list_all};
+use crate::build::log::{get_index_prefix, get_segment_prefix, list_all};
 use crate::build::rebuild_job::{RebuildMode, RebuildTask};
 use crate::build::settings::get_effective_settings;
 use crate::cache::index_heat::IndexHeat;
@@ -21,6 +21,7 @@ use crate::errors::{QuarryError, Result};
 use crate::gc::collect::{collect, CollectOptions, CollectionRecord};
 use crate::ids::ksuid::{generate_ksuid, RandomSource, SystemRandom};
 use crate::manifest::manifest::{get_epoch_from_log_key, get_log_key, parse_created_at_millis, parse_manifest};
+use crate::manifest::segment_entry::ObjectRole;
 use crate::query::get::{get_epoch, GetResponse};
 use crate::query::request::{normalize_request, Claim, SearchRequest};
 use crate::query::search::{search_epoch, EpochView, SearchContext, SearchResponse};
@@ -30,6 +31,14 @@ use crate::storage::blob_store::BlobStore;
 const DEFAULT_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 const LIST_TIMEOUT: Duration = Duration::from_millis(2000);
 const STALE_LIMIT_MILLIS: f64 = 15.0 * 60.0 * 1000.0;
+
+/// One object a query may read, from `Engine::list_query_objects`.
+#[derive(Debug, Clone)]
+pub struct QueryObject {
+   pub key: String,
+   pub bytes: Option<u64>,
+   pub role: ObjectRole,
+}
 
 /// What a host gives the engine. Build with `..EngineOptions::new(durable, serving)` and
 /// set only what differs from the defaults.
@@ -178,6 +187,34 @@ impl Engine {
       let normalized = normalize_request(&request, &manifest.view.schema)?;
 
       search_epoch(&self.context, &manifest.view, normalized).await
+   }
+
+   /// The serving-tier objects a query of an index's newest epoch may read, with their sizes
+   /// when the manifest records them and their roles, for a host that copies an index to
+   /// local disk before its queries arrive (docs/query.md#warming-a-new-worker).
+   pub async fn list_query_objects(&self, index_id: &str) -> Result<Vec<QueryObject>> {
+      let epoch = self.get_newest_epoch(index_id).await?;
+      let manifest = self.get_manifest(index_id, epoch).await?;
+      let view = &manifest.view;
+      let prefix = get_index_prefix(index_id);
+      let shared = view.shared_dictionary.iter().flat_map(|shared| {
+         [(&shared.index, ObjectRole::Small), (&shared.blocks, ObjectRole::Dictionary)].map(|(path, role)| QueryObject {
+            key: format!("{prefix}{path}"),
+            bytes: None,
+            role,
+         })
+      });
+      let segments = view.segments.iter().flat_map(|segment| {
+         let folder = get_segment_prefix(index_id, &segment.id);
+
+         segment.list_query_objects().into_iter().map(move |(path, bytes, role)| QueryObject {
+            key: format!("{folder}{path}"),
+            bytes: Some(bytes),
+            role,
+         })
+      });
+
+      Ok(shared.chain(segments).collect())
    }
 
    /// Fetch documents by ID (docs/query.md#get-by-id): the stored fields and version of

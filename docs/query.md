@@ -275,6 +275,39 @@ Since every worker sees the same mix, their caches settle on the same popular in
 without any routing. An index outside them still answers every query correctly; its reads
 go to storage, as a cold worker's do.
 
+### Warming a new worker
+
+A new worker's caches are empty, and its own queries fill them slowly: one worker sees
+only its share of the traffic, so many minutes pass before it has read what popular
+indexes' queries read again. A deployment usually knows which indexes will be busy where
+it runs, such as the languages most searched in a region, and can have a worker copy them
+before their queries arrive.
+
+   * **The host names the indexes.** `Engine::list_query_objects` lists the serving-tier
+     objects a query of an index's newest epoch may read, with each one's size and role
+     (small, dictionary, postings, and so on) from the manifest. The host seeds the local
+     replica with them (`ReplicaStore::seed`), most wanted first. Seeded copies go ahead
+     of any a read queued, skip the size request when the manifest gave the size, and are
+     pinned: no other copy displaces them.
+   * **Small objects go first, then whole indexes.** The Lambda query host copies every
+     warm index's metadata, ID maps, dictionary indexes, and filter columns first, since
+     every query reads them. Then it copies one index at a time, most searched first: its
+     dictionary blocks, postings, stored fields, vector signatures, positions, and rescore
+     rows. When the replica runs out of room, what is left out is the least searched
+     index's, not a part of every index. Each copy serves reads once it is whole.
+   * **Copies run after the response.** A function host freezes an instance between
+     requests, so background copies only progress while a request runs. The Lambda host
+     registers an extension in its own process that keeps each invocation open after the
+     handler returns, while copies remain, for up to `WARM_AFTER_MS` (5 seconds by
+     default) and never past the invocation's deadline. The caller has its response when
+     the handler returns. The instance takes no new request meanwhile, so the platform
+     may start a few more instances for the first requests; those that are not needed are
+     retired as traffic settles. A deployment measures that cost against how much sooner
+     its workers are warm, and sets the time to suit, or 0 to turn it off.
+
+Warming changes nothing a query returns: an index's reads come from its copies once they
+are whole, and from storage until then, as on any worker.
+
 ### What a worker keeps warm
 
 The structures a query touches for every request are small and stay cached on a busy

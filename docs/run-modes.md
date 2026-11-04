@@ -57,7 +57,10 @@ memory, and gives it to the engine and the local replica, so a rarely searched i
 not evict a popular one's
 ([sharing one worker](query.md#sharing-one-worker-across-many-indexes)). All are
 optional, and none changes results
-([caches](query.md#caches-cold-workers-and-warm-workers)).
+([caches](query.md#caches-cold-workers-and-warm-workers)). A deployment that knows which
+indexes are busiest where it runs, such as each region's most searched languages, lists
+them in `WARM_INDEXES`, so each new instance copies them to its local replica after its
+first responses ([warming a new worker](query.md#warming-a-new-worker)).
 
 ## Change sources
 

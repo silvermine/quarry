@@ -1,10 +1,14 @@
 //! One segment's entry in a manifest (docs/formats/manifest.md), read and written with
 //! the keys in their fixed stored order.
 
+use std::collections::HashMap;
+
 use indexmap::IndexMap;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
+
+use crate::formats::document_store::SOURCE_PREFIX;
 
 /// An object's recorded length and checksum, from a manifest's object tables.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +67,22 @@ pub struct AudiencesRef {
 pub enum SegmentKind {
    Base,
    Delta,
+}
+
+/// What an object holds, for a host deciding which objects to copy first: in the order of
+/// how much of what queries read they hold (docs/query.md#warming-a-new-worker).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ObjectRole {
+   /// Metadata, ID maps, dictionary indexes, filter columns, row maps, and the like.
+   Small,
+   Dictionary,
+   Postings,
+   StoredFields,
+   VectorSignatures,
+   /// Read only by phrase scoring.
+   Positions,
+   /// Read only by vector queries' rescoring.
+   VectorRows,
 }
 
 /// One segment's entry in a manifest (docs/formats/manifest.md). Paths are relative to
@@ -200,4 +220,28 @@ pub fn get_row_group_record(entry: &SegmentEntry, index: u32) -> (u32, u32) {
    let to_ord = entry.doc_count.min(from_ord + entry.docstore.rows_per_group) - 1;
 
    (from_ord, to_ord)
+}
+
+impl SegmentEntry {
+   /// The objects a query of this segment may read, relative to its folder, with their
+   /// sizes and roles; document sources stay on the durable tier and are left out.
+   pub fn list_query_objects(&self) -> Vec<(String, u64, ObjectRole)> {
+      let mut roles: HashMap<&str, ObjectRole> = HashMap::new();
+
+      roles.insert(&self.dict.blocks, ObjectRole::Dictionary);
+      roles.insert(&self.docstore.rows, ObjectRole::StoredFields);
+      roles.extend(self.postings.iter().map(|path| (path.as_str(), ObjectRole::Postings)));
+      roles.extend(self.positions.iter().map(|path| (path.as_str(), ObjectRole::Positions)));
+      for vectors in self.vectors.values() {
+         roles.insert(&vectors.binary, ObjectRole::VectorSignatures);
+         roles.insert(&vectors.i8, ObjectRole::VectorRows);
+      }
+
+      self
+         .objects
+         .iter()
+         .filter(|(path, _)| !path.starts_with(SOURCE_PREFIX))
+         .map(|(path, record)| (path.clone(), record.bytes, roles.get(path.as_str()).copied().unwrap_or(ObjectRole::Small)))
+         .collect()
+   }
 }
