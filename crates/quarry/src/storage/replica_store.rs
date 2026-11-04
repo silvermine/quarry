@@ -57,7 +57,9 @@ pub struct ReplicaOptions {
 enum Entry {
    Queued,
    Copying,
-   Ready { file: Arc<File>, size: u64, last_read: u64 },
+   // A copy holds no open file: a host's process may hold few (1,024 on Lambda), and a
+   // replica of many indexes holds thousands of copies.
+   Ready { size: u64, last_read: u64 },
    Failed { at: Instant },
 }
 
@@ -151,7 +153,7 @@ impl Shared {
    }
 
    /// The local copy of a key, if it is whole, marked as just read.
-   fn get_ready(&self, key: &str) -> Option<(Arc<File>, u64)> {
+   fn get_ready(&self, key: &str) -> Option<u64> {
       let mut state = self.lock();
 
       state.reads += 1;
@@ -159,9 +161,9 @@ impl Shared {
       let reads = state.reads;
 
       match state.entries.get_mut(key) {
-         Some(Entry::Ready { file, size, last_read }) => {
+         Some(Entry::Ready { size, last_read }) => {
             *last_read = reads;
-            Some((file.clone(), *size))
+            Some(*size)
          }
          _ => None,
       }
@@ -222,7 +224,7 @@ impl Shared {
    async fn copy_queued(self: Arc<Self>) {
       while let Some(key) = self.take_next() {
          let entry = match self.copy(&key).await {
-            Ok(Some((file, size))) => Entry::Ready { file: Arc::new(file), size, last_read: self.lock().reads },
+            Ok(Some(size)) => Entry::Ready { size, last_read: self.lock().reads },
             Ok(None) | Err(_) => Entry::Failed { at: Instant::now() },
          };
 
@@ -272,7 +274,7 @@ impl Shared {
    }
 
    /// Copy one object whole into a local file, or `None` when it is gone or cannot fit.
-   async fn copy(&self, key: &str) -> Result<Option<(File, u64)>> {
+   async fn copy(&self, key: &str) -> Result<Option<u64>> {
       let known = self.lock().seeded.get(key).copied().flatten();
       let size = match known {
          Some(size) => size,
@@ -298,7 +300,7 @@ impl Shared {
       }
 
       std::fs::rename(&partial, &path).map_err(to_error)?;
-      Ok(Some((File::open(&path).map_err(to_error)?, size)))
+      Ok(Some(size))
    }
 
    async fn copy_ranges(&self, key: &str, size: u64, partial: &std::path::Path) -> Result<()> {
@@ -343,7 +345,7 @@ fn is_wanted(state: &State, key: &str) -> bool {
    }
 }
 
-fn read_local(file: &File, size: u64, range: Option<ByteRange>) -> Result<Bytes> {
+fn read_local(path: &std::path::Path, size: u64, range: Option<ByteRange>) -> Result<Bytes> {
    let (offset, length) = match range {
       Some(range) => (range.offset.min(size), range.length.min(size.saturating_sub(range.offset))),
       None => (0, size),
@@ -351,15 +353,15 @@ fn read_local(file: &File, size: u64, range: Option<ByteRange>) -> Result<Bytes>
 
    let mut buffer = vec![0u8; length as usize];
 
-   file.read_exact_at(&mut buffer, offset).map_err(to_error)?;
+   File::open(path).and_then(|file| file.read_exact_at(&mut buffer, offset)).map_err(to_error)?;
    Ok(Bytes::from(buffer))
 }
 
 #[async_trait]
 impl BlobStore for ReplicaStore {
    async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes> {
-      if let Some((file, size)) = self.shared.get_ready(key) {
-         let bytes = read_local(&file, size, range)?;
+      if let Some(size) = self.shared.get_ready(key) {
+         let bytes = read_local(&self.shared.get_path(key, ""), size, range)?;
 
          record_local_read(bytes.len() as u64);
          return Ok(bytes);
