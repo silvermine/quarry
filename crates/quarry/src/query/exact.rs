@@ -26,7 +26,7 @@ fn list_required_keys(exact_tokens: &IndexMap<String, Vec<String>>) -> Vec<Token
    exact_tokens.iter().flat_map(|(variant, tokens)| tokens.iter().map(move |token| (variant.as_str(), token.as_str()))).collect()
 }
 
-async fn read_ordinals_for_ranges(term: &PlannedTerm, ranges: &[UnitRange]) -> Result<Vec<Arc<PostingArrays>>> {
+pub(crate) async fn read_ordinals_for_ranges(term: &PlannedTerm, ranges: &[UnitRange]) -> Result<Vec<Arc<PostingArrays>>> {
    let reader = &term.segment.reader;
 
    if let Some(cached) = reader.get_cached_posting_list(&term.entry) {

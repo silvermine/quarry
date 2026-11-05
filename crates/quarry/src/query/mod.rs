@@ -1,4 +1,5 @@
 pub mod exact;
+pub mod field_match;
 pub mod get;
 pub mod idf;
 pub mod lexical;

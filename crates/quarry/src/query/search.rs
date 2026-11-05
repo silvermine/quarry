@@ -20,6 +20,7 @@ use crate::manifest::manifest::{SharedDictionaryRef, TombstoneEntry};
 use crate::manifest::segment_entry::{get_row_group_record, SegmentEntry};
 use crate::metrics::read_context::{run_with_read_stats, ReadStats};
 use crate::query::exact::{list_exact_matches, ExactCandidate};
+use crate::query::field_match::{list_field_match_bonuses, FieldCandidate};
 use crate::query::lexical::{plan_terms, LexicalScore, PlannedTerm};
 use crate::query::maxscore::{retrieve_lexical, LexicalContext};
 use crate::query::phrase::{get_phrase_bonus, get_proximity_bonus, list_phrase_pairs, prefetch_phrase_positions, PhraseCandidate};
@@ -636,6 +637,33 @@ async fn apply_phrase(
    Ok(())
 }
 
+/// Add field match bonuses to the top `phrase.window` candidates, the ones whose order a
+/// bonus can still change.
+async fn apply_field_match(
+   candidates: Vec<Candidate>,
+   segments: &[Arc<SegmentState>],
+   view: &EpochView,
+   request: &NormalizedRequest,
+) -> Result<Vec<Candidate>> {
+   if request.field_match.is_empty() {
+      return Ok(candidates);
+   }
+
+   let mut ordered = sort_final(candidates, segments, &view.schema, request.phrase.window, true).await?;
+   let window = request.phrase.window.min(ordered.len());
+
+   let checks: Vec<FieldCandidate> =
+      ordered[..window].iter().map(|hit| FieldCandidate { segment_index: hit.segment_index, ordinal: hit.ordinal }).collect();
+
+   let bonuses = list_field_match_bonuses(&checks, segments, &view.schema, request).await?;
+
+   for (candidate, bonus) in ordered[..window].iter_mut().zip(bonuses) {
+      candidate.score += bonus;
+   }
+
+   Ok(ordered)
+}
+
 async fn apply_recency(candidates: &mut [Candidate], segments: &[Arc<SegmentState>], view: &EpochView) -> Result<()> {
    let Some(recency) = &view.schema.adjustments.recency else {
       return Ok(());
@@ -989,7 +1017,7 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
 
    // This sort only picks the candidates that phrase adjusts; the sort after recency orders
    // what is returned, ties by ID included.
-   let mut fused = if is_words_first {
+   let fused = if is_words_first {
       candidates
    } else {
       let mut fused = sort_final(candidates, &segments, &view.schema, page_end.max(request.phrase.window), true).await?;
@@ -997,6 +1025,8 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
       apply_phrase(&mut fused, &segments, view, request).await?;
       fused
    };
+
+   let mut fused = apply_field_match(fused, &segments, view, request).await?;
 
    apply_recency(&mut fused, &segments, view).await?;
 

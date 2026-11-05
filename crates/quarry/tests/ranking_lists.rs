@@ -24,7 +24,7 @@ fn get_schema() -> Value {
             "kind": "text",
             "unit": "document",
             "variants": {
-               "exact": { "weight": 1.0, "positions": true, "exact": true },
+               "exact": { "weight": 1.0, "positions": true, "exact": true, "wordCounts": true },
             },
          },
          "tag": { "kind": "keyword", "fast": true },
@@ -371,4 +371,44 @@ async fn phrase_max_gap_decides_which_co_occurrences_earn_a_bonus() {
    let wide = score(json!({ "tokens": tokens, "phrase": { "maxGap": 100.0, "inOrderShare": 0.0 } })).await;
 
    assert!(wide > tight, "{wide} > {tight}");
+}
+
+#[tokio::test]
+async fn field_match_rewards_a_field_that_nearly_equals_the_query() {
+   let engine = build_engine(&[
+      make_document("longer", "gentle harbor light over the old stone bridge at dawn", &[], &[7], &[7]),
+      make_document("title", "gentle harbor light", &[], &[7], &[7]),
+      make_document("close", "gentle harbor beacon", &[], &[7], &[7]),
+   ])
+   .await;
+   let field_match = json!([ { "field": "title", "variant": "exact", "weight": 1.0, "minSimilarity": 0.6 } ]);
+
+   // A word wrong: two of three shared on both sides, so similarity is 2/3.
+   let wrong = list_ids(&engine, json!({ "tokens": { "exact": [ "gentle", "harbor", "lamp" ] }, "fieldMatch": field_match })).await;
+
+   assert_ne!(wrong[0], "longer");
+
+   // A word missing: two shared, of two and three.
+   let missing = list_ids(&engine, json!({ "tokens": { "exact": [ "gentle", "light" ] }, "fieldMatch": field_match })).await;
+
+   assert_eq!(missing[0], "title");
+
+   let exact = list_ids(&engine, json!({ "tokens": { "exact": [ "gentle", "harbor", "light" ] }, "fieldMatch": field_match })).await;
+
+   assert_eq!(exact[0], "title");
+}
+
+#[tokio::test]
+async fn field_match_needs_word_counts_on_a_document_field() {
+   let mut schema = get_schema();
+
+   schema["fields"]["title"]["variants"]["exact"]["wordCounts"] = json!(false);
+
+   let engine = build_engine_with(schema.clone(), &[make_document("a", "harbor", &[], &[0], &[0])]).await;
+   let body = json!({ "index": "test", "tokens": { "exact": [ "harbor" ] }, "fieldMatch": [ { "field": "title", "variant": "exact", "weight": 1.0, "minSimilarity": 0.5 } ] });
+
+   assert!(engine.search(serde_json::from_value(body).unwrap()).await.is_err());
+
+   schema["queryDefaults"] = json!({ "fieldMatch": [ { "field": "title", "variant": "exact", "weight": 1.0, "minSimilarity": 0.5 } ] });
+   assert!(parse_index_schema(schema).is_err());
 }

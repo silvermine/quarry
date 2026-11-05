@@ -591,11 +591,57 @@ similarity      for each vector field, for each document with similarity s >= fl
                    fused(d) += weight × (s − floor) / (1 − floor)
 ```
 
-A document below every floor is not a candidate through vectors, unless the query would
-otherwise return nothing: then every floor counts as 0, because a nearest match beats an
-empty page. Bonuses from different
+A document below every floor is not a candidate through vectors. Bonuses from different
 fields add up, and a document's `vector` in the response is its most similar field.
-Weights and floors depend on the embedding model and the corpus, so they have no defaults.
+Weights and floors depend on the embedding model and the corpus, so the engine has no
+defaults for them: a request names them, or the vector field's `similarity` in the schema
+does. The bonus adds to whatever else the document scored, so the caller chooses a weight
+that suits the scale of those scores.
+
+**Below every floor.** A query can match no word and have no document at any floor, as a
+misspelled one-word query can. With `fusion.belowFloor` set to `drop`, the default, it
+returns nothing. With `nearest`, every vector field's floor counts as 0 for this query, up
+to `depth` documents per field become candidates with a bonus of `weight` × similarity,
+and the response says `belowFloor: true`. This fallback is off unless asked for, because
+whether a distant match beats an empty page depends on the application.
+
+## Field matching
+
+A searcher often types a title or name nearly as written. Word scoring rewards each word
+on its own, so a long field holding the same words can outrank the short one the searcher
+meant, and phrase rescoring rewards words appearing together, which a long field does as
+well. Only comparing the query with the whole field tells them apart. Each entry of the
+request's `fieldMatch` does that for a field the caller names:
+
+```text
+similarity      s = 2 × shared / (query words + field words)
+                counting distinct tokens of the entry's variant, in any order
+bonus           when s >= minSimilarity:
+                   fused(d) += weight × (s − minSimilarity) / (1 − minSimilarity)
+                when minSimilarity is 1 and s is 1:
+                   fused(d) += weight
+```
+
+Because the comparison counts shared words in both directions, a word missing or wrong
+lowers the similarity without ending it, and a field with many other words scores low. The
+field is treated as one set of words, across all its values. The bonus applies to the top
+`phrase.window` candidates, the ones it can still move, after phrase rescoring and before
+recency.
+
+A variant used this way needs `wordCounts: true` in the schema, on a document-unit field.
+That keeps a column of each document's distinct token count; changing it needs a rebuild.
+A segment built without it earns no bonus. Weights and minimums depend on the corpus, so
+the engine has no defaults for them; `queryDefaults.fieldMatch` sets them once for an
+index.
+
+## Keyword matching
+
+Some values should match whole or not at all: a product code, a citation, a reference. A
+keyword field with `indexed: true` keeps postings for its exact values, and each entry of
+the request's `keywordMatch` reads them. A document holding any value in `anyOf` becomes a
+candidate if it is not one already, and gains `weight` once, however many of the values it
+holds. Each entry adds at most `depth` documents, in index order. Values match exactly, so
+the caller normalizes them the same way when writing and querying.
 
 ## Exact words first
 

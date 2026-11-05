@@ -9,8 +9,8 @@ use serde::Deserialize;
 use crate::errors::{QuarryError, Result};
 pub use crate::formats::permissions::Claim;
 use crate::producer::format::decode_lenient_base64;
-use crate::schema::index_schema::{list_exact_variants, FieldDefinition, IndexSchema};
-pub use crate::schema::index_schema::{BelowFloor, CommonWords, MatchMode, PhraseMode, UnknownWord};
+use crate::schema::index_schema::{check_field_match, list_exact_variants, FieldDefinition, IndexSchema};
+pub use crate::schema::index_schema::{BelowFloor, CommonWords, FieldMatch, MatchMode, PhraseMode, UnknownWord};
 
 const MAX_RESULTS: usize = 1000;
 const DEFAULT_MIN_DEPTH: usize = 100;
@@ -151,6 +151,8 @@ pub struct SearchRequest {
    #[serde(default)]
    pub vector_scan_target: Option<f64>,
    #[serde(default)]
+   pub field_match: Option<Vec<FieldMatch>>,
+   #[serde(default)]
    pub pins: Option<Vec<Pin>>,
    #[serde(default)]
    pub k: Option<f64>,
@@ -238,6 +240,7 @@ pub struct NormalizedRequest {
    pub synonyms: SynonymOptions,
    pub fusion: FusionOptions,
    pub vector_scan_target: usize,
+   pub field_match: Vec<FieldMatch>,
    pub pins: Vec<Pin>,
    pub k: usize,
    pub from: usize,
@@ -514,6 +517,10 @@ pub fn to_exact_request(request: &NormalizedRequest) -> NormalizedRequest {
 
 /// Derive the request that plans one variant's terms in full, common words included, to
 /// count how many units hold each token.
+pub fn to_field_request(request: &NormalizedRequest, field_match: &FieldMatch) -> NormalizedRequest {
+   NormalizedRequest { fields: vec![field_match.field.clone()], ..to_variant_request(request, &field_match.variant) }
+}
+
 pub fn to_variant_request(request: &NormalizedRequest, variant: &str) -> NormalizedRequest {
    let tokens = request.tokens.get_key_value(variant).map(|(name, list)| (name.clone(), list.clone())).into_iter().collect();
 
@@ -611,6 +618,11 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
 
    let filters = request.filters.iter().flatten().map(|filter| normalize_filter(filter, schema)).collect::<Result<Vec<_>>>()?;
    let defaults = &schema.query_defaults;
+   let field_match = request.field_match.clone().unwrap_or_else(|| defaults.field_match.clone());
+
+   for entry in &field_match {
+      check_field_match(schema, entry).map_err(invalid)?;
+   }
 
    let normalized = NormalizedRequest {
       index: request.index.clone(),
@@ -630,6 +642,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       synonyms: resolve_synonyms(request, schema, match_mode),
       fusion: resolve_fusion(request, schema),
       vector_scan_target: request.vector_scan_target.map_or(defaults.vector_scan_target, |value| value as usize),
+      field_match,
       pins: request.pins.clone().unwrap_or_default(),
       k,
       from,

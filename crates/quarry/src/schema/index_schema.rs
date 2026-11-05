@@ -35,6 +35,11 @@ pub struct Variant {
    #[serde(default)]
    pub exact: bool,
 
+   /// Keeps each document's count of distinct tokens, which field matching needs. Only a
+   /// document-unit field can have it.
+   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+   pub word_counts: bool,
+
    /// Makes this a pair variant derived by the builder from the named source variant.
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub pairs_of: Option<String>,
@@ -305,6 +310,16 @@ pub enum BelowFloor {
    Nearest,
 }
 
+/// A bonus for documents whose whole field closely matches the query, as a set of words.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FieldMatch {
+   pub field: String,
+   pub variant: String,
+   pub weight: f64,
+   pub min_similarity: f64,
+}
+
 /// How a query with a rare word shifts weight from words to meaning.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -364,6 +379,8 @@ pub struct QueryDefaults {
    pub below_floor: BelowFloor,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub unknown_word: Option<UnknownWord>,
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   pub field_match: Vec<FieldMatch>,
 }
 
 impl Default for QueryDefaults {
@@ -389,6 +406,7 @@ impl Default for QueryDefaults {
          depth: None,
          below_floor: BelowFloor::default(),
          unknown_word: None,
+         field_match: Vec::new(),
       }
    }
 }
@@ -668,8 +686,44 @@ fn check_field_names(schema: &IndexSchema, problems: &mut Vec<String>) {
    }
 }
 
+/// Check a field match against the schema: a document-unit field whose variant keeps word
+/// counts, a weight of at least 0, and a similarity above 0 and at most 1.
+pub fn check_field_match(schema: &IndexSchema, field_match: &FieldMatch) -> std::result::Result<(), String> {
+   let text = schema.fields.get(&field_match.field).and_then(FieldDefinition::as_text);
+   let has_counts = text.is_some_and(|field| {
+      field.unit == Unit::Document && field.variants.get(&field_match.variant).is_some_and(|variant| variant.word_counts)
+   });
+
+   if !has_counts {
+      return Err(format!(
+         "fieldMatch needs a document-unit field whose variant keeps wordCounts: {}.{}",
+         field_match.field, field_match.variant
+      ));
+   }
+
+   if field_match.weight < 0.0 || !(field_match.min_similarity > 0.0 && field_match.min_similarity <= 1.0) {
+      return Err(format!("fieldMatch on {} needs a weight of at least 0 and a minSimilarity above 0 and at most 1", field_match.field));
+   }
+
+   Ok(())
+}
+
 fn check_ranking_defaults(schema: &IndexSchema, problems: &mut Vec<String>) {
    let defaults = &schema.query_defaults;
+
+   for field_match in &defaults.field_match {
+      if let Err(problem) = check_field_match(schema, field_match) {
+         problems.push(format!("queryDefaults: {problem}"));
+      }
+   }
+
+   for (name, field) in schema.fields.iter().filter_map(|(name, field)| field.as_text().map(|text| (name, text))) {
+      let is_child = field.unit == Unit::Child;
+
+      if is_child && field.variants.values().any(|variant| variant.word_counts) {
+         problems.push(format!("child-unit field {name} cannot keep wordCounts"));
+      }
+   }
 
    if defaults.lexical_weight < 0.0 || defaults.vector_weight < 0.0 {
       problems.push("queryDefaults.lexicalWeight and vectorWeight must be at least 0".to_string());

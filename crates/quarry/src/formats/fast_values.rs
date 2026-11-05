@@ -31,6 +31,11 @@ pub const MISSING_DATE: i64 = i64::MIN;
 
 /// Serialize a `date` column: milliseconds since the Unix epoch, one `i64` per document,
 /// with the `i64` minimum for a missing value.
+/// The fast column holding each document's count of distinct tokens in a text variant.
+pub fn get_word_count_column(field: &str, variant: &str) -> String {
+   format!("{field}.{variant}.count")
+}
+
 pub fn encode_date_column(values: &[Option<i64>]) -> Vec<u8> {
    let mut writer = ByteWriter::with_capacity(HEADER_SIZE + (8 * values.len()));
 

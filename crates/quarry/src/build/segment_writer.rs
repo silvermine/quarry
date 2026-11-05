@@ -20,7 +20,7 @@ use crate::formats::document_store::{
    build_document_row, encode_child_map, encode_id_map, encode_row_group, get_id_hash, ChildReference, IDMapEntry, MAX_ROWS_PER_GROUP,
    ROWS_PER_GROUP,
 };
-use crate::formats::fast_values::{encode_date_column, encode_keyword_column, encode_number_column};
+use crate::formats::fast_values::{encode_date_column, encode_keyword_column, encode_number_column, get_word_count_column};
 use crate::formats::header::{write_header, Magic, HEADER_SIZE};
 use crate::formats::lexical::dictionary::{
    encode_dictionary_block, encode_dictionary_index, DictionaryBlockRange, DictionaryEntry, DICTIONARY_BLOCK_ENTRIES, NO_POSITION_FILE,
@@ -1115,6 +1115,20 @@ fn write_fast_columns(documents: &[SegmentDocument], schema: &IndexSchema, files
    let mut columns = IndexMap::new();
 
    for (field_name, field) in &schema.fields {
+      for (variant_name, _) in field.as_text().iter().flat_map(|text| text.variants.iter()).filter(|(_, variant)| variant.word_counts) {
+         let name = get_word_count_column(field_name, variant_name);
+         let counts: Vec<Option<f64>> = documents
+            .iter()
+            .map(|document| {
+               let tokens = document.text.get(field_name).and_then(|variants| variants.get(variant_name));
+
+               Some(tokens.map_or(0, |tokens| tokens.iter().collect::<HashSet<_>>().len()) as f64)
+            })
+            .collect();
+
+         columns.insert(name.clone(), files.add(format!("fast/{name}.bin"), encode_number_column(&counts)));
+      }
+
       let key = format!("fast/{field_name}.bin");
 
       match field {

@@ -551,6 +551,8 @@ into a vector first ([Producers](producers.md)).
 | `fusion.unknownWord` | What to do when a query word is rare: `variant`, the variant whose tokens are counted; `maxUnits`, the unit count below which a word is unknown; `lexicalWeight`, the word lists' weight then; and optionally `vectorWeight`, the `vector` list's weight then ([Ranking](ranking.md#unknown-words)) | `queryDefaults.unknownWord`, or none |
 | `fusion.belowFloor` | `drop` returns nothing when no word matched and no document reaches a similarity floor; `nearest` returns the nearest documents despite their floors ([Ranking](ranking.md#similarity-scoring)) | `queryDefaults.belowFloor`, `drop` by default |
 | `vectorScanTarget` | The minimum number of vector rows to scan, the recall and latency dial | `queryDefaults.vectorScanTarget` |
+| `fieldMatch` | Bonuses for documents whose whole field closely matches the query, each with `field`, `variant`, `weight`, and `minSimilarity` ([Ranking](ranking.md#field-matching)) | `queryDefaults.fieldMatch`, or none |
+| `keywordMatch` | Bonuses for documents holding an exact keyword value, each with `field`, `anyOf`, and `weight` ([Ranking](ranking.md#keyword-matching)) | None |
 | `pins` | Curated documents to place at fixed ranks: `id` and 1-based `rank` | None |
 | `k` | Hits to return | `queryDefaults.k` |
 | `from` | Hits to skip, for paging | 0 |

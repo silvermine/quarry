@@ -40,9 +40,15 @@ missing from a segment's table matches no document in that segment.
 
 A keyword field marked `indexed: true` also gets ordinary postings under the field variant
 `{field}.kw`: one token per distinct value, with the value as the token, and impact 1 on
-every posting. These postings are a filter, never scored. A selective filter can then
-drive candidate generation through the [posting lists](lexical.md) instead of checking
-every candidate's column value. A keyword field may be `fast`, `indexed`, or both.
+every posting. A keyword field may be `fast`, `indexed`, or both, but a filter needs
+`fast`.
+
+[Keyword matching](../ranking.md#keyword-matching) reads these postings. **Planned, not
+built:** using them to drive a filter's candidates.
+
+A text variant with `wordCounts: true` has a number column named
+`{field}.{variant}.count`, holding each document's count of distinct tokens, in the same
+format as other number columns.
 
 ## How queries use columns
 
