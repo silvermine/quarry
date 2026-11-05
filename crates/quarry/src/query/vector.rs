@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::errors::Result;
 use crate::formats::vectors::{get_int8_similarity, get_signature, hamming, quantize_int8, PartitionDirectory, NO_CHILD};
 use crate::manifest::segment_entry::VectorFieldRecord;
-use crate::query::request::NormalizedRequest;
+use crate::query::request::{NormalizedRequest, QueryVector};
 use crate::query::segment_reader::RowRange;
 use crate::query::segment_state::SegmentState;
 
@@ -243,13 +243,9 @@ pub async fn search_segment_vectors(
    segment: &SegmentState,
    segment_index: usize,
    request: &NormalizedRequest,
+   query: &QueryVector,
    epoch_rows: u64,
 ) -> Result<Vec<VectorScore>> {
-   let query = match &request.vector {
-      Some(query) => query,
-      None => return Ok(Vec::new()),
-   };
-
    let record = match segment.reader.entry.vectors.get(&query.field) {
       Some(record) => record,
       None => return Ok(Vec::new()),

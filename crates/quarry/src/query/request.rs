@@ -10,7 +10,7 @@ use crate::errors::{QuarryError, Result};
 pub use crate::formats::permissions::Claim;
 use crate::producer::format::decode_lenient_base64;
 use crate::schema::index_schema::{list_exact_variants, FieldDefinition, IndexSchema};
-pub use crate::schema::index_schema::{CommonWords, MatchMode, PhraseMode};
+pub use crate::schema::index_schema::{BelowFloor, CommonWords, MatchMode, PhraseMode, UnknownWord};
 
 const MAX_RESULTS: usize = 1000;
 const DEFAULT_MIN_DEPTH: usize = 100;
@@ -52,6 +52,10 @@ pub struct PhraseInput {
    pub weight: Option<f64>,
    #[serde(default)]
    pub mode: Option<PhraseMode>,
+   #[serde(default)]
+   pub max_gap: Option<f64>,
+   #[serde(default)]
+   pub in_order_share: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -63,6 +67,10 @@ pub struct FusionInput {
    pub lexical_weight: Option<f64>,
    #[serde(default)]
    pub vector_weight: Option<f64>,
+   #[serde(default)]
+   pub unknown_word: Option<UnknownWord>,
+   #[serde(default)]
+   pub below_floor: Option<BelowFloor>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -90,6 +98,22 @@ pub struct Pin {
    pub rank: usize,
 }
 
+/// A vector field searched by similarity rather than rank.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SimilarityVectorInput {
+   pub field: String,
+
+   /// The query vector as base64 of little-endian float32 values.
+   pub f32: String,
+   #[serde(default)]
+   pub weight: Option<f64>,
+   #[serde(default)]
+   pub floor: Option<f64>,
+   #[serde(default)]
+   pub unknown_word_weight: Option<f64>,
+}
+
 /// A search request as JSON (docs/query.md#request). Integer properties are `f64` where
 /// a fractional value is rejected with a message rather than a parse failure.
 #[derive(Debug, Clone, Deserialize)]
@@ -106,6 +130,8 @@ pub struct SearchRequest {
    pub boosts: Option<IndexMap<String, f64>>,
    #[serde(default)]
    pub vector: Option<VectorInput>,
+   #[serde(default)]
+   pub vectors: Option<Vec<SimilarityVectorInput>>,
    #[serde(default)]
    pub filters: Option<Vec<FilterInput>>,
    #[serde(default)]
@@ -147,12 +173,25 @@ pub struct QueryVector {
    pub values: Vec<f32>,
 }
 
+/// A query vector scored by similarity above a floor (docs/ranking.md#similarity-scoring).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimilarityVector {
+   pub query: QueryVector,
+   pub weight: f64,
+   pub floor: f64,
+
+   /// The weight when the query holds an unknown word; `weight` when omitted.
+   pub unknown_word_weight: f64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PhraseOptions {
    pub enabled: bool,
    pub window: usize,
    pub weight: f64,
    pub mode: PhraseMode,
+   pub max_gap: f64,
+   pub in_order_share: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -162,11 +201,13 @@ pub struct SynonymOptions {
    pub max_expansions: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FusionOptions {
    pub rrf_k: f64,
    pub lexical_weight: f64,
    pub vector_weight: f64,
+   pub unknown_word: Option<UnknownWord>,
+   pub below_floor: BelowFloor,
 }
 
 /// A validated request with every default filled in.
@@ -178,6 +219,7 @@ pub struct NormalizedRequest {
    pub fields: Vec<String>,
    pub boosts: IndexMap<String, f64>,
    pub vector: Option<QueryVector>,
+   pub vectors: Vec<SimilarityVector>,
    pub filters: Vec<Filter>,
    pub claims: Vec<Claim>,
    pub phrase: PhraseOptions,
@@ -256,10 +298,30 @@ fn assert_request_values(request: &SearchRequest) -> Result<()> {
 
    optional_int("phrase.window", phrase.window, 1.0, MAX_RESULTS as f64)?;
    check_range("phrase.weight", phrase.weight, 0.0, unbounded)?;
+   check_range("phrase.inOrderShare", phrase.in_order_share, 0.0, 1.0)?;
+
+   if phrase.max_gap.is_some_and(|gap| gap <= 0.0) {
+      return Err(invalid("invalid search request: phrase.maxGap must be greater than 0"));
+   }
+
    check_range("fusion.rrfK", fusion.rrf_k, 0.0, unbounded)?;
    check_range("fusion.lexicalWeight", fusion.lexical_weight, 0.0, unbounded)?;
    check_range("fusion.vectorWeight", fusion.vector_weight, 0.0, unbounded)?;
    check_range("synonyms.weight", synonyms.weight, 0.0, 1.0)?;
+
+   if let Some(unknown_word) = &fusion.unknown_word {
+      check_range("fusion.unknownWord.lexicalWeight", Some(unknown_word.lexical_weight), 0.0, unbounded)?;
+      check_range("fusion.unknownWord.vectorWeight", unknown_word.vector_weight, 0.0, unbounded)?;
+   }
+
+   for vector in request.vectors.iter().flatten() {
+      check_range("vectors.weight", vector.weight, 0.0, unbounded)?;
+      check_range("vectors.unknownWordWeight", vector.unknown_word_weight, 0.0, unbounded)?;
+
+      if vector.floor.is_some_and(|floor| !(0.0..1.0).contains(&floor)) {
+         return Err(invalid("invalid search request: vectors.floor must be at least 0 and below 1"));
+      }
+   }
 
    let has_bad_boost = request.boosts.iter().flatten().any(|(_, boost)| *boost <= 0.0);
    let has_bad_pin = request.pins.iter().flatten().any(|pin| pin.id.is_empty() || pin.rank < 1 || pin.rank > MAX_RESULTS);
@@ -368,23 +430,57 @@ fn assert_fields_and_boosts(request: &SearchRequest, fields: &[String], schema: 
    Ok(())
 }
 
+fn to_query_vector(name: &str, base64: &str, schema: &IndexSchema) -> Result<QueryVector> {
+   let Some(field) = schema.fields.get(name).and_then(FieldDefinition::as_vector) else {
+      return Err(invalid(format!("not a vector field: {name}")));
+   };
+
+   Ok(QueryVector { field: name.to_string(), values: decode_vector(base64, field.dims)? })
+}
+
 fn resolve_vector(request: &SearchRequest, schema: &IndexSchema) -> Result<Option<QueryVector>> {
-   let Some(vector) = &request.vector else {
-      return Ok(None);
-   };
+   request.vector.as_ref().map(|vector| to_query_vector(&vector.field, &vector.f32, schema)).transpose()
+}
 
-   let Some(field) = schema.fields.get(&vector.field).and_then(FieldDefinition::as_vector) else {
-      return Err(invalid(format!("not a vector field: {}", vector.field)));
-   };
+fn resolve_similarity_vectors(request: &SearchRequest, schema: &IndexSchema) -> Result<Vec<SimilarityVector>> {
+   let inputs = request.vectors.as_deref().unwrap_or(&[]);
+   let fields: HashSet<&str> = inputs.iter().map(|input| input.field.as_str()).collect();
 
-   Ok(Some(QueryVector { field: vector.field.clone(), values: decode_vector(&vector.f32, field.dims)? }))
+   if !inputs.is_empty() && request.vector.is_some() {
+      return Err(invalid("a request takes vector or vectors, not both"));
+   }
+
+   if fields.len() != inputs.len() {
+      return Err(invalid("a request names each vector field at most once"));
+   }
+
+   inputs
+      .iter()
+      .map(|input| {
+         let defaults = schema.fields.get(&input.field).and_then(FieldDefinition::as_vector).and_then(|field| field.similarity);
+         let query = to_query_vector(&input.field, &input.f32, schema)?;
+
+         let (Some(weight), Some(floor)) = (input.weight.or(defaults.map(|d| d.weight)), input.floor.or(defaults.map(|d| d.floor))) else {
+            return Err(invalid(format!("vector field {} needs a weight and a floor, in the request or the schema", input.field)));
+         };
+
+         let unknown_word_weight = input.unknown_word_weight.or(defaults.and_then(|d| d.unknown_word_weight)).unwrap_or(weight);
+
+         Ok(SimilarityVector { query, weight, floor, unknown_word_weight })
+      })
+      .collect()
 }
 
 fn resolve_paging(request: &SearchRequest, schema: &IndexSchema) -> Result<(usize, usize, usize)> {
    let k = request.k.map_or(schema.query_defaults.k, |value| value as usize);
    let from = request.from.map_or(0, |value| value as usize);
    let reach = from.saturating_add(k);
-   let depth = request.depth.map_or(DEFAULT_MIN_DEPTH.max(reach), |value| value as usize);
+   let depth = request
+      .depth
+      .map(|value| value as usize)
+      .or(schema.query_defaults.depth)
+      .unwrap_or(DEFAULT_MIN_DEPTH)
+      .max(if request.depth.is_some() { 0 } else { reach });
 
    if reach > MAX_RESULTS || depth < reach {
       return Err(invalid("from + k may not exceed 1,000, and depth must be at least from + k"));
@@ -407,7 +503,21 @@ fn list_exact_tokens(tokens: &IndexMap<String, Vec<String>>, schema: &IndexSchem
 /// and no vector, which cannot express the searcher's own spelling.
 pub fn to_exact_request(request: &NormalizedRequest) -> NormalizedRequest {
    // The exact test needs every typed token's own postings, common words included.
-   NormalizedRequest { tokens: request.exact_tokens.clone(), vector: None, common_words: CommonWords::Score, ..request.clone() }
+   NormalizedRequest {
+      tokens: request.exact_tokens.clone(),
+      vector: None,
+      vectors: Vec::new(),
+      common_words: CommonWords::Score,
+      ..request.clone()
+   }
+}
+
+/// Derive the request that plans one variant's terms in full, common words included, to
+/// count how many units hold each token.
+pub fn to_variant_request(request: &NormalizedRequest, variant: &str) -> NormalizedRequest {
+   let tokens = request.tokens.get_key_value(variant).map(|(name, list)| (name.clone(), list.clone())).into_iter().collect();
+
+   NormalizedRequest { tokens, vector: None, vectors: Vec::new(), common_words: CommonWords::Score, ..request.clone() }
 }
 
 fn resolve_phrase(request: &SearchRequest, schema: &IndexSchema) -> PhraseOptions {
@@ -415,10 +525,12 @@ fn resolve_phrase(request: &SearchRequest, schema: &IndexSchema) -> PhraseOption
    let phrase = request.phrase.clone().unwrap_or_default();
 
    PhraseOptions {
-      enabled: phrase.enabled.unwrap_or(true),
+      enabled: phrase.enabled.unwrap_or(defaults.phrase_enabled),
       window: phrase.window.map_or(defaults.rescore_window, |window| window as usize),
       weight: phrase.weight.unwrap_or(defaults.phrase_weight),
       mode: phrase.mode.unwrap_or(defaults.phrase_mode),
+      max_gap: phrase.max_gap.unwrap_or(defaults.phrase_max_gap),
+      in_order_share: phrase.in_order_share.unwrap_or(defaults.phrase_in_order_share),
    }
 }
 
@@ -427,8 +539,10 @@ fn resolve_fusion(request: &SearchRequest, schema: &IndexSchema) -> FusionOption
 
    FusionOptions {
       rrf_k: fusion.rrf_k.unwrap_or(schema.query_defaults.rrf_k),
-      lexical_weight: fusion.lexical_weight.unwrap_or(1.0),
-      vector_weight: fusion.vector_weight.unwrap_or(1.0),
+      lexical_weight: fusion.lexical_weight.unwrap_or(schema.query_defaults.lexical_weight),
+      vector_weight: fusion.vector_weight.unwrap_or(schema.query_defaults.vector_weight),
+      unknown_word: fusion.unknown_word.or_else(|| schema.query_defaults.unknown_word.clone()),
+      below_floor: fusion.below_floor.unwrap_or(schema.query_defaults.below_floor),
    }
 }
 
@@ -438,7 +552,7 @@ fn resolve_synonyms(request: &SearchRequest, schema: &IndexSchema, match_mode: M
 
    // Exact mode searches only what the searcher typed, and a zero weight adds nothing.
    SynonymOptions {
-      enabled: synonyms.enabled.unwrap_or(true) && match_mode != MatchMode::Exact && weight > 0.0,
+      enabled: synonyms.enabled.unwrap_or(schema.query_defaults.synonyms_enabled) && match_mode != MatchMode::Exact && weight > 0.0,
       weight,
       max_expansions: schema.query_defaults.max_expansions,
    }
@@ -467,7 +581,9 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
    let fields = request.fields.clone().unwrap_or(text_fields);
    let (k, from, depth) = resolve_paging(request, schema)?;
 
-   if request.tokens.is_none() && request.vector.is_none() {
+   let has_vectors = request.vectors.as_ref().is_some_and(|vectors| !vectors.is_empty());
+
+   if request.tokens.is_none() && request.vector.is_none() && !has_vectors {
       return Err(invalid("a request needs tokens, a vector, or both"));
    }
 
@@ -477,6 +593,22 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
    let exact_tokens = list_exact_tokens(&tokens, schema);
    let match_mode = resolve_match(request, schema, &exact_tokens)?;
    let vector = resolve_vector(request, schema)?;
+   let vectors = resolve_similarity_vectors(request, schema)?;
+
+   // Exact words first merges by similarity, which a rank-fused vector has no part in.
+   if vector.is_some() && match_mode == MatchMode::ExactWordsFirst {
+      return Err(invalid("match exactWordsFirst takes vectors, not vector"));
+   }
+
+   let is_known_variant =
+      |variant: &str| schema.fields.values().filter_map(FieldDefinition::as_text).any(|text| text.variants.contains_key(variant));
+
+   if let Some(unknown_word) = request.fusion.as_ref().and_then(|fusion| fusion.unknown_word.as_ref()) {
+      if !is_known_variant(&unknown_word.variant) {
+         return Err(invalid(format!("fusion.unknownWord names an unknown variant: {}", unknown_word.variant)));
+      }
+   }
+
    let filters = request.filters.iter().flatten().map(|filter| normalize_filter(filter, schema)).collect::<Result<Vec<_>>>()?;
    let defaults = &schema.query_defaults;
 
@@ -488,6 +620,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       fields,
       boosts: request.boosts.clone().unwrap_or_default(),
       vector,
+      vectors,
       filters,
       claims: request.claims.clone().unwrap_or_default(),
       phrase: resolve_phrase(request, schema),

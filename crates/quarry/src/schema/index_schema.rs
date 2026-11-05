@@ -100,6 +100,19 @@ struct VectorFieldInput {
    rescore_dims: Option<u32>,
    #[serde(default)]
    partitioning: Partitioning,
+   #[serde(default)]
+   similarity: Option<VectorSimilarity>,
+}
+
+/// How a request's `vectors` score this field unless the request says otherwise. The
+/// right numbers depend on the embedding model, which the schema knows.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VectorSimilarity {
+   pub weight: f64,
+   pub floor: f64,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub unknown_word_weight: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -111,6 +124,7 @@ pub struct VectorField {
    /// Defaults to `dims` (filled in by `parse_index_schema`).
    pub rescore_dims: u32,
    pub partitioning: Partitioning,
+   pub similarity: Option<VectorSimilarity>,
 
    /// Whether the input named `rescoreDims`. A defaulted one is added after the other
    /// keys, so it serializes last, as manifests store it.
@@ -124,6 +138,7 @@ impl From<VectorFieldInput> for VectorField {
          dims: input.dims,
          rescore_dims: input.rescore_dims.unwrap_or(0),
          partitioning: input.partitioning,
+         similarity: input.similarity,
          is_rescore_dims_given: input.rescore_dims.is_some(),
       }
    }
@@ -131,7 +146,7 @@ impl From<VectorFieldInput> for VectorField {
 
 impl Serialize for VectorField {
    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-      let mut state = serializer.serialize_struct("VectorField", 4)?;
+      let mut state = serializer.serialize_struct("VectorField", 5)?;
 
       state.serialize_field("unit", &self.unit)?;
       state.serialize_field("dims", &self.dims)?;
@@ -144,6 +159,10 @@ impl Serialize for VectorField {
 
       if !self.is_rescore_dims_given {
          state.serialize_field("rescoreDims", &self.rescore_dims)?;
+      }
+
+      if let Some(similarity) = &self.similarity {
+         state.serialize_field("similarity", similarity)?;
       }
 
       state.end()
@@ -250,6 +269,7 @@ pub enum MatchMode {
    #[default]
    Loose,
    ExactFirst,
+   ExactWordsFirst,
    Exact,
 }
 
@@ -258,6 +278,7 @@ impl MatchMode {
       match self {
          MatchMode::Loose => "loose",
          MatchMode::ExactFirst => "exactFirst",
+         MatchMode::ExactWordsFirst => "exactWordsFirst",
          MatchMode::Exact => "exact",
       }
    }
@@ -270,6 +291,34 @@ pub enum CommonWords {
    Score,
    #[default]
    Pairs,
+}
+
+/// What a query does when no document reaches a similarity floor and no word matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BelowFloor {
+   /// Return nothing.
+   #[default]
+   Drop,
+
+   /// Return the nearest documents despite their floors.
+   Nearest,
+}
+
+/// How a query with a rare word shifts weight from words to meaning.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UnknownWord {
+   /// The variant whose tokens are counted.
+   pub variant: String,
+
+   /// A token in fewer units than this, across the searched fields, is unknown.
+   pub max_units: u64,
+   pub lexical_weight: f64,
+
+   /// The rank-fused `vector` list's weight then; unchanged when omitted.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub vector_weight: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,6 +346,24 @@ pub struct QueryDefaults {
    pub common_words_share: f64,
    #[serde(default = "default_max_expansions")]
    pub max_expansions: usize,
+   #[serde(default = "default_list_weight")]
+   pub lexical_weight: f64,
+   #[serde(default = "default_list_weight")]
+   pub vector_weight: f64,
+   #[serde(default = "default_true")]
+   pub phrase_enabled: bool,
+   #[serde(default = "default_phrase_max_gap")]
+   pub phrase_max_gap: f64,
+   #[serde(default = "default_phrase_in_order_share")]
+   pub phrase_in_order_share: f64,
+   #[serde(default = "default_true")]
+   pub synonyms_enabled: bool,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub depth: Option<usize>,
+   #[serde(default)]
+   pub below_floor: BelowFloor,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub unknown_word: Option<UnknownWord>,
 }
 
 impl Default for QueryDefaults {
@@ -313,6 +380,15 @@ impl Default for QueryDefaults {
          common_words: CommonWords::default(),
          common_words_share: default_common_words_share(),
          max_expansions: default_max_expansions(),
+         lexical_weight: default_list_weight(),
+         vector_weight: default_list_weight(),
+         phrase_enabled: true,
+         phrase_max_gap: default_phrase_max_gap(),
+         phrase_in_order_share: default_phrase_in_order_share(),
+         synonyms_enabled: true,
+         depth: None,
+         below_floor: BelowFloor::default(),
+         unknown_word: None,
       }
    }
 }
@@ -592,6 +668,48 @@ fn check_field_names(schema: &IndexSchema, problems: &mut Vec<String>) {
    }
 }
 
+fn check_ranking_defaults(schema: &IndexSchema, problems: &mut Vec<String>) {
+   let defaults = &schema.query_defaults;
+
+   if defaults.lexical_weight < 0.0 || defaults.vector_weight < 0.0 {
+      problems.push("queryDefaults.lexicalWeight and vectorWeight must be at least 0".to_string());
+   }
+
+   if defaults.phrase_max_gap <= 0.0 {
+      problems.push("queryDefaults.phraseMaxGap must be greater than 0".to_string());
+   }
+
+   if !(0.0..=1.0).contains(&defaults.phrase_in_order_share) {
+      problems.push("queryDefaults.phraseInOrderShare must be from 0 to 1".to_string());
+   }
+
+   if defaults.depth.is_some_and(|depth| depth == 0 || depth > 1000) {
+      problems.push("queryDefaults.depth must be from 1 to 1000".to_string());
+   }
+
+   if let Some(unknown_word) = &defaults.unknown_word {
+      let has_variant =
+         schema.fields.values().filter_map(FieldDefinition::as_text).any(|text| text.variants.contains_key(&unknown_word.variant));
+
+      if !has_variant {
+         problems.push(format!("queryDefaults.unknownWord names an unknown variant: {}", unknown_word.variant));
+      }
+   }
+
+   for (name, field) in &schema.fields {
+      let Some(similarity) = field.as_vector().and_then(|vector| vector.similarity) else {
+         continue;
+      };
+
+      if similarity.weight < 0.0
+         || similarity.unknown_word_weight.is_some_and(|weight| weight < 0.0)
+         || !(0.0..1.0).contains(&similarity.floor)
+      {
+         problems.push(format!("vector field {name} needs similarity weights of at least 0 and a floor from 0 to below 1"));
+      }
+   }
+}
+
 fn check_exact_variants(schema: &IndexSchema, problems: &mut Vec<String>) {
    let variants: Vec<(&String, &String, &Variant)> = schema
       .fields
@@ -667,6 +785,7 @@ pub fn parse_index_schema<V: Borrow<Value>>(input: V) -> Result<IndexSchema> {
    check_field_names(&schema, &mut problems);
    check_permissions(&schema, &mut problems);
    check_exact_variants(&schema, &mut problems);
+   check_ranking_defaults(&schema, &mut problems);
 
    for tie_break in &schema.tie_break {
       require_fast_field(&schema, &tie_break.field, &["date", "number"], "tieBreak", &mut problems);
@@ -810,6 +929,22 @@ fn default_common_words_share() -> f64 {
 
 fn default_max_expansions() -> usize {
    16
+}
+
+fn default_list_weight() -> f64 {
+   1.0
+}
+
+fn default_true() -> bool {
+   true
+}
+
+fn default_phrase_max_gap() -> f64 {
+   4.0
+}
+
+fn default_phrase_in_order_share() -> f64 {
+   0.25
 }
 
 fn default_k1() -> f64 {

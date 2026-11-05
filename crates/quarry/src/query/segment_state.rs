@@ -362,10 +362,12 @@ impl SegmentState {
       }
    }
 
-   fn holds_filter_value(check: &FilterCheck, column: &FastValueColumn, ordinal: u32) -> bool {
+   /// Whether a document holds one of a keyword filter's values, or `None` if its values
+   /// cannot be read; a filter rejects such a document, whichever way it points.
+   fn holds_filter_value(check: &FilterCheck, column: &FastValueColumn, ordinal: u32) -> Option<bool> {
       let allowed = check.allowed_ids.as_ref();
 
-      column.list_keyword_ids(ordinal).map(|ids| ids.iter().any(|id| allowed.is_some_and(|allowed| allowed.contains(id)))).unwrap_or(false)
+      column.keyword_ids(ordinal).ok().map(|mut ids| ids.any(|id| allowed.is_some_and(|allowed| allowed.contains(&id))))
    }
 
    fn passes(check: &FilterCheck, ordinal: u32) -> bool {
@@ -375,8 +377,8 @@ impl SegmentState {
       };
 
       let (gt, gte, lt, lte) = match &check.filter {
-         Filter::AnyOf { .. } => return SegmentState::holds_filter_value(check, column, ordinal),
-         Filter::NoneOf { .. } => return !SegmentState::holds_filter_value(check, column, ordinal),
+         Filter::AnyOf { .. } => return SegmentState::holds_filter_value(check, column, ordinal).unwrap_or(false),
+         Filter::NoneOf { .. } => return SegmentState::holds_filter_value(check, column, ordinal) == Some(false),
          Filter::Range { gt, gte, lt, lte, .. } => (*gt, *gte, *lt, *lte),
       };
 

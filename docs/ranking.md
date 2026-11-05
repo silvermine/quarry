@@ -579,6 +579,69 @@ lexical one when the ranks are equal. A document whose chosen list gives no best
 child with c(*x*) > 0, or a vector row that belongs to the document itself) has no best
 child.
 
+## Similarity scoring
+
+Rank fusion gives a list's first document full credit, however weak its match is. A query
+with no close neighbor still has a nearest one, so a weak vector match can displace a
+strong keyword match. The request's `vectors` score by how similar a document is instead,
+and they can search several vector fields, each with its own weight and floor:
+
+```text
+similarity      for each vector field, for each document with similarity s >= floor:
+                   fused(d) += weight × (s − floor) / (1 − floor)
+```
+
+A document below every floor is not a candidate through vectors, unless the query would
+otherwise return nothing: then every floor counts as 0, because a nearest match beats an
+empty page. Bonuses from different
+fields add up, and a document's `vector` in the response is its most similar field.
+Weights and floors depend on the embedding model and the corpus, so they have no defaults.
+
+## Exact words first
+
+`exactFirst` sorts exact matches ahead of everything, so a searcher who misspells a word
+can never reach a vector match that holds what they meant, ahead of a document that holds
+the words they typed. The `match` mode `exactWordsFirst` keeps that order inside the word
+results only:
+
+```text
+word list       lists = lexical, exact, each with weight 1
+                fused(d) = reciprocal rank fusion of those lists
+                the top `phrase.window` documents gain the phrase bonus
+                order = exact matches first, then every other document, each by score
+                keep the first `depth`; documents still tied keep the index's order
+final           fused(d) = lexicalWeight / (rrfK + rank in the word list)
+                         + the bonus of each of `vectors`
+```
+
+The two inner lists have fixed weights of 1, which only set their scale against
+`phrase.weight`. The phrase bonus is applied inside the word list, so a document holding
+the query's words together moves up that list rather than earning a bonus on the final
+scale. This mode takes `vectors` and rejects `vector`.
+
+### Unknown words
+
+A query word that almost no unit holds is usually a misspelling, a name spelled another
+way, or another language. Word matching then favors documents holding only the query's
+other words, while the embedding may still recognize what was meant. With
+`fusion.unknownWord`, in any match mode, a query with such a word swaps in other weights:
+
+```text
+unknown         a token of the named variant whose units across the searched fields,
+                in all segments, number fewer than maxUnits
+weights         word lists: unknownWord.lexicalWeight
+                vector: unknownWord.vectorWeight, if given
+                each of vectors: its unknownWordWeight, if given
+```
+
+The variant is the caller's choice: a loosely analyzed variant treats a word as known when
+any of its forms is, and a strictly analyzed one does not. Common words count even when
+the query leaves them to their pairs. A variant the request sends no tokens for never
+triggers the rule. The count comes from the dictionary, so the rule adds at most
+dictionary reads the query's other planning usually shares. It counts the index as stored,
+not what the caller may see, so a word held only by documents hidden from the caller still
+counts as known.
+
 ## Exact matching
 
 ### The idea
@@ -715,23 +778,26 @@ per field       for each searched field f with v positions-enabled whose segment
                    w(f) = idf(uᵢ) + idf(uⱼ), with df from the segment's dictionary entries and
                       N the segment's units (documents or children), at least df
                    cost(f) = the least cost over d's values or children in f; ∞ if none holds both
-                   prox(f) = 1 / (1 + cost(f)) when cost(f) < 4, otherwise 0
+                   prox(f) = 1 / (1 + cost(f)) when cost(f) < phrase.maxGap,
+                             otherwise 0
 per pair        w = the largest w(f), or 0 when no field qualifies
                 prox = prox(f) of the field with the largest w(f) × prox(f) above 0 (the
                    first in request order on a tie), or 0 when there is none; the pair is in
                    order when that field's cost is 0
 shares          proximityShare = Σ w × prox / Σ w over every pair of every variant (0 if Σ w = 0)
                 inOrderShare = in-order query neighbors / query neighbors (0 if none)
-bonus(d)        phraseWeight × (0.75 × proximityShare + 0.25 × inOrderShare)
+bonus(d)        phraseWeight × ((1 − o) × proximityShare + o × inOrderShare)
+                where o = phrase.inOrderShare, 0.25 by default
 ```
 
    * **Weighted by rarity.** A pair counts in proportion to the summed inverse document
      frequency of its tokens, the same idf that [impacts](formats/lexical.md#impacts) use,
      so two rare words found together lift a document more than two common ones. The idf
      uses the candidate's own segment, not index-wide statistics.
-   * **Bounded cost.** Only co-occurrences at a cost below 4 count, so tokens a sentence
-     apart earn nothing. As with pair terms, a long query pairs only tokens at most three
-     apart, so the number of pairs grows linearly with the query's length.
+   * **Bounded cost.** Only co-occurrences at a cost below `phrase.maxGap` (4 by default)
+     count, so tokens a sentence apart earn nothing. As with pair terms, a long query
+     pairs only tokens at most three apart, so the number of pairs grows linearly with the
+     query's length.
    * **Repeated tokens.** Proximity pairs use distinct tokens, so a token repeated in the
      query forms no pair with itself.
 

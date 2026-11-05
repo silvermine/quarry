@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use base64::Engine as _;
 use serde_json::{json, Value};
 
 use quarry::engine::{Engine, EngineOptions};
+use quarry::producer::format::encode_vector_value as encode;
 use quarry::producer::producer::Producer;
 use quarry::query::request::SearchRequest;
 use quarry::schema::index_schema::parse_index_schema;
@@ -46,12 +46,6 @@ fn get_axis_vector(axes: &[usize]) -> Vec<f32> {
    values
 }
 
-fn encode(values: &[f32]) -> String {
-   let bytes: Vec<u8> = values.iter().flat_map(|value| value.to_le_bytes()).collect();
-
-   base64::engine::general_purpose::STANDARD.encode(bytes)
-}
-
 fn make_document(id: &str, title: &str, tags: &[&str], title_axes: &[usize], content_axes: &[usize]) -> Value {
    let tokens: Vec<String> = title.split(' ').map(str::to_string).collect();
 
@@ -64,10 +58,14 @@ fn make_document(id: &str, title: &str, tags: &[&str], title_axes: &[usize], con
 }
 
 async fn build_engine(documents: &[Value]) -> Engine {
+   build_engine_with(get_schema(), documents).await
+}
+
+async fn build_engine_with(schema: Value, documents: &[Value]) -> Engine {
    let durable: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
    let serving: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
    let producer = Producer::new(durable.clone());
-   let schema = parse_index_schema(get_schema()).unwrap();
+   let schema = parse_index_schema(schema).unwrap();
    let mut transaction = producer.begin_replace("test", Some(schema), Some(1)).await.unwrap();
 
    for document in documents {
@@ -81,9 +79,7 @@ async fn build_engine(documents: &[Value]) -> Engine {
    engine
 }
 
-async fn list_ids(engine: &Engine, request: Value) -> Vec<String> {
-   let mut request = request;
-
+async fn list_ids(engine: &Engine, mut request: Value) -> Vec<String> {
    request["index"] = json!("test");
 
    let parsed: SearchRequest = serde_json::from_value(request).unwrap();
@@ -116,4 +112,263 @@ async fn a_keyword_filter_takes_one_of_any_of_and_none_of() {
    let parsed: SearchRequest = serde_json::from_value(both).unwrap();
 
    assert!(engine.search(parsed).await.is_err());
+}
+
+fn make_similarity(field: &str, axes: &[usize], weight: f64, floor: f64) -> Value {
+   json!({ "field": field, "f32": encode(&get_axis_vector(axes)), "weight": weight, "floor": floor })
+}
+
+#[tokio::test]
+async fn similarity_vectors_add_a_bonus_above_each_floor() {
+   let engine = build_engine(&[
+      make_document("title-match", "alpha", &[], &[0], &[9]),
+      make_document("content-match", "beta", &[], &[9], &[1]),
+      make_document("both-weak", "gamma", &[], &[0, 2], &[1, 2]),
+      make_document("below-floor", "delta", &[], &[0, 3, 4, 5], &[1, 3, 4, 5]),
+   ])
+   .await;
+
+   let ids = list_ids(
+      &engine,
+      json!({ "vectors": [ make_similarity("titleVector", &[0], 1.0, 0.6), make_similarity("contentVector", &[1], 0.5, 0.6) ] }),
+   )
+   .await;
+
+   // Title similarity 1 earns 1; content similarity 1 earns 0.5; about 0.71 on both earns
+   // about 0.27 + 0.14; 0.5 on both is below the floors and is not a candidate.
+   assert_eq!(ids, vec!["title-match", "content-match", "both-weak"]);
+}
+
+#[tokio::test]
+async fn a_request_takes_vector_or_vectors_and_each_field_once() {
+   let engine = build_engine(&[make_document("a", "harbor", &[], &[0], &[0])]).await;
+   let f32_value = encode(&get_axis_vector(&[0]));
+
+   for body in [
+      json!({ "index": "test", "vector": { "field": "titleVector", "f32": f32_value }, "vectors": [ make_similarity("titleVector", &[0], 1.0, 0.5) ] }),
+      json!({ "index": "test", "vectors": [ make_similarity("titleVector", &[0], 1.0, 0.5), make_similarity("titleVector", &[0], 1.0, 0.5) ] }),
+      json!({ "index": "test", "vectors": [ make_similarity("titleVector", &[0], 1.0, 1.0) ] }),
+   ] {
+      assert!(engine.search(serde_json::from_value(body).unwrap()).await.is_err());
+   }
+}
+
+fn get_words_documents() -> Vec<Value> {
+   vec![
+      make_document("all-words", "harbor bridge", &[], &[7], &[7]),
+      make_document("some-words", "harbor harbor harbor", &[], &[7], &[7]),
+      make_document("meaning", "causeway", &[], &[0], &[7]),
+   ]
+}
+
+#[tokio::test]
+async fn exact_words_first_orders_only_the_word_list() {
+   let engine = build_engine(&get_words_documents()).await;
+   let tokens = json!({ "exact": [ "harbor", "bridge" ] });
+   let vectors = json!([make_similarity("titleVector", &[0], 1.0, 0.5)]);
+
+   let first = list_ids(&engine, json!({ "tokens": tokens, "match": "exactFirst", "vectors": vectors })).await;
+
+   assert_eq!(first[0], "all-words");
+
+   // A document that holds every word still leads the word list, but a strong meaning
+   // match can pass it.
+   let words_first = list_ids(&engine, json!({ "tokens": tokens, "match": "exactWordsFirst", "vectors": vectors })).await;
+
+   assert_eq!(words_first, vec!["meaning", "all-words", "some-words"]);
+
+   let words_only = list_ids(&engine, json!({ "tokens": tokens, "match": "exactWordsFirst" })).await;
+
+   assert_eq!(words_only, vec!["all-words", "some-words"]);
+}
+
+#[tokio::test]
+async fn an_unknown_word_shifts_weight_from_words_to_meaning() {
+   let engine =
+      build_engine(&[make_document("word", "harbor", &[], &[7], &[7]), make_document("meaning", "causeway", &[], &[0, 1], &[7])]).await;
+   let vector =
+      json!({ "field": "titleVector", "f32": encode(&get_axis_vector(&[0])), "weight": 0.001, "floor": 0.5, "unknownWordWeight": 1.0 });
+
+   let known = list_ids(
+      &engine,
+      json!({
+         "tokens": { "exact": [ "harbor" ] }, "match": "exactWordsFirst", "vectors": [ vector ],
+         "fusion": { "unknownWord": { "variant": "exact", "maxUnits": 1, "lexicalWeight": 0.1 } },
+      }),
+   )
+   .await;
+
+   assert_eq!(known, vec!["word", "meaning"]);
+
+   let unknown = list_ids(
+      &engine,
+      json!({
+         "tokens": { "exact": [ "harbor", "zzyzx" ] }, "match": "exactWordsFirst", "vectors": [ vector ],
+         "fusion": { "unknownWord": { "variant": "exact", "maxUnits": 1, "lexicalWeight": 0.1 } },
+      }),
+   )
+   .await;
+
+   assert_eq!(unknown, vec!["meaning", "word"]);
+}
+
+#[tokio::test]
+async fn nearest_matches_fill_a_page_nothing_else_would() {
+   let engine = build_engine(&[
+      make_document("nearer", "alpha", &[], &[0, 1, 2, 3], &[9]),
+      make_document("farther", "beta", &[], &[1, 2, 3, 4], &[9]),
+   ])
+   .await;
+
+   let ids =
+      list_ids(&engine, json!({ "tokens": { "exact": [ "zzyzx" ] }, "vectors": [ make_similarity("titleVector", &[0], 1.0, 0.9) ], "fusion": { "belowFloor": "nearest" } })).await;
+
+   assert_eq!(ids[0], "nearer");
+}
+
+#[tokio::test]
+async fn an_unknown_word_works_in_any_match_mode() {
+   let engine =
+      build_engine(&[make_document("word", "harbor", &[], &[7], &[7]), make_document("meaning", "causeway", &[], &[0, 1], &[7])]).await;
+   let vector =
+      json!({ "field": "titleVector", "f32": encode(&get_axis_vector(&[0])), "weight": 0.001, "floor": 0.5, "unknownWordWeight": 1.0 });
+
+   let ids = list_ids(
+      &engine,
+      json!({
+         "tokens": { "exact": [ "harbor", "zzyzx" ] }, "vectors": [ vector ],
+         "fusion": { "unknownWord": { "variant": "exact", "maxUnits": 1, "lexicalWeight": 0.1 } },
+      }),
+   )
+   .await;
+
+   assert_eq!(ids, vec!["meaning", "word"]);
+}
+
+#[tokio::test]
+async fn a_common_word_is_not_unknown_when_left_to_its_pairs() {
+   let engine = build_engine(&[
+      make_document("word", "the harbor", &[], &[7], &[7]),
+      make_document("other", "the causeway", &[], &[7], &[7]),
+      make_document("meaning", "bridge", &[], &[0], &[7]),
+   ])
+   .await;
+   let vector =
+      json!({ "field": "titleVector", "f32": encode(&get_axis_vector(&[0])), "weight": 0.001, "floor": 0.5, "unknownWordWeight": 1.0 });
+
+   let ids = list_ids(
+      &engine,
+      json!({
+         "tokens": { "exact": [ "the", "harbor" ] }, "vectors": [ vector ], "commonWords": "pairs",
+         "fusion": { "unknownWord": { "variant": "exact", "maxUnits": 1, "lexicalWeight": 0.1 } },
+      }),
+   )
+   .await;
+
+   assert_eq!(ids[0], "word");
+}
+
+#[tokio::test]
+async fn unknown_word_names_a_real_variant() {
+   let engine = build_engine(&[make_document("a", "harbor", &[], &[0], &[0])]).await;
+   let body = json!({ "index": "test", "tokens": { "exact": [ "harbor" ] }, "fusion": { "unknownWord": { "variant": "nope", "maxUnits": 1, "lexicalWeight": 0.1 } } });
+
+   assert!(engine.search(serde_json::from_value(body).unwrap()).await.is_err());
+}
+
+#[tokio::test]
+async fn below_floor_chooses_between_nothing_and_the_nearest() {
+   let engine = build_engine(&[
+      make_document("nearer", "alpha", &[], &[0, 1, 2, 3], &[9]),
+      make_document("farther", "beta", &[], &[1, 2, 3, 4], &[9]),
+   ])
+   .await;
+   let vectors = json!([make_similarity("titleVector", &[0], 1.0, 0.9)]);
+   let tokens = json!({ "exact": [ "zzyzx" ] });
+
+   assert!(list_ids(&engine, json!({ "tokens": tokens, "vectors": vectors })).await.is_empty());
+
+   let request: SearchRequest =
+      serde_json::from_value(json!({ "index": "test", "tokens": tokens, "vectors": vectors, "fusion": { "belowFloor": "nearest" } }))
+         .unwrap();
+   let response = engine.search(request).await.unwrap();
+
+   assert_eq!(response.hits[0].id, "nearer");
+   assert!(response.below_floor);
+   assert_eq!(serde_json::to_value(&response).unwrap()["belowFloor"], json!(true));
+}
+
+#[tokio::test]
+async fn query_defaults_and_vector_similarity_come_from_the_schema() {
+   let mut schema = get_schema();
+
+   schema["fields"]["titleVector"]["similarity"] = json!({ "weight": 1.0, "floor": 0.5 });
+   schema["queryDefaults"] = json!({ "match": "exactWordsFirst", "lexicalWeight": 0.1 });
+
+   let engine =
+      build_engine_with(schema, &[make_document("word", "harbor", &[], &[7], &[7]), make_document("meaning", "causeway", &[], &[0], &[7])])
+         .await;
+   let vector = json!({ "field": "titleVector", "f32": encode(&get_axis_vector(&[0])) });
+
+   // The schema's numbers rank meaning first; a request's own numbers override them.
+   let from_schema = list_ids(&engine, json!({ "tokens": { "exact": [ "harbor" ] }, "vectors": [ vector ] })).await;
+
+   assert_eq!(from_schema, vec!["meaning", "word"]);
+
+   let overridden = list_ids(
+      &engine,
+      json!({ "tokens": { "exact": [ "harbor" ] }, "vectors": [ { "field": "titleVector", "f32": encode(&get_axis_vector(&[0])), "weight": 0.001 } ] }),
+   )
+   .await;
+
+   assert_eq!(overridden, vec!["word", "meaning"]);
+}
+
+#[tokio::test]
+async fn a_schema_rejects_bad_ranking_defaults() {
+   for (path, value) in [
+      ("depth", json!(0)),
+      ("phraseMaxGap", json!(0.0)),
+      ("phraseInOrderShare", json!(2.0)),
+      ("lexicalWeight", json!(-1.0)),
+      ("unknownWord", json!({ "variant": "nope", "maxUnits": 1, "lexicalWeight": 0.1 })),
+   ] {
+      let mut schema = get_schema();
+
+      schema["queryDefaults"] = json!({ path: value });
+      assert!(parse_index_schema(schema).is_err(), "{path}");
+   }
+}
+
+#[tokio::test]
+async fn a_vector_needs_a_weight_and_floor_from_somewhere() {
+   let engine = build_engine(&[make_document("a", "harbor", &[], &[0], &[0])]).await;
+   let body = json!({ "index": "test", "vectors": [ { "field": "titleVector", "f32": encode(&get_axis_vector(&[0])) } ] });
+
+   assert!(engine.search(serde_json::from_value(body).unwrap()).await.is_err());
+}
+
+#[tokio::test]
+async fn phrase_max_gap_decides_which_co_occurrences_earn_a_bonus() {
+   let documents = [
+      make_document("first-apart", "red a b c blue", &[], &[7], &[7]),
+      make_document("second-apart", "blue z y x w v u t s r red", &[], &[7], &[7]),
+   ];
+   let engine = build_engine(&documents).await;
+   let tokens = json!({ "exact": [ "red", "blue" ] });
+   let score = |request: Value| {
+      let engine = &engine;
+
+      async move {
+         let mut request = request;
+
+         request["index"] = json!("test");
+         engine.search(serde_json::from_value(request).unwrap()).await.unwrap().hits[0].score
+      }
+   };
+
+   let tight = score(json!({ "tokens": tokens, "phrase": { "maxGap": 1.0, "inOrderShare": 0.0 } })).await;
+   let wide = score(json!({ "tokens": tokens, "phrase": { "maxGap": 100.0, "inOrderShare": 0.0 } })).await;
+
+   assert!(wide > tight, "{wide} > {tight}");
 }

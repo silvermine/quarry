@@ -66,14 +66,8 @@ struct TokenRead {
    positions: PositionsByUnit,
 }
 
-/// In proximity mode, a pair whose cheapest co-occurrence costs this much scores 0.
-const MAX_PROXIMITY_COST: f64 = 4.0;
-
 /// In proximity mode, queries with more distinct tokens pair only nearby ones.
 const MAX_ALL_PAIRS_TOKENS: usize = 8;
-
-/// In proximity mode, the share of the bonus that rewards exact in-order adjacency.
-const IN_ORDER_SHARE: f64 = 0.25;
 
 /// Position groups or posting blocks of one list separated by at most this many bytes
 /// share one read.
@@ -301,7 +295,7 @@ struct PairScore {
 
 /// Compute a candidate's proximity bonus (proximity mode): each pair of query tokens
 /// scores 1/(1 + cost) for its cheapest co-occurrence in either order, below
-/// MAX_PROXIMITY_COST, weighted by the pair's summed IDF; IN_ORDER_SHARE of the bonus
+/// `phrase.maxGap`, weighted by the pair's summed IDF; `phrase.inOrderShare` of the bonus
 /// instead rewards query neighbors that appear as exact in-order neighbors.
 ///
 /// Returns the bonus to add to the fused score.
@@ -387,7 +381,7 @@ pub async fn get_proximity_bonus(
             let cost = get_best_unit_cost(first, second);
             let weight =
                get_idf(first_read.entry.document_frequency as f64, units) + get_idf(second_read.entry.document_frequency as f64, units);
-            let proximity = if cost < MAX_PROXIMITY_COST { 1.0 / (1.0 + cost) } else { 0.0 };
+            let proximity = if cost < request.phrase.max_gap { 1.0 / (1.0 + cost) } else { 0.0 };
 
             if weight * proximity > best.weight * best.proximity {
                best = PairScore { weight, proximity, is_in_order: cost == 0.0 && has_adjacent_positions(first, second) };
@@ -407,7 +401,7 @@ pub async fn get_proximity_bonus(
    let proximity_share = if total_weight > 0.0 { proximity / total_weight } else { 0.0 };
    let order_share = if query_adjacent > 0 { in_order as f64 / query_adjacent as f64 } else { 0.0 };
 
-   Ok(request.phrase.weight * (((1.0 - IN_ORDER_SHARE) * proximity_share) + (IN_ORDER_SHARE * order_share)))
+   Ok(request.phrase.weight * (((1.0 - request.phrase.in_order_share) * proximity_share) + (request.phrase.in_order_share * order_share)))
 }
 
 /// Read, in as few requests as possible, every posting block and position group a

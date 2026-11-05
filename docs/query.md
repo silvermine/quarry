@@ -532,24 +532,29 @@ into a vector first ([Producers](producers.md)).
 | `fields` | The text fields to search | Every `text` field in the schema |
 | `boosts` | Weights keyed by field variant (`{field}.{variant}`); a boost replaces that variant's schema weight for this query | The schema's weights |
 | `vector` | `field`, a vector field in the schema, and `f32`, base64 of exactly that field's `dims` little-endian float32 values | No vector retrieval |
+| `vectors` | Vector fields scored by similarity instead of rank, each with `field`, `f32`, `weight`, `floor`, and optionally `unknownWordWeight` ([Ranking](ranking.md#similarity-scoring)). A request takes `vector` or `vectors`, not both | None |
 | `filters` | Conditions every returned document must meet, combined with AND | None |
 | `claims` | The caller's permission claims ([Permissions](formats/permissions.md)) | None |
-| `phrase.enabled` | Whether to run the phrase rescore | `true` |
+| `phrase.enabled` | Whether to run the phrase rescore | `queryDefaults.phraseEnabled`, `true` by default |
 | `phrase.window` | How many top fused candidates the phrase rescore examines | `queryDefaults.rescoreWindow` |
 | `phrase.weight` | The largest phrase bonus: in `adjacent` mode, the bonus for a document in which every adjacent query pair occurs as a phrase | `queryDefaults.phraseWeight` |
 | `phrase.mode` | `adjacent` rewards query neighbors that appear as neighbors in the typed order; `proximity` rewards every pair of query tokens by how close together it appears, in either order ([Ranking](ranking.md#phrase-rescore)) | `queryDefaults.phraseMode` |
-| `synonyms.enabled` | Whether the epoch's [synonym set](synonyms.md) adds alternatives for the request's tokens | `true` |
+| `phrase.maxGap` | In `proximity` mode, the co-occurrence cost at which a pair of tokens stops earning a bonus; greater than 0 ([Ranking](ranking.md#proximity-mode)) | `queryDefaults.phraseMaxGap` |
+| `phrase.inOrderShare` | In `proximity` mode, the share of the bonus that rewards exact in-order neighbors, from 0 to 1 | `queryDefaults.phraseInOrderShare` |
+| `synonyms.enabled` | Whether the epoch's [synonym set](synonyms.md) adds alternatives for the request's tokens | `queryDefaults.synonymsEnabled`, `true` by default |
 | `synonyms.weight` | The multiplier on a synonym term's weight, from 0 to 1 ([Synonyms](synonyms.md#scoring)) | `queryDefaults.synonymWeight` |
 | `commonWords` | `score` scores every term; `pairs` leaves the most common words that the query's pair terms cover to those pairs ([Ranking](ranking.md#leaving-common-words-to-their-pairs)) | `queryDefaults.commonWords` |
 | `commonWordsShare` | In `pairs` mode, the share of a segment's units above which a covered word is left out, from 0 to 1 | `queryDefaults.commonWordsShare` |
-| `match` | `loose` ranks by score alone; `exactFirst` puts documents holding every typed word, in an `exact` variant, ahead of the rest; `exact` searches only `exact` variants, ignoring the vector ([Ranking](ranking.md#exact-matching)) | `queryDefaults.match` |
+| `match` | `loose` ranks by score alone; `exactFirst` puts documents holding every typed word, in an `exact` variant, ahead of the rest; `exactWordsFirst` applies the same order inside the word list only, then merges ([Ranking](ranking.md#exact-words-first)); `exact` searches only `exact` variants, ignoring the vector ([Ranking](ranking.md#exact-matching)) | `queryDefaults.match` |
 | `fusion.rrfK` | The reciprocal rank fusion constant | `queryDefaults.rrfK` |
-| `fusion.lexicalWeight`, `fusion.vectorWeight` | Per-list multipliers in fusion | 1.0 each |
+| `fusion.lexicalWeight`, `fusion.vectorWeight` | Per-list multipliers in fusion | `queryDefaults.lexicalWeight` and `vectorWeight`, 1.0 each by default |
+| `fusion.unknownWord` | What to do when a query word is rare: `variant`, the variant whose tokens are counted; `maxUnits`, the unit count below which a word is unknown; `lexicalWeight`, the word lists' weight then; and optionally `vectorWeight`, the `vector` list's weight then ([Ranking](ranking.md#unknown-words)) | `queryDefaults.unknownWord`, or none |
+| `fusion.belowFloor` | `drop` returns nothing when no word matched and no document reaches a similarity floor; `nearest` returns the nearest documents despite their floors ([Ranking](ranking.md#similarity-scoring)) | `queryDefaults.belowFloor`, `drop` by default |
 | `vectorScanTarget` | The minimum number of vector rows to scan, the recall and latency dial | `queryDefaults.vectorScanTarget` |
 | `pins` | Curated documents to place at fixed ranks: `id` and 1-based `rank` | None |
 | `k` | Hits to return | `queryDefaults.k` |
 | `from` | Hits to skip, for paging | 0 |
-| `depth` | How many documents each retrieval list keeps; see [depth](#depth) | max(100, `from` + `k`) |
+| `depth` | How many documents each retrieval list keeps; see [depth](#depth) | `queryDefaults.depth`, or at least `from` + `k`, or max(100, `from` + `k`) when neither is set |
 
 Every omitted knob takes its value from the schema's `queryDefaults`
 ([Schema](schema.md)). The stock defaults are `k` 10, `rescoreWindow` 100, `rrfK` 60,
@@ -561,8 +566,8 @@ engine never clamps or ignores an out-of-range value.
    * `k` is an integer of at least 1, `from` an integer of at least 0, and `from + k` may
      not exceed 1,000.
    * `depth` is an integer of at least `from + k` and at most 1,000.
-   * A request needs `tokens`, `vector`, or both. With only one, the other list is empty
-     and fusion ranks by that list alone.
+   * A request needs `tokens`, `vector`, `vectors`, or a combination. With only one, the
+     other list is empty and fusion ranks by that list alone.
    * Every field in `fields`, `boosts`, `vector`, and `filters` must exist in the schema
      with a suitable kind; a vector's length must match the field's `dims`. Every field in
      `filters` must be declared `fast: true`.
@@ -571,17 +576,21 @@ engine never clamps or ignores an out-of-range value.
      least 0. `phrase.window` is an integer from 1 to 1,000. `phrase.mode` is `adjacent`
      or `proximity`. `vectorScanTarget` is an integer of at least 0. Every component of
      the query vector is finite (not NaN or ±∞).
-   * **Exact modes.** A `match` of `exactFirst` or `exact` needs tokens for at least one
-     variant the schema declares `exact`.
+   * **Similarity vectors.** Each field appears at most once. A vector needs a `weight`
+     and a `floor`, from the request or from its field's `similarity` in the schema.
+     `weight` and `unknownWordWeight` are at least 0, and `floor` is from 0 to below 1. A
+     `fusion.unknownWord` names a variant the schema has, and its weights are at least 0.
+   * **Exact modes.** A `match` of `exactFirst`, `exactWordsFirst`, or `exact` needs
+     tokens for at least one variant the schema declares `exact`.
    * Within one variant, the scoring plan uses each distinct token once; repeated tokens
      still count in the `adjacent` phrase check, which uses the token sequence as given.
      Pair terms and the `proximity` phrase check use distinct tokens.
    * **Filters.** A `keyword` field takes one of `anyOf` and `noneOf`, each an array of
      strings. With `anyOf`, a document passes when any of its values is in the array; with
-     `noneOf`, when none is, so a document with no value passes. A `date` or `number` field
-     takes any of `gt`, `gte`, `lt`, and `lte`; dates are ISO 8601 as in upsert operations
-     ([Producers](producers.md)). A document with no value fails an `anyOf` or range
-     filter.
+     `noneOf`, when none is, so a document with no value passes. A `date` or `number`
+     field takes any of `gt`, `gte`, `lt`, and `lte`; dates are ISO 8601 as in upsert
+     operations ([Producers](producers.md)). A document with no value fails an `anyOf` or
+     range filter.
    * **Claims are trusted input.** The API layer derives them from the caller's verified
      credentials, never from request parameters an end user controls. A claim has a
      `type`, a `value`, and `attributes` mapping attribute names to strings
@@ -642,8 +651,9 @@ The values above are illustrative.
 | `hits[].bestChild` | The child that best matched (`key` and `anchor` from the document store), for deep-linking; omitted when the match was on the document itself |
 | `hits[].stored` | The schema's `stored` fields from the document store |
 | `candidates` | Distinct eligible documents across both retrieval lists before paging |
-| `reads` | Storage requests, bytes, and cache hits for this query; the query record has the per-round breakdown. `localRequests` and `localBytes` count the reads a [local replica](#the-local-replica) answered, which `requests` and `bytes` leave out |
-| `timingsMs` | Wall time in total and per phase |
+| `belowFloor` | Present and `true` when `fusion.belowFloor` is `nearest` and the hits came from below the similarity floors |
+| `reads` | Storage requests and bytes for this query. `localRequests` and `localBytes` count the reads a [local replica](#the-local-replica) answered, which `requests` and `bytes` leave out. **Planned, not built:** `reads.cacheHits`, and a [query record](observability.md#query-records) with the per-round breakdown |
+| `timingsMs` | **Planned, not built:** wall time in total and per phase. The response has no timings today; the Lambda query host adds its own [`ms` and `cpuMs`](run-modes.md#the-query-host) |
 
 Because ranks are absolute, a caller that searches several indexes can merge their results
 by rank. A pinned document's `score` is its organic score, or 0 if it was not among the

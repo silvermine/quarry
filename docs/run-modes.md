@@ -161,6 +161,170 @@ it runs a replace's rebuild or a transaction over the caps, in the `parallel`
 [rebuild mode](builder.md#rebuild-modes) when the builder's mode is `single`. It can
 therefore merge an index of any size, and gets no back pressure.
 
+## The command-line tool
+
+The `quarry` command, from the `quarry-cli` crate, is the local host. It prints each
+result as JSON on standard output, and errors on standard error with a failing exit code.
+A request, a claims list, or a stored task given as an argument is JSON inline, `@path` to
+read a file, or `-` to read standard input.
+
+### Options of every command
+
+| Option | Environment variable | Default | Meaning |
+| --- | --- | --- | --- |
+| `--data <dir>` | `QUARRY_DATA` | `./quarry-data` | The local directory that holds `durable/` and `serving/` |
+| `--durable-bucket <name>` | `QUARRY_DURABLE_BUCKET` | None | Use this S3 bucket as the durable tier instead of `--data`. Give it and `--serving-bucket` together or not at all |
+| `--serving-bucket <name>` | `QUARRY_SERVING_BUCKET` | None | Use this S3 bucket as the serving tier instead of `--data` |
+| `--allow-bucket <name>` | `QUARRY_ALLOWED_BUCKETS` | None | A bucket the command may use ([the safety allow list](#the-safety-allow-list)). Repeat the option or separate names with commas |
+| `--rebuild-mode <mode>` | None | `single` | How a replace's rebuild runs: `single`, `serial`, or `parallel` ([rebuild modes](builder.md#rebuild-modes)) |
+| `--rebuild-budget <seconds>` | None | 600 | How long a serial rebuild runs per invocation |
+| `--max-segment-units <n>` | None | The builder's own | Units (documents plus children) per base segment |
+| `--rebuild-workers <n>` | None | None | With `--rebuild-mode parallel`, run stored rebuild tasks in this many child processes |
+
+### Commands
+
+| Command | What it does | Prints |
+| --- | --- | --- |
+| `quarry build <index>` | Builds one index until nothing is due | Its build records |
+| `quarry build --watch [--sweep <seconds>] [--poll <seconds>]` | Runs the file-system watcher, or against S3 the poller, and builds every index woken, until stopped. `--sweep` sets the seconds between sweeps that wake every index (default 600), and `--poll` the seconds between polls of S3 (default 5). `--watch` cannot be combined with an index | Each build's records |
+| `quarry query <request>` | Runs one search; the request names its index | The response |
+| `quarry get <index> <id>… [--epoch <n>] [--claims <claims>]` | Reads documents by ID, from epoch `<n>` instead of the newest, as a caller with these claims | The documents and versions |
+| `quarry gc <index>` | Collects one index's garbage, and sweeps the serving tier | A collection record |
+| `quarry rollback <index> <epoch>` | Restores an epoch in the retention set as the next epoch | A build record |
+| `quarry load <index> <file>… --schema <path> [--replace-version <n>] [--compress-parts]` | Commits the upserts in JSON Lines files as one replace, to load a test corpus | `{ index, commit, upserts }` |
+| `quarry write <index> [<file>…] [--delete-where <filter>]… [--delete-version <n>] [--compress-parts]` | Commits the upserts in JSON Lines files as one transaction against the live schema, after optional filter deletes | `{ index, commit, upserts, filterDeletes }` |
+
+A hidden command, `quarry rebuild-task <task>`, runs one stored rebuild task.
+`--rebuild-workers` starts these as its child processes.
+
+### Loading and writing documents
+
+`quarry load` and `quarry write` go through the [producer
+API](producers.md#the-producer-api), so they validate each line as they add it and commit
+like any producer. Neither runs a build. Each line of a file is one upsert in the [part
+format](producers.md#operations), with these allowances: `op` may be left out, but any
+value other than `upsert` is refused, so a file cannot carry deletes; `version` may be
+left out, which means the transaction's begin time; and blank lines are skipped.
+
+   * **`--schema <path>`** (`load` only, required) is a file holding the index schema, or
+     a JSON object without `fields` whose `schema` key holds it.
+   * **`--replace-version <n>`** (`load` only) removes documents the load does not carry
+     whose versions are below `<n>`. It is required when the files' upserts carry their
+     own versions ([replace](producers.md#replace)).
+   * **`--delete-where <filter>`** (`write` only) deletes every document whose keyword
+     field holds one of the values, written `field=value[,value...]`. Give it more than
+     once to combine filters with AND. `filterDeletes` in the output counts these filters.
+   * **`--delete-version <n>`** (`write` only) is the filter deletes' version. It is
+     required when the files' upserts carry their own versions.
+   * **`--compress-parts`** compresses each part with gzip before uploading it, for a slow
+     link to storage ([parts](producers.md#parts)).
+
+## Lambda hosts
+
+The `quarry-lambda` crate builds one `bootstrap` binary for three function hosts.
+`QUARRY_HOST` selects the host, and any value other than these stops the function at
+startup:
+
+| `QUARRY_HOST` | Host | Does |
+| --- | --- | --- |
+| `query`, or unset | [Query host](#the-query-host) | Answers one search or one get by ID per invocation |
+| `build` | [Build host](#the-build-host) | Builds the indexes its event names, and fans a stored-task job's tasks out to the task function |
+| `task` | [Task host](#the-task-host) | Runs one stored rebuild or merge task |
+
+### Environment variables
+
+A number that does not parse counts as unset. Every host needs both buckets.
+
+| Variable | Used by | Default | Meaning |
+| --- | --- | --- | --- |
+| `DURABLE_BUCKET` | Every host | Required | The durable tier's bucket |
+| `SERVING_BUCKET` | Every host | Required | The serving tier's bucket. The query host reads it through the S3 Express One Zone adapter, and the other hosts through the S3 adapter |
+| `THREADS` | Every host | 1 | Runtime worker threads. 1 runs a single-threaded runtime |
+| `MAX_SOCKETS` | Query | 64 | Serving-tier reads in flight at once |
+| `CACHE_MB` | Query | The engine's default | The in-memory block cache's size, in MiB ([the caches](query.md#the-caches)) |
+| `WARM_SERVING` | Query | On | Opens the serving tier's connection and session as an engine starts, while a cold query lists the log. Only `false` turns it off |
+| `DISK_CACHE_MB` | Query | Off | The [disk cache](query.md#the-disk-cache)'s size in MiB, kept under `/tmp` |
+| `REPLICA_MB` | Query | Off | The [local replica](query.md#the-local-replica)'s size in MiB, kept under `/tmp` |
+| `REPLICA_STREAMS` | Query | 1 | Ranged reads in flight while copying to the replica |
+| `REPLICA_MIN_QUERIES` | Query | 4 | With `HOT_INDEXES`, the decayed query count an index needs before the replica copies its objects |
+| `HOT_INDEXES` | Query | Off | How many indexes' data should stay in memory; setting it turns on query counts per index ([sharing one worker](query.md#sharing-one-worker-across-many-indexes)) |
+| `WARM_INDEXES` | Query | None | Comma-separated indexes to copy to the replica as an environment starts, most wanted first; needs `REPLICA_MB` ([warming a new worker](query.md#warming-a-new-worker)) |
+| `WARM_AFTER_MS` | Query | 5000 | How long after each response background copies may run; 0 turns this off |
+| `TASK_FUNCTION` | Build | None | The function that runs stored tasks. A build that reaches a stage of stored tasks fails without it |
+
+Function failures carry an error type. Every host reports `QuarryError`, and the build
+host also reports [`QuarryYield`](#the-build-host).
+
+### The query host
+
+The event is a search or a get by ID, each with an optional `mode`:
+
+```json
+{ "request": { "index": "articles", "tokens": { "exact": [ "solar" ] } }, "mode": "warm" }
+```
+
+```json
+{ "get": { "index": "articles", "ids": [ "doc-48112" ], "epoch": 42, "claims": [] }, "mode": "warm" }
+```
+
+`request` is a [search request](query.md#request). In `get`, `epoch` and `claims` are
+optional. An event with both is a get, and one with neither fails. `mode` picks what the
+call reuses, and a deployment's own queries usually want `warm`:
+
+| `mode` | What the call uses |
+| --- | --- |
+| `cold` (the default, and any unknown value) | A new engine, new S3 clients, and a new serving store, so nothing is cached, no connection is open, and neither the disk cache nor the replica is used |
+| `coldcache` | A new engine over this environment's S3 client and serving store, so the engine's caches are empty but connections are open, and the disk cache and the replica apply if configured |
+| `warm` | This environment's engine. The first such call also starts the `WARM_INDEXES` copies |
+
+The answer holds the fields below, plus the result. A search's result is the
+[response](query.md#response)'s `epoch`, `reads`, `candidates`, `hits`, and `belowFloor`
+when set, without `index` or `depth`. A get's result is the [get
+response](query.md#get-by-id).
+
+| Field | Meaning |
+| --- | --- |
+| `ms` | Wall time inside the function for this call, in milliseconds |
+| `cpuMs` | Processor time the process used during this call, in milliseconds |
+| `isNewEnvironment` | Whether this is the execution environment's first invocation |
+| `environment` | A name for this execution environment, so a caller can tell environments apart |
+| `sinceLoadMs` | Milliseconds from when the binary loaded to when this call started |
+| `replica` | `{ readyObjects, readyBytes, pendingObjects }`; present once the environment has made its replica, which takes `REPLICA_MB` and a `warm` or `coldcache` call |
+| `diskCache` | `{ objects, bytes }`; present once the environment has made its disk cache, which takes `DISK_CACHE_MB` and a `warm` or `coldcache` call |
+
+When `WARM_AFTER_MS` is above 0, the host registers an extension in its own process that
+keeps each invocation open after the handler returns, while copies remain ([warming a new
+worker](query.md#warming-a-new-worker)).
+
+### The build host
+
+The build host always uses the `parallel` [rebuild mode](builder.md#rebuild-modes), and
+runs merges as stored tasks, since either can outlast one invocation. The event says what
+to build:
+
+| Event | What the host does | Returns |
+| --- | --- | --- |
+| `{ "rollback": { "index": "articles", "epoch": 41 } }` | Commits a [rollback](builder.md#rollback) | One build record |
+| `{ "index": "articles" }` | Builds that index until nothing is due | An array of build records |
+| An S3 event notification, `{ "Records": [ … ] }` | Builds each index named by a `changes/{indexId}/commits/…` key, and ignores other keys | An array of build records |
+| Anything else, such as a scheduled sweep | Builds every index with a folder under `changes/` | An array of build records |
+
+Apart from a rollback, the host also writes its build records to its log. For each task of
+a stage, it invokes `TASK_FUNCTION` once, and it waits for them all.
+
+**`QuarryYield`.** Before a stage or a commit it might not finish in the time left, the
+host fails the invocation with the error type `QuarryYield` instead of `QuarryError`,
+after logging the records it has so far. This is not a failure. Whatever runs the
+function, such as a workflow, should run it again with a full invocation: stored task
+outputs carry over, and the builder claims the epoch only once every task is done. Nothing
+in `quarry-lambda` starts that next run.
+
+### The task host
+
+The build host invokes this function once per task. The event is the task as the builder
+stored it, and the answer is `{ "ms": <wall time> }`. A failed task is a function failure,
+which fails the build host's stage.
+
 ## The safety allow list
 
 Local against remote is the one mode where a developer's laptop holds credentials that can

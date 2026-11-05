@@ -294,11 +294,17 @@ impl QueryHost {
 async fn run_search(engine: &Engine, request: Value) -> Result<Map<String, Value>, Diagnostic> {
    let request: SearchRequest = serde_json::from_value(request).map_err(|err| failure(format!("not a search request: {err}")))?;
    let response = engine.search(request).await.map_err(failure)?;
-   let full = serde_json::to_value(&response).map_err(failure)?;
+   let Value::Object(mut full) = serde_json::to_value(response).map_err(failure)? else {
+      return Err(failure("a search response is not an object"));
+   };
    let mut out = Map::new();
 
    for key in ["epoch", "reads", "candidates", "hits"] {
-      out.insert(key.to_string(), full.get(key).cloned().unwrap_or(Value::Null));
+      out.insert(key.to_string(), full.remove(key).unwrap_or(Value::Null));
+   }
+
+   if let Some(below_floor) = full.remove("belowFloor") {
+      out.insert("belowFloor".to_string(), below_floor);
    }
    Ok(out)
 }

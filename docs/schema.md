@@ -161,6 +161,7 @@ match `[a-z][a-z0-9_]*`; names beginning with an underscore are reserved for the
 | `dims` | `vector` | Dimension count of the embeddings; a multiple of 32 |
 | `rescoreDims` | `vector` | Leading dimensions kept in the int8 rescore rows; at most `dims`, and `dims` when omitted. Keep the default unless the embedding model is trained so that its leading dimensions carry most of the signal ([Vectors](formats/vectors.md#why-int8-rescore-vectors)) |
 | `partitioning` | `vector` | `minRows` (default 50,000), `maxPartitions` (default 768), and `kmeansPasses` (default 2) for the [partition build](formats/vectors.md#partition-build); each may be omitted |
+| `similarity` | `vector` | How a request's `vectors` score this field unless the request says otherwise: `weight`, `floor`, and optionally `unknownWordWeight` ([Ranking](ranking.md#similarity-scoring)). None when omitted |
 | `predicate` | `permission` | The permission predicate; the stock one is `subset-match` |
 | `defaultVisibility` | `permission` | `public` or `none`, for documents with no audiences |
 | `attributes` | `permission` | Map of attribute name to `id` (0–15, unique) and `kind` (`exact` or `anyOf`); at most 16 attributes |
