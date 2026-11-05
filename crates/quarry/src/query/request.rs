@@ -30,6 +30,8 @@ pub struct FilterInput {
    #[serde(default)]
    pub any_of: Option<Vec<String>>,
    #[serde(default)]
+   pub none_of: Option<Vec<String>>,
+   #[serde(default)]
    pub gt: Option<FilterBound>,
    #[serde(default)]
    pub gte: Option<FilterBound>,
@@ -135,6 +137,7 @@ pub struct SearchRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Filter {
    AnyOf { field: String, values: Vec<String> },
+   NoneOf { field: String, values: Vec<String> },
    Range { field: String, gt: Option<f64>, gte: Option<f64>, lt: Option<f64>, lte: Option<f64> },
 }
 
@@ -319,11 +322,11 @@ fn normalize_filter(filter: &FilterInput, schema: &IndexSchema) -> Result<Filter
    };
 
    if let FieldDefinition::Keyword(_) = field {
-      let Some(values) = &filter.any_of else {
-         return Err(invalid(format!("keyword filters take anyOf: {}", filter.field)));
+      return match (&filter.any_of, &filter.none_of) {
+         (Some(values), None) => Ok(Filter::AnyOf { field: filter.field.clone(), values: values.clone() }),
+         (None, Some(values)) => Ok(Filter::NoneOf { field: filter.field.clone(), values: values.clone() }),
+         _ => Err(invalid(format!("keyword filters take one of anyOf and noneOf: {}", filter.field))),
       };
-
-      return Ok(Filter::AnyOf { field: filter.field.clone(), values: values.clone() });
    }
 
    let is_date = matches!(field, FieldDefinition::Date(_));

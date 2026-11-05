@@ -258,8 +258,7 @@ impl SegmentState {
 
    async fn load_filter(reader: &SegmentReader, filter: &Filter, schema: &IndexSchema) -> Result<FilterCheck> {
       let field_name = match filter {
-         Filter::AnyOf { field, .. } => field,
-         Filter::Range { field, .. } => field,
+         Filter::AnyOf { field, .. } | Filter::NoneOf { field, .. } | Filter::Range { field, .. } => field,
       };
 
       let kind = match schema.fields.get(field_name.as_str()) {
@@ -271,7 +270,7 @@ impl SegmentState {
 
       let column = reader.get_fast_column(field_name, kind).await?;
 
-      let Filter::AnyOf { values, .. } = filter else {
+      let (Filter::AnyOf { values, .. } | Filter::NoneOf { values, .. }) = filter else {
          return Ok(FilterCheck { filter: filter.clone(), column, allowed_ids: None });
       };
 
@@ -363,20 +362,21 @@ impl SegmentState {
       }
    }
 
+   fn holds_filter_value(check: &FilterCheck, column: &FastValueColumn, ordinal: u32) -> bool {
+      let allowed = check.allowed_ids.as_ref();
+
+      column.list_keyword_ids(ordinal).map(|ids| ids.iter().any(|id| allowed.is_some_and(|allowed| allowed.contains(id)))).unwrap_or(false)
+   }
+
    fn passes(check: &FilterCheck, ordinal: u32) -> bool {
+      // A segment with no column holds no value, which only an exclusion accepts.
       let Some(column) = &check.column else {
-         return false;
+         return matches!(check.filter, Filter::NoneOf { .. });
       };
 
       let (gt, gte, lt, lte) = match &check.filter {
-         Filter::AnyOf { .. } => {
-            let allowed = check.allowed_ids.as_ref();
-
-            return column
-               .list_keyword_ids(ordinal)
-               .map(|ids| ids.iter().any(|id| allowed.is_some_and(|allowed| allowed.contains(id))))
-               .unwrap_or(false);
-         }
+         Filter::AnyOf { .. } => return SegmentState::holds_filter_value(check, column, ordinal),
+         Filter::NoneOf { .. } => return !SegmentState::holds_filter_value(check, column, ordinal),
          Filter::Range { gt, gte, lt, lte, .. } => (*gt, *gte, *lt, *lte),
       };
 

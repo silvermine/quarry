@@ -397,6 +397,9 @@ mod tests {
             Filter::AnyOf { field, values } => {
                json!({ "kind": "anyOf", "field": field, "values": values })
             }
+            Filter::NoneOf { field, values } => {
+               json!({ "kind": "noneOf", "field": field, "values": values })
+            }
             Filter::Range { field, gt, gte, lt, lte } => {
                let mut value = json!({ "kind": "range", "field": field });
 

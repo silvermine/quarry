@@ -576,10 +576,11 @@ engine never clamps or ignores an out-of-range value.
    * Within one variant, the scoring plan uses each distinct token once; repeated tokens
      still count in the `adjacent` phrase check, which uses the token sequence as given.
      Pair terms and the `proximity` phrase check use distinct tokens.
-   * **Filters.** A `keyword` field takes `anyOf`, an array of strings; a document passes
-     when any of its values is in the array. A `date` or `number` field takes any of `gt`,
-     `gte`, `lt`, and `lte`; dates are ISO 8601 as in upsert operations
-     ([Producers](producers.md)). A document with no value for a filtered field fails that
+   * **Filters.** A `keyword` field takes one of `anyOf` and `noneOf`, each an array of
+     strings. With `anyOf`, a document passes when any of its values is in the array; with
+     `noneOf`, when none is, so a document with no value passes. A `date` or `number` field
+     takes any of `gt`, `gte`, `lt`, and `lte`; dates are ISO 8601 as in upsert operations
+     ([Producers](producers.md)). A document with no value fails an `anyOf` or range
      filter.
    * **Claims are trusted input.** The API layer derives them from the caller's verified
      credentials, never from request parameters an end user controls. A claim has a
