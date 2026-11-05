@@ -532,7 +532,10 @@ into a vector first ([Producers](producers.md)).
 | `fields` | The text fields to search | Every `text` field in the schema |
 | `boosts` | Weights keyed by field variant (`{field}.{variant}`); a boost replaces that variant's schema weight for this query | The schema's weights |
 | `vector` | `field`, a vector field in the schema, and `f32`, base64 of exactly that field's `dims` little-endian float32 values | No vector retrieval |
-| `vectors` | Vector fields scored by similarity instead of rank, each with `field`, `f32`, `weight`, `floor`, and optionally `unknownWordWeight` ([Ranking](ranking.md#similarity-scoring)). A request takes `vector` or `vectors`, not both | None |
+| `vectors` | Vector fields scored by similarity instead of rank, each with `field` and `f32`, and optionally `weight`, `floor`, and `unknownWordWeight`, which default to the field's `similarity` in the schema ([Ranking](ranking.md#similarity-scoring)). A request takes `vector` or `vectors`, not both | None |
+| `required` | Words every result must hold, as tokens by variant; not scored unless also in `tokens` ([Word rules](#word-rules)) | None |
+| `excluded` | Words no result may hold, as tokens by variant ([Word rules](#word-rules)) | None |
+| `minimumShouldMatch` | `variant` and `value`: how many of that variant's query tokens a result must hold ([Word rules](#word-rules)) | `queryDefaults.minimumShouldMatch`, or none |
 | `filters` | Conditions every returned document must meet, combined with AND | None |
 | `claims` | The caller's permission claims ([Permissions](formats/permissions.md)) | None |
 | `phrase.enabled` | Whether to run the phrase rescore | `queryDefaults.phraseEnabled`, `true` by default |
@@ -601,6 +604,37 @@ engine never clamps or ignores an out-of-range value.
      from end-user input. Each pin's `rank` is an integer from 1 to 1,000, and a request
      names each pinned `id` at most once; pins may share a rank
      ([Ranking](ranking.md#final-order-pins-and-paging)).
+
+### Word rules
+
+Scoring treats every token as optional. Word rules say which words a result must or must
+not hold, as filters do for other values:
+
+```jsonc
+{
+   "tokens": { "exact": [ "solar", "panels", "roof" ] },
+   "required": { "exact": [ "solar" ] },
+   "excluded": { "exact": [ "wind" ] },
+   "minimumShouldMatch": { "variant": "exact", "value": -1 }
+}
+```
+
+   * A document holds a word when any searched field or child holds it. Synonyms do not
+     count: a rule is about the words themselves.
+   * `required` needs every distinct token listed, and `excluded` rules out any document
+     holding one. Their tokens need not appear in `tokens`, and they add no score.
+   * `minimumShouldMatch` counts the distinct tokens `tokens` sends for its variant. Its
+     value is a count (`2`), a count that may be missing when negative (`-1`), or either
+     as a percentage (`"75%"`, `"-25%"`, rounded down). The result is kept between 1 and
+     the number of tokens. A query with no tokens for the variant ignores it.
+   * `required` and `excluded` rule a document out of every list, vector results and pins
+     included. `minimumShouldMatch` limits only the word lists, as a minimum in other
+     engines
+     limits its own clause, so a vector match can still return a document that lacks the
+     words. A minimum of one needs no check.
+
+**Cost.** Each rule reads its words' postings whole, before retrieval, and a word most
+documents hold has a long list. Prefer rules on words that aren't common.
 
 ### Depth
 

@@ -28,7 +28,7 @@ use crate::formats::lexical::dictionary::{
 use crate::formats::lexical::pairs::{choose_common_words, compare_utf16, list_text_pairs};
 use crate::formats::lexical::positions::encode_position_region;
 use crate::formats::lexical::postings::{encode_posting_list, Posting, POSTINGS_PER_BLOCK};
-use crate::formats::lexical::term_key::get_term_key;
+use crate::formats::lexical::term_key::{get_keyword_variant, get_term_key};
 use crate::formats::permissions::{build_string_table, encode_permission_index, encode_string_table, AttributeSpec, Audience};
 use crate::formats::segment_meta::{encode_segment_meta, is_meta_section};
 use crate::formats::vectors::{
@@ -673,7 +673,7 @@ fn collect_terms(
 
    for (field_name, field) in &schema.fields {
       if matches!(field, FieldDefinition::Keyword(keyword) if keyword.indexed) {
-         keywords.push((field_name.as_str(), collector.add_variant(format!("{field_name}.kw"))));
+         keywords.push((field_name.as_str(), collector.add_variant(get_keyword_variant(field_name))));
       }
    }
 

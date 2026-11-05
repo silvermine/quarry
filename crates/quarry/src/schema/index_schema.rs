@@ -310,6 +310,48 @@ pub enum BelowFloor {
    Nearest,
 }
 
+/// How many of a variant's query words a document must hold: a count, a count that may be
+/// missing when negative, or either as a percentage, as other engines write it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ShouldMatchValue {
+   Count(i64),
+   Text(String),
+}
+
+impl ShouldMatchValue {
+   fn parse(&self) -> Option<(f64, bool)> {
+      match self {
+         ShouldMatchValue::Count(count) => Some((*count as f64, false)),
+         ShouldMatchValue::Text(text) => match text.strip_suffix('%') {
+            Some(percent) => percent.parse::<f64>().ok().filter(|value| value.abs() <= 100.0).map(|value| (value, true)),
+            None => text.parse::<f64>().ok().filter(|value| value.fract() == 0.0).map(|value| (value, false)),
+         },
+      }
+   }
+
+   pub fn is_valid(&self) -> bool {
+      self.parse().is_some()
+   }
+
+   /// How many of `words` distinct words a document must hold, from 1 to `words`.
+   pub fn resolve(&self, words: usize) -> u32 {
+      let total = words as f64;
+      let (value, is_percent) = self.parse().unwrap_or((total, false));
+      let amount = if is_percent { (value.abs() * total / 100.0).floor() } else { value.abs() };
+      let needed = if value < 0.0 { total - amount } else { amount };
+
+      needed.clamp(1.0, total.max(1.0)) as u32
+   }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MinimumShouldMatch {
+   pub variant: String,
+   pub value: ShouldMatchValue,
+}
+
 /// A bonus for documents whose whole field closely matches the query, as a set of words.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -361,26 +403,30 @@ pub struct QueryDefaults {
    pub common_words_share: f64,
    #[serde(default = "default_max_expansions")]
    pub max_expansions: usize,
-   #[serde(default = "default_list_weight")]
+   // Options that keep their default stay out of the serialized schema, so an index that
+   // doesn't use them keeps its schema hash.
+   #[serde(default = "default_list_weight", skip_serializing_if = "is_default_list_weight")]
    pub lexical_weight: f64,
-   #[serde(default = "default_list_weight")]
+   #[serde(default = "default_list_weight", skip_serializing_if = "is_default_list_weight")]
    pub vector_weight: f64,
-   #[serde(default = "default_true")]
+   #[serde(default = "default_true", skip_serializing_if = "is_true")]
    pub phrase_enabled: bool,
-   #[serde(default = "default_phrase_max_gap")]
+   #[serde(default = "default_phrase_max_gap", skip_serializing_if = "is_default_phrase_max_gap")]
    pub phrase_max_gap: f64,
-   #[serde(default = "default_phrase_in_order_share")]
+   #[serde(default = "default_phrase_in_order_share", skip_serializing_if = "is_default_phrase_in_order_share")]
    pub phrase_in_order_share: f64,
-   #[serde(default = "default_true")]
+   #[serde(default = "default_true", skip_serializing_if = "is_true")]
    pub synonyms_enabled: bool,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub depth: Option<usize>,
-   #[serde(default)]
+   #[serde(default, skip_serializing_if = "is_default_below_floor")]
    pub below_floor: BelowFloor,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub unknown_word: Option<UnknownWord>,
    #[serde(default, skip_serializing_if = "Vec::is_empty")]
    pub field_match: Vec<FieldMatch>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub minimum_should_match: Option<MinimumShouldMatch>,
 }
 
 impl Default for QueryDefaults {
@@ -407,6 +453,7 @@ impl Default for QueryDefaults {
          below_floor: BelowFloor::default(),
          unknown_word: None,
          field_match: Vec::new(),
+         minimum_should_match: None,
       }
    }
 }
@@ -631,6 +678,16 @@ fn check_structure(schema: &IndexSchema, problems: &mut Vec<String>) {
    check_range(problems, "queryDefaults.phraseWeight", defaults.phrase_weight >= 0.0, "must be at least 0");
    check_range(problems, "queryDefaults.synonymWeight", (0.0..=1.0).contains(&defaults.synonym_weight), "must be from 0 to 1");
    check_range(problems, "queryDefaults.commonWordsShare", (0.0..=1.0).contains(&defaults.common_words_share), "must be from 0 to 1");
+   check_range(problems, "queryDefaults.lexicalWeight", defaults.lexical_weight >= 0.0, "must be at least 0");
+   check_range(problems, "queryDefaults.vectorWeight", defaults.vector_weight >= 0.0, "must be at least 0");
+   check_range(problems, "queryDefaults.phraseMaxGap", defaults.phrase_max_gap > 0.0, "must be greater than 0");
+   check_range(problems, "queryDefaults.phraseInOrderShare", (0.0..=1.0).contains(&defaults.phrase_in_order_share), "must be from 0 to 1");
+   check_range(
+      problems,
+      "queryDefaults.depth",
+      defaults.depth.is_none_or(|depth| (1..=1000).contains(&depth)),
+      "must be an integer from 1 to 1000",
+   );
    check_range(problems, "queryDefaults.maxExpansions", defaults.max_expansions <= 64, "must be an integer from 0 to 64");
 }
 
@@ -708,49 +765,60 @@ pub fn check_field_match(schema: &IndexSchema, field_match: &FieldMatch) -> std:
    Ok(())
 }
 
+/// Whether some text field has this variant.
+pub fn has_text_variant(schema: &IndexSchema, variant: &str) -> bool {
+   schema.fields.values().filter_map(FieldDefinition::as_text).any(|text| text.variants.contains_key(variant))
+}
+
+/// Check an unknown-word option against the schema.
+pub fn check_unknown_word(schema: &IndexSchema, unknown_word: &UnknownWord) -> std::result::Result<(), String> {
+   if !has_text_variant(schema, &unknown_word.variant) {
+      return Err(format!("unknownWord names an unknown variant: {}", unknown_word.variant));
+   }
+
+   if unknown_word.lexical_weight < 0.0 || unknown_word.vector_weight.is_some_and(|weight| weight < 0.0) {
+      return Err("unknownWord weights must be at least 0".to_string());
+   }
+
+   Ok(())
+}
+
+/// Check a minimum-should-match option against the schema.
+pub fn check_minimum_should_match(schema: &IndexSchema, minimum: &MinimumShouldMatch) -> std::result::Result<(), String> {
+   if !has_text_variant(schema, &minimum.variant) {
+      return Err(format!("minimumShouldMatch names an unknown variant: {}", minimum.variant));
+   }
+
+   if !minimum.value.is_valid() {
+      return Err("minimumShouldMatch must be a count or a percentage".to_string());
+   }
+
+   Ok(())
+}
+
 fn check_ranking_defaults(schema: &IndexSchema, problems: &mut Vec<String>) {
    let defaults = &schema.query_defaults;
-
-   for field_match in &defaults.field_match {
-      if let Err(problem) = check_field_match(schema, field_match) {
+   let mut note = |result: std::result::Result<(), String>| {
+      if let Err(problem) = result {
          problems.push(format!("queryDefaults: {problem}"));
       }
-   }
+   };
 
-   for (name, field) in schema.fields.iter().filter_map(|(name, field)| field.as_text().map(|text| (name, text))) {
-      let is_child = field.unit == Unit::Child;
-
-      if is_child && field.variants.values().any(|variant| variant.word_counts) {
-         problems.push(format!("child-unit field {name} cannot keep wordCounts"));
-      }
-   }
-
-   if defaults.lexical_weight < 0.0 || defaults.vector_weight < 0.0 {
-      problems.push("queryDefaults.lexicalWeight and vectorWeight must be at least 0".to_string());
-   }
-
-   if defaults.phrase_max_gap <= 0.0 {
-      problems.push("queryDefaults.phraseMaxGap must be greater than 0".to_string());
-   }
-
-   if !(0.0..=1.0).contains(&defaults.phrase_in_order_share) {
-      problems.push("queryDefaults.phraseInOrderShare must be from 0 to 1".to_string());
-   }
-
-   if defaults.depth.is_some_and(|depth| depth == 0 || depth > 1000) {
-      problems.push("queryDefaults.depth must be from 1 to 1000".to_string());
-   }
+   defaults.field_match.iter().for_each(|field_match| note(check_field_match(schema, field_match)));
 
    if let Some(unknown_word) = &defaults.unknown_word {
-      let has_variant =
-         schema.fields.values().filter_map(FieldDefinition::as_text).any(|text| text.variants.contains_key(&unknown_word.variant));
+      note(check_unknown_word(schema, unknown_word));
+   }
 
-      if !has_variant {
-         problems.push(format!("queryDefaults.unknownWord names an unknown variant: {}", unknown_word.variant));
-      }
+   if let Some(minimum) = &defaults.minimum_should_match {
+      note(check_minimum_should_match(schema, minimum));
    }
 
    for (name, field) in &schema.fields {
+      if field.as_text().is_some_and(|text| text.unit == Unit::Child && text.variants.values().any(|variant| variant.word_counts)) {
+         problems.push(format!("child-unit field {name} cannot keep wordCounts"));
+      }
+
       let Some(similarity) = field.as_vector().and_then(|vector| vector.similarity) else {
          continue;
       };
@@ -985,6 +1053,26 @@ fn default_max_expansions() -> usize {
    16
 }
 
+fn is_default_list_weight(value: &f64) -> bool {
+   *value == default_list_weight()
+}
+
+fn is_true(value: &bool) -> bool {
+   *value
+}
+
+fn is_default_phrase_max_gap(value: &f64) -> bool {
+   *value == default_phrase_max_gap()
+}
+
+fn is_default_phrase_in_order_share(value: &f64) -> bool {
+   *value == default_phrase_in_order_share()
+}
+
+fn is_default_below_floor(value: &BelowFloor) -> bool {
+   *value == BelowFloor::default()
+}
+
 fn default_list_weight() -> f64 {
    1.0
 }
@@ -1045,6 +1133,29 @@ mod tests {
       assert_eq!(schema.query_defaults.k, 10);
       assert_eq!(schema.bm25.k1, 1.2);
       assert_eq!(list_pair_variants(schema.fields["body"].as_text().unwrap()), vec![("pair".to_string(), "exact".to_string())]);
+   }
+
+   #[test]
+   fn options_left_at_their_defaults_stay_out_of_the_serialized_schema() {
+      let serialized = serde_json::to_value(QueryDefaults::default()).unwrap();
+      let keys: Vec<&str> = serialized.as_object().unwrap().keys().map(String::as_str).collect();
+
+      assert_eq!(
+         keys,
+         vec![
+            "k",
+            "rescoreWindow",
+            "rrfK",
+            "vectorScanTarget",
+            "phraseWeight",
+            "phraseMode",
+            "match",
+            "synonymWeight",
+            "commonWords",
+            "commonWordsShare",
+            "maxExpansions"
+         ]
+      );
    }
 
    #[test]

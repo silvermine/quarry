@@ -188,7 +188,7 @@ impl<'a> EligibleQueue<'a> {
          self.heap[0] = self.heap[self.size];
          self.sift_down(0);
 
-         if self.segments[top.segment_index].is_eligible(top.ordinal) {
+         if self.segments[top.segment_index].is_word_eligible(top.ordinal) {
             return Some(top);
          }
       }
@@ -472,7 +472,7 @@ fn get_score_bound(candidate: &LexicalScore, states: &[TermState<'_>], context: 
 }
 
 fn is_eligible(context: &LexicalContext<'_>, score: &LexicalScore) -> bool {
-   context.segments[score.segment_index].is_eligible(score.ordinal)
+   context.segments[score.segment_index].is_word_eligible(score.ordinal)
 }
 
 /// What one list's round-2 read returned.

@@ -15,7 +15,7 @@ use crate::formats::lexical::postings::PostingArrays;
 use crate::formats::lexical::term_key::get_term_key;
 use crate::js_math::js_min;
 use crate::query::idf::get_idf;
-use crate::query::request::NormalizedRequest;
+use crate::query::request::{to_typed_request, NormalizedRequest};
 use crate::query::segment_state::SegmentState;
 use crate::schema::index_schema::{list_pair_variants, CommonWords, FieldDefinition, IndexSchema, TextField, Unit};
 use crate::synonyms::expand::SynonymTerm;
@@ -349,6 +349,22 @@ fn weight_synonyms(terms: Vec<PlannedTerm>, segments: &[Arc<SegmentState>], requ
          term
       })
       .collect()
+}
+
+/// Plan one variant's own terms in the given fields: every token the request names, common
+/// words included, with no pair terms or synonyms. This answers which words a unit holds,
+/// which only a typed token can say.
+pub(crate) async fn plan_typed_terms(
+   segments: &[Arc<SegmentState>],
+   schema: &IndexSchema,
+   request: &NormalizedRequest,
+   fields: &[String],
+   variant: &str,
+   tokens: &[String],
+) -> Result<Vec<PlannedTerm>> {
+   let terms = plan_terms(segments, schema, &to_typed_request(request, fields, variant, tokens), &HashMap::new()).await?;
+
+   Ok(terms.into_iter().filter(|term| term.variant == variant).collect())
 }
 
 /// Read every planned posting list whole.

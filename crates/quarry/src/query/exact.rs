@@ -26,7 +26,7 @@ fn list_required_keys(exact_tokens: &IndexMap<String, Vec<String>>) -> Vec<Token
    exact_tokens.iter().flat_map(|(variant, tokens)| tokens.iter().map(move |token| (variant.as_str(), token.as_str()))).collect()
 }
 
-pub(crate) async fn read_ordinals_for_ranges(term: &PlannedTerm, ranges: &[UnitRange]) -> Result<Vec<Arc<PostingArrays>>> {
+async fn read_ordinals_for_ranges(term: &PlannedTerm, ranges: &[UnitRange]) -> Result<Vec<Arc<PostingArrays>>> {
    let reader = &term.segment.reader;
 
    if let Some(cached) = reader.get_cached_posting_list(&term.entry) {
@@ -47,6 +47,20 @@ pub(crate) async fn read_ordinals_for_ranges(term: &PlannedTerm, ranges: &[UnitR
    let blocks = reader.read_blocks(&term.entry, &head, &wanted, BLOCK_GAP_BYTES).await?;
 
    Ok(blocks.into_values().collect())
+}
+
+/// List the positions in `candidates` of the candidates a term's postings hold. Only the
+/// posting blocks that can hold one are read.
+pub(crate) async fn list_term_matches(term: &PlannedTerm, candidates: &[ExactCandidate], positions: &[usize]) -> Result<Vec<usize>> {
+   let checks: Vec<(usize, UnitRange)> = positions.iter().map(|&index| (index, get_unit_range(term, candidates[index].ordinal))).collect();
+   let ranges: Vec<UnitRange> = checks.iter().map(|(_, range)| *range).collect();
+   let lists = read_ordinals_for_ranges(term, &ranges).await?;
+
+   Ok(checks
+      .iter()
+      .filter(|(_, range)| lists.iter().any(|postings| has_ordinal_in_range(postings.ordinals(), *range)))
+      .map(|(index, _)| *index)
+      .collect())
 }
 
 /// Find the candidates that match exactly: those holding every distinct token of every
@@ -77,21 +91,9 @@ pub async fn list_exact_matches(
       let by_segment = &by_segment;
 
       async move {
-         let checks: Vec<(usize, UnitRange)> = by_segment
-            .get(&term.segment_index)
-            .map(|indexes| indexes.iter().map(|&index| (index, get_unit_range(term, candidates[index].ordinal))).collect())
-            .unwrap_or_default();
+         let positions = by_segment.get(&term.segment_index).map(Vec::as_slice).unwrap_or(&[]);
 
-         let ranges: Vec<UnitRange> = checks.iter().map(|(_, range)| *range).collect();
-         let lists = read_ordinals_for_ranges(term, &ranges).await?;
-
-         let matched: Vec<usize> = checks
-            .iter()
-            .filter(|(_, range)| lists.iter().any(|postings| has_ordinal_in_range(postings.ordinals(), *range)))
-            .map(|(index, _)| *index)
-            .collect();
-
-         Ok::<_, crate::errors::QuarryError>((term, matched))
+         Ok::<_, crate::errors::QuarryError>((term, list_term_matches(term, candidates, positions).await?))
       }
    }))
    .await?;

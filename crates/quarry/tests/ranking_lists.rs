@@ -27,7 +27,7 @@ fn get_schema() -> Value {
                "exact": { "weight": 1.0, "positions": true, "exact": true, "wordCounts": true },
             },
          },
-         "tag": { "kind": "keyword", "fast": true },
+         "tag": { "kind": "keyword", "fast": true, "indexed": true },
          "titleVector": vector,
          "contentVector": vector,
       },
@@ -411,4 +411,155 @@ async fn field_match_needs_word_counts_on_a_document_field() {
 
    schema["queryDefaults"] = json!({ "fieldMatch": [ { "field": "title", "variant": "exact", "weight": 1.0, "minSimilarity": 0.5 } ] });
    assert!(parse_index_schema(schema).is_err());
+}
+
+fn get_word_documents() -> Vec<Value> {
+   vec![
+      make_document("a", "red green blue", &[], &[7], &[7]),
+      make_document("b", "red green", &[], &[7], &[7]),
+      make_document("c", "red", &[], &[7], &[7]),
+      make_document("d", "green blue", &[], &[7], &[7]),
+   ]
+}
+
+async fn list_sorted(engine: &Engine, request: Value) -> Vec<String> {
+   let mut ids = list_ids(engine, request).await;
+
+   ids.sort();
+   ids
+}
+
+#[tokio::test]
+async fn required_words_keep_only_documents_holding_them_all() {
+   let engine = build_engine(&get_word_documents()).await;
+   let ids = list_sorted(&engine, json!({ "tokens": { "exact": [ "blue" ] }, "required": { "exact": [ "red", "green" ] } })).await;
+
+   assert_eq!(ids, vec!["a"]);
+}
+
+#[tokio::test]
+async fn excluded_words_rule_documents_out() {
+   let engine = build_engine(&get_word_documents()).await;
+   let ids = list_sorted(&engine, json!({ "tokens": { "exact": [ "red" ] }, "excluded": { "exact": [ "blue" ] } })).await;
+
+   assert_eq!(ids, vec!["b", "c"]);
+}
+
+#[tokio::test]
+async fn word_rules_also_rule_out_vector_results() {
+   let engine = build_engine(&get_word_documents()).await;
+   let ids = list_sorted(
+      &engine,
+      json!({ "vectors": [ make_similarity("titleVector", &[7], 1.0, 0.5) ], "tokens": { "exact": [ "red" ] }, "excluded": { "exact": [ "blue" ] } }),
+   )
+   .await;
+
+   assert_eq!(ids, vec!["b", "c"]);
+}
+
+#[tokio::test]
+async fn minimum_should_match_takes_counts_and_percentages() {
+   let engine = build_engine(&get_word_documents()).await;
+   let tokens = json!({ "exact": [ "red", "green", "blue" ] });
+
+   for (value, expected) in [
+      (json!(3), vec!["a"]),
+      (json!(-1), vec!["a", "b", "d"]),
+      (json!("2"), vec!["a", "b", "d"]),
+      (json!("-34%"), vec!["a", "b", "d"]),
+      (json!("100%"), vec!["a"]),
+      (json!(1), vec!["a", "b", "c", "d"]),
+   ] {
+      let request = json!({ "tokens": tokens, "minimumShouldMatch": { "variant": "exact", "value": value } });
+
+      assert_eq!(list_sorted(&engine, request).await, expected, "{value}");
+   }
+}
+
+#[tokio::test]
+async fn keyword_match_adds_exact_values_and_their_bonus() {
+   let engine =
+      build_engine(&[make_document("tagged", "unrelated", &["w24"], &[7], &[7]), make_document("word", "harbor", &[], &[7], &[7])]).await;
+   let ids = list_ids(
+      &engine,
+      json!({ "tokens": { "exact": [ "harbor" ] }, "keywordMatch": [ { "field": "tag", "anyOf": [ "w24" ], "weight": 1.0 } ] }),
+   )
+   .await;
+
+   assert_eq!(ids, vec!["tagged", "word"]);
+
+   let body = json!({ "index": "test", "tokens": { "exact": [ "harbor" ] }, "keywordMatch": [ { "field": "title", "anyOf": [ "x" ], "weight": 1.0 } ] });
+
+   assert!(engine.search(serde_json::from_value(body).unwrap()).await.is_err());
+}
+
+fn get_paired_schema() -> Value {
+   let mut schema = get_schema();
+
+   schema["fields"]["title"]["variants"]["pair"] = json!({ "weight": 1.0, "pairsOf": "exact", "commonShare": 0.01 });
+   schema
+}
+
+#[tokio::test]
+async fn pair_terms_do_not_count_as_words_a_document_holds() {
+   let documents: Vec<Value> = [("a", "the harbor"), ("b", "the harbor light"), ("c", "the bridge")]
+      .iter()
+      .map(|(id, title)| make_document(id, title, &[], &[7], &[7]))
+      .collect();
+   let engine = build_engine_with(get_paired_schema(), &documents).await;
+
+   // "a" holds two of the three words; the pair "the harbor" must not make it a third.
+   let ids =
+      list_sorted(&engine, json!({ "tokens": { "exact": [ "the", "harbor" ] }, "required": { "exact": [ "the", "harbor", "light" ] } }))
+         .await;
+
+   assert_eq!(ids, vec!["b"]);
+
+   let request: SearchRequest = serde_json::from_value(json!({
+      "index": "test", "tokens": { "exact": [ "the", "harbor" ] },
+      "fieldMatch": [ { "field": "title", "variant": "exact", "weight": 1.0, "minSimilarity": 1.0 } ],
+   }))
+   .unwrap();
+   let response = engine.search(request).await.unwrap();
+   let plain: SearchRequest = serde_json::from_value(json!({ "index": "test", "tokens": { "exact": [ "the", "harbor" ] } })).unwrap();
+   let baseline = engine.search(plain).await.unwrap();
+   let score_of = |hits: &[quarry::query::search::SearchHit]| hits.iter().find(|hit| hit.id == "a").unwrap().score;
+
+   // A similarity above 1 would inflate the bonus past its weight.
+   assert!((score_of(&response.hits) - score_of(&baseline.hits) - 1.0).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn minimum_should_match_limits_only_word_results() {
+   let engine = build_engine(&[
+      make_document("both", "red green", &[], &[7], &[7]),
+      make_document("one", "red", &[], &[7], &[7]),
+      make_document("meaning", "causeway", &[], &[0], &[7]),
+   ])
+   .await;
+   let request = json!({
+      "tokens": { "exact": [ "red", "green" ] },
+      "minimumShouldMatch": { "variant": "exact", "value": 2 },
+      "vectors": [ make_similarity("titleVector", &[0], 1.0, 0.5) ],
+   });
+
+   assert_eq!(list_sorted(&engine, request).await, vec!["both", "meaning"]);
+}
+
+#[tokio::test]
+async fn rules_name_real_variants() {
+   let engine = build_engine(&[make_document("a", "harbor", &[], &[0], &[0])]).await;
+
+   for extra in [
+      json!({ "fusion": { "unknownWord": { "variant": "exact", "maxUnits": 1, "lexicalWeight": -1.0 } } }),
+      json!({ "required": { "nope": [ "x" ] } }),
+      json!({ "excluded": { "nope": [ "x" ] } }),
+      json!({ "minimumShouldMatch": { "variant": "nope", "value": 1 } }),
+      json!({ "minimumShouldMatch": { "variant": "exact", "value": "lots" } }),
+   ] {
+      let mut body = json!({ "index": "test", "tokens": { "exact": [ "harbor" ] } });
+
+      body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+      assert!(engine.search(serde_json::from_value(body).unwrap()).await.is_err());
+   }
 }

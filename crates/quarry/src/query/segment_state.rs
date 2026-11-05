@@ -177,6 +177,9 @@ pub struct SegmentState {
    /// One bit per document: whether the caller may see it; absent without permissions.
    visibility: Option<Arc<Vec<u8>>>,
 
+   /// The documents a word list may hold, when the request's minimum limits them.
+   word_matches: OnceLock<HashSet<u32>>,
+
    /// The document the last child lookup found.
    document_hint: AtomicU32,
 }
@@ -233,7 +236,16 @@ impl SegmentState {
 
       let verdicts = (0..reader.entry.doc_count).map(|_| AtomicU8::new(0)).collect();
 
-      Ok(SegmentState { reader, tombstones, filters, child_map, verdicts, visibility, document_hint: AtomicU32::new(0) })
+      Ok(SegmentState {
+         reader,
+         tombstones,
+         filters,
+         child_map,
+         verdicts,
+         visibility,
+         word_matches: OnceLock::new(),
+         document_hint: AtomicU32::new(0),
+      })
    }
 
    /// List the schema's permission attributes, or none when it has no permission field.
@@ -286,8 +298,8 @@ impl SegmentState {
       Ok(FilterCheck { filter: filter.clone(), column, allowed_ids: Some(allowed_ids) })
    }
 
-   /// Decide whether a document is eligible: not tombstoned, passing every filter, and
-   /// visible to the caller.
+   /// Decide whether a document is eligible: not tombstoned, passing every filter, visible
+   /// to the caller, and not ruled out by a word rule.
    pub fn is_eligible(&self, ordinal: u32) -> bool {
       let cached = self.verdicts[ordinal as usize].load(Ordering::Relaxed);
 
@@ -300,6 +312,22 @@ impl SegmentState {
 
       self.verdicts[ordinal as usize].store(if verdict { 1 } else { 2 }, Ordering::Relaxed);
       verdict
+   }
+
+   /// Limit this request's word lists to these documents.
+   pub fn set_word_matches(&self, documents: HashSet<u32>) {
+      let _ = self.word_matches.set(documents);
+   }
+
+   /// Whether a word list may hold this document: eligible, and among the word matches if
+   /// the request limits them.
+   pub fn is_word_eligible(&self, ordinal: u32) -> bool {
+      self.word_matches.get().is_none_or(|documents| documents.contains(&ordinal)) && self.is_eligible(ordinal)
+   }
+
+   /// Rule a document out for this request, whatever else would decide it.
+   pub fn deny(&self, ordinal: u32) {
+      self.verdicts[ordinal as usize].store(2, Ordering::Relaxed);
    }
 
    /// Say whether a document is already known to be ineligible, without deciding

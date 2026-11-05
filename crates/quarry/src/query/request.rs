@@ -9,8 +9,10 @@ use serde::Deserialize;
 use crate::errors::{QuarryError, Result};
 pub use crate::formats::permissions::Claim;
 use crate::producer::format::decode_lenient_base64;
-use crate::schema::index_schema::{check_field_match, list_exact_variants, FieldDefinition, IndexSchema};
-pub use crate::schema::index_schema::{BelowFloor, CommonWords, FieldMatch, MatchMode, PhraseMode, UnknownWord};
+use crate::schema::index_schema::{
+   check_field_match, check_minimum_should_match, check_unknown_word, has_text_variant, list_exact_variants, FieldDefinition, IndexSchema,
+};
+pub use crate::schema::index_schema::{BelowFloor, CommonWords, FieldMatch, MatchMode, MinimumShouldMatch, PhraseMode, UnknownWord};
 
 const MAX_RESULTS: usize = 1000;
 const DEFAULT_MIN_DEPTH: usize = 100;
@@ -98,6 +100,15 @@ pub struct Pin {
    pub rank: usize,
 }
 
+/// A bonus for documents holding one of a keyword field's exact values.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct KeywordMatch {
+   pub field: String,
+   pub any_of: Vec<String>,
+   pub weight: f64,
+}
+
 /// A vector field searched by similarity rather than rank.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -152,6 +163,14 @@ pub struct SearchRequest {
    pub vector_scan_target: Option<f64>,
    #[serde(default)]
    pub field_match: Option<Vec<FieldMatch>>,
+   #[serde(default)]
+   pub keyword_match: Option<Vec<KeywordMatch>>,
+   #[serde(default)]
+   pub required: Option<IndexMap<String, Vec<String>>>,
+   #[serde(default)]
+   pub excluded: Option<IndexMap<String, Vec<String>>>,
+   #[serde(default)]
+   pub minimum_should_match: Option<MinimumShouldMatch>,
    #[serde(default)]
    pub pins: Option<Vec<Pin>>,
    #[serde(default)]
@@ -212,6 +231,14 @@ pub struct FusionOptions {
    pub below_floor: BelowFloor,
 }
 
+/// Which words a document must or must not hold.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WordRules {
+   pub required: IndexMap<String, Vec<String>>,
+   pub excluded: IndexMap<String, Vec<String>>,
+   pub minimum_should_match: Option<MinimumShouldMatch>,
+}
+
 /// A validated request with every default filled in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NormalizedRequest {
@@ -241,6 +268,8 @@ pub struct NormalizedRequest {
    pub fusion: FusionOptions,
    pub vector_scan_target: usize,
    pub field_match: Vec<FieldMatch>,
+   pub keyword_match: Vec<KeywordMatch>,
+   pub word_rules: WordRules,
    pub pins: Vec<Pin>,
    pub k: usize,
    pub from: usize,
@@ -311,11 +340,6 @@ fn assert_request_values(request: &SearchRequest) -> Result<()> {
    check_range("fusion.lexicalWeight", fusion.lexical_weight, 0.0, unbounded)?;
    check_range("fusion.vectorWeight", fusion.vector_weight, 0.0, unbounded)?;
    check_range("synonyms.weight", synonyms.weight, 0.0, 1.0)?;
-
-   if let Some(unknown_word) = &fusion.unknown_word {
-      check_range("fusion.unknownWord.lexicalWeight", Some(unknown_word.lexical_weight), 0.0, unbounded)?;
-      check_range("fusion.unknownWord.vectorWeight", unknown_word.vector_weight, 0.0, unbounded)?;
-   }
 
    for vector in request.vectors.iter().flatten() {
       check_range("vectors.weight", vector.weight, 0.0, unbounded)?;
@@ -515,16 +539,17 @@ pub fn to_exact_request(request: &NormalizedRequest) -> NormalizedRequest {
    }
 }
 
-/// Derive the request that plans one variant's terms in full, common words included, to
-/// count how many units hold each token.
-pub fn to_field_request(request: &NormalizedRequest, field_match: &FieldMatch) -> NormalizedRequest {
-   NormalizedRequest { fields: vec![field_match.field.clone()], ..to_variant_request(request, &field_match.variant) }
-}
-
-pub fn to_variant_request(request: &NormalizedRequest, variant: &str) -> NormalizedRequest {
-   let tokens = request.tokens.get_key_value(variant).map(|(name, list)| (name.clone(), list.clone())).into_iter().collect();
-
-   NormalizedRequest { tokens, vector: None, vectors: Vec::new(), common_words: CommonWords::Score, ..request.clone() }
+/// Derive the request that plans a variant's typed tokens in some fields, for asking which
+/// words units hold rather than for scoring.
+pub fn to_typed_request(request: &NormalizedRequest, fields: &[String], variant: &str, tokens: &[String]) -> NormalizedRequest {
+   NormalizedRequest {
+      tokens: IndexMap::from([(variant.to_string(), tokens.to_vec())]),
+      fields: fields.to_vec(),
+      vector: None,
+      vectors: Vec::new(),
+      common_words: CommonWords::Score,
+      ..request.clone()
+   }
 }
 
 fn resolve_phrase(request: &SearchRequest, schema: &IndexSchema) -> PhraseOptions {
@@ -607,21 +632,43 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       return Err(invalid("match exactWordsFirst takes vectors, not vector"));
    }
 
-   let is_known_variant =
-      |variant: &str| schema.fields.values().filter_map(FieldDefinition::as_text).any(|text| text.variants.contains_key(variant));
-
    if let Some(unknown_word) = request.fusion.as_ref().and_then(|fusion| fusion.unknown_word.as_ref()) {
-      if !is_known_variant(&unknown_word.variant) {
-         return Err(invalid(format!("fusion.unknownWord names an unknown variant: {}", unknown_word.variant)));
-      }
+      check_unknown_word(schema, unknown_word).map_err(invalid)?;
    }
 
    let filters = request.filters.iter().flatten().map(|filter| normalize_filter(filter, schema)).collect::<Result<Vec<_>>>()?;
    let defaults = &schema.query_defaults;
+
+   for entry in request.field_match.iter().flatten() {
+      check_field_match(schema, entry).map_err(invalid)?;
+   }
+
    let field_match = request.field_match.clone().unwrap_or_else(|| defaults.field_match.clone());
 
-   for entry in &field_match {
-      check_field_match(schema, entry).map_err(invalid)?;
+   let keyword_match = request.keyword_match.clone().unwrap_or_default();
+
+   for clause in &keyword_match {
+      let is_indexed = matches!(schema.fields.get(&clause.field), Some(FieldDefinition::Keyword(field)) if field.indexed);
+
+      if !is_indexed || clause.weight < 0.0 {
+         return Err(invalid(format!("keywordMatch needs an indexed keyword field and a weight of at least 0: {}", clause.field)));
+      }
+   }
+
+   let word_rules = WordRules {
+      required: request.required.clone().unwrap_or_default(),
+      excluded: request.excluded.clone().unwrap_or_default(),
+      minimum_should_match: request.minimum_should_match.clone().or_else(|| defaults.minimum_should_match.clone()),
+   };
+
+   if let Some(minimum) = &request.minimum_should_match {
+      check_minimum_should_match(schema, minimum).map_err(invalid)?;
+   }
+
+   for variant in word_rules.required.keys().chain(word_rules.excluded.keys()) {
+      if !has_text_variant(schema, variant) {
+         return Err(invalid(format!("required and excluded name an unknown variant: {variant}")));
+      }
    }
 
    let normalized = NormalizedRequest {
@@ -643,6 +690,8 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       fusion: resolve_fusion(request, schema),
       vector_scan_target: request.vector_scan_target.map_or(defaults.vector_scan_target, |value| value as usize),
       field_match,
+      keyword_match,
+      word_rules,
       pins: request.pins.clone().unwrap_or_default(),
       k,
       from,

@@ -305,12 +305,42 @@ Swapping the implementations runs the same engine three ways ([run modes](run-mo
 | Local against remote | Real S3 buckets, restricted to an allow list of development buckets | Poller, plus the sweep | Exercising real S3 semantics from a debugger |
 | Remote | S3 Standard and S3 Express One Zone | S3 event notifications, plus the sweep | Production |
 
-The hosts are thin: the `quarry` command-line tool and its development server locally, and
-Lambda functions triggered by HTTP, storage events, and schedules remotely. Local mode is
-also where performance is guarded: a counting store records every read, so tests can
-assert read budgets (dependent rounds, requests, and bytes) for cold and warm queries
-([testing](testing.md)). Wall-clock latency is validated remotely, from the same region as
-the buckets.
+The hosts are thin: the `quarry` command-line tool locally, and Lambda functions triggered
+by storage events and schedules, or invoked directly, remotely. Wall-clock latency is
+validated remotely, from the same region as the buckets.
+
+**Planned, not built:** guarding performance in local mode, where a counting store records
+every read, so tests can assert read budgets (dependent rounds, requests, and bytes) for
+cold and warm queries ([testing](testing.md#read-budget-tests)).
+
+## Planned, not built
+
+These documents keep the design of some features the code lacks today, so they can be
+built from it later. Each passage is marked **Planned, not built:**, and says what exists
+today in its place, if anything:
+
+   * **`quarry serve`**, an HTTP development server ([hosts](run-modes.md#hosts)).
+   * **A Lambda garbage-collection host** ([hosts](run-modes.md#hosts)).
+   * **Hedged reads** ([query execution](query.md#hedged-reads)).
+   * **The re-list and retry** after a block read returns NotFound ([reader
+     protocol](query.md#rules)).
+   * **The pinned-epoch `head` check and HTTP 410** ([pinned
+     epochs](query.md#pinned-epochs)).
+   * **`reads.cacheHits` and `timingsMs`** in the search response
+     ([response](query.md#response)).
+   * **`MetricsSink`** ([storage](storage.md#metricssink)), **query records**
+     ([observability](observability.md#query-records)), and **the EMF, print, and JSON
+     Lines sinks** ([observability](observability.md#sinks)).
+   * **`ChangeSource` as a trait** ([storage](storage.md#changesource)). The wake-ups
+     themselves work.
+   * **Indexed keyword postings driving candidate generation.** Today
+     [keyword matching](ranking.md#keyword-matching) is the only reader of those postings
+     ([fast values](formats/fast-values.md#indexed-keywords)).
+   * **`dropped` in `Status::Applied`** and in the state object
+     ([status](producers.md#status)).
+   * **Read-budget tests** ([testing](testing.md#read-budget-tests)), **other tests**
+     ([testing](testing.md#planned-tests)), and **the brute-force reference** for
+     exactness ([ranking](ranking.md#how-to-test-it)).
 
 ## Where to go next
 

@@ -135,7 +135,7 @@ with two attributes.
 | Kind | Meaning | Stored as |
 | --- | --- | --- |
 | `text` | Pre-tokenized text, one posting space per variant | [Dictionary, postings, and optional positions](formats/lexical.md) |
-| `keyword` | Exact values; `fast` for filters, `indexed` for postings | [Fast-value column](formats/fast-values.md); postings under `{field}.kw` |
+| `keyword` | Exact values; `fast` for filters, `indexed` for postings that [`keywordMatch`](ranking.md#keyword-matching) reads | [Fast-value column](formats/fast-values.md); postings under `{field}.kw` |
 | `date`, `number` | Single values for filters, recency, and tie-breaks | [Fast-value column](formats/fast-values.md) |
 | `vector` | One embedding per unit | [Binary signatures, int8 rows, row map, and partition directory](formats/vectors.md) |
 | `permission` | Audience records, grouped by type and value with bitmaps of the documents that carry them | [Permission string table, index, and groups](formats/permissions.md) |
@@ -158,7 +158,7 @@ match `[a-z][a-z0-9_]*`; names beginning with an underscore are reserved for the
 | `commonShare` | pair variant | A token is a common word when it appears in more than this share of a segment's units; greater than 0 and less than 1; default 0.05 |
 | `maxCommonWords` | pair variant | The most common words a segment keeps, the most frequent first; an integer from 1 to 4,096; default 256 |
 | `fast` | `keyword`, `date`, `number` | `true` to write a fast-value column; required for any field used in request `filters`, `tieBreak`, or recency |
-| `indexed` | `keyword` | `true` to write postings under `{field}.kw` |
+| `indexed` | `keyword` | `true` to write postings under `{field}.kw`, which [`keywordMatch`](ranking.md#keyword-matching) reads. **Planned, not built:** using them to drive a filter's candidates. A filter still needs `fast` |
 | `dims` | `vector` | Dimension count of the embeddings; a multiple of 32 |
 | `rescoreDims` | `vector` | Leading dimensions kept in the int8 rescore rows; at most `dims`, and `dims` when omitted. Keep the default unless the embedding model is trained so that its leading dimensions carry most of the signal ([Vectors](formats/vectors.md#why-int8-rescore-vectors)) |
 | `partitioning` | `vector` | `minRows` (default 50,000), `maxPartitions` (default 768), and `kmeansPasses` (default 2) for the [partition build](formats/vectors.md#partition-build); each may be omitted |

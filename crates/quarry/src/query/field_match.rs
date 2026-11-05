@@ -1,26 +1,18 @@
 //! Field matching: a bonus for documents whose whole field closely matches the query as a
 //! set of words, tolerating a word missing or wrong (docs/ranking.md#field-matching).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::future::try_join_all;
 
 use crate::errors::Result;
-use crate::formats::fast_values::{get_word_count_column, FastValueKind};
-use crate::query::exact::read_ordinals_for_ranges;
-use crate::query::lexical::{plan_terms, PlannedTerm};
-use crate::query::posting_ranges::{get_unit_range, has_ordinal_in_range, UnitRange};
-use crate::query::request::{to_field_request, FieldMatch, NormalizedRequest};
+use crate::formats::fast_values::{get_word_count_column, FastValueColumn, FastValueKind};
+use crate::query::exact::{list_term_matches, ExactCandidate};
+use crate::query::lexical::{get_distinct_tokens, plan_typed_terms};
+use crate::query::request::{FieldMatch, NormalizedRequest};
 use crate::query::segment_state::SegmentState;
 use crate::schema::index_schema::IndexSchema;
-
-/// A candidate document for field matching.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FieldCandidate {
-   pub segment_index: usize,
-   pub ordinal: u32,
-}
 
 /// The share of words a query and a field have in common, counting both: twice the shared
 /// words over the two sets' sizes.
@@ -46,76 +38,96 @@ fn get_bonus(field_match: &FieldMatch, similarity: f64) -> f64 {
    field_match.weight * (similarity - field_match.min_similarity) / (1.0 - field_match.min_similarity)
 }
 
-async fn list_shared_words(candidates: &[FieldCandidate], terms: &[PlannedTerm]) -> Result<Vec<usize>> {
-   let found = try_join_all(terms.iter().map(|term| async move {
-      let checks: Vec<(usize, UnitRange)> = candidates
-         .iter()
-         .enumerate()
-         .filter(|(_, candidate)| candidate.segment_index == term.segment_index)
-         .map(|(index, candidate)| (index, get_unit_range(term, candidate.ordinal)))
-         .collect();
+/// Load each candidate segment's word counts, in one round. A segment built before the
+/// schema kept them has none.
+async fn load_word_counts(
+   candidates: &[ExactCandidate],
+   segments: &[Arc<SegmentState>],
+   column: &str,
+) -> Result<HashMap<usize, Option<Arc<FastValueColumn>>>> {
+   let mut indexes: Vec<usize> = candidates.iter().map(|candidate| candidate.segment_index).collect();
 
-      if checks.is_empty() {
-         return Ok::<_, crate::errors::QuarryError>((term, Vec::new()));
-      }
+   indexes.sort_unstable();
+   indexes.dedup();
 
-      let ranges: Vec<UnitRange> = checks.iter().map(|(_, range)| *range).collect();
-      let lists = read_ordinals_for_ranges(term, &ranges).await?;
-      let matched = checks
-         .iter()
-         .filter(|(_, range)| lists.iter().any(|postings| has_ordinal_in_range(postings.ordinals(), *range)))
-         .map(|(index, _)| *index)
-         .collect();
+   let columns = try_join_all(indexes.iter().map(|&index| segments[index].reader.get_fast_column(column, FastValueKind::Number))).await?;
 
-      Ok((term, matched))
-   }))
-   .await?;
-
-   let mut shared: Vec<HashSet<&str>> = candidates.iter().map(|_| HashSet::new()).collect();
-
-   for (term, matched) in found {
-      for index in matched {
-         shared[index].insert(term.token.as_str());
-      }
-   }
-
-   Ok(shared.iter().map(HashSet::len).collect())
+   Ok(indexes.into_iter().zip(columns).collect())
 }
 
-/// List each candidate's total bonus across the request's field matches, in candidate order.
-pub async fn list_field_match_bonuses(
-   candidates: &[FieldCandidate],
+async fn list_bonuses(
+   field_match: &FieldMatch,
+   candidates: &[ExactCandidate],
    segments: &[Arc<SegmentState>],
    schema: &IndexSchema,
    request: &NormalizedRequest,
 ) -> Result<Vec<f64>> {
    let mut bonuses = vec![0.0; candidates.len()];
 
-   for field_match in &request.field_match {
-      let Some(tokens) = request.tokens.get(&field_match.variant) else {
-         continue;
+   let Some(tokens) = request.tokens.get(&field_match.variant) else {
+      return Ok(bonuses);
+   };
+
+   let query_words = get_distinct_tokens(tokens).len();
+   let column = get_word_count_column(&field_match.field, &field_match.variant);
+   let columns = load_word_counts(candidates, segments, &column).await?;
+
+   // A field of very different length can't reach the minimum whatever words it shares, so
+   // its postings are never read.
+   let mut field_words: Vec<Option<usize>> = Vec::with_capacity(candidates.len());
+
+   for candidate in candidates {
+      let count = match columns.get(&candidate.segment_index).and_then(Option::as_ref) {
+         Some(counts) => counts.get_number(candidate.ordinal)?.map(|count| count as usize),
+         None => None,
       };
 
-      let query_words = tokens.iter().collect::<HashSet<_>>().len();
-      let terms = plan_terms(segments, schema, &to_field_request(request, field_match), &Default::default()).await?;
-      let shared = list_shared_words(candidates, &terms).await?;
-      let column = get_word_count_column(&field_match.field, &field_match.variant);
+      field_words.push(count.filter(|&count| get_similarity(query_words.min(count), query_words, count) >= field_match.min_similarity));
+   }
 
-      for (index, candidate) in candidates.iter().enumerate() {
-         let reader = &segments[candidate.segment_index].reader;
+   let reachable: Vec<usize> = (0..candidates.len()).filter(|&index| field_words[index].is_some()).collect();
 
-         // A segment built before the schema kept word counts earns no bonus here.
-         let Some(counts) = reader.get_fast_column(&column, FastValueKind::Number).await? else {
-            continue;
-         };
+   if reachable.is_empty() {
+      return Ok(bonuses);
+   }
 
-         let field_words = counts.get_number(candidate.ordinal)?.unwrap_or(0.0) as usize;
+   let fields = [field_match.field.clone()];
+   let terms = plan_typed_terms(segments, schema, request, &fields, &field_match.variant, tokens).await?;
 
-         bonuses[index] += get_bonus(field_match, get_similarity(shared[index], query_words, field_words));
-      }
+   let matched = try_join_all(terms.iter().map(|term| {
+      let positions: Vec<usize> =
+         reachable.iter().copied().filter(|&index| candidates[index].segment_index == term.segment_index).collect();
+
+      async move { list_term_matches(term, candidates, &positions).await }
+   }))
+   .await?;
+
+   let mut shared = vec![0usize; candidates.len()];
+
+   for index in matched.into_iter().flatten() {
+      shared[index] += 1;
+   }
+
+   for &index in &reachable {
+      let similarity = get_similarity(shared[index], query_words, field_words[index].unwrap_or(0));
+
+      bonuses[index] = get_bonus(field_match, similarity);
    }
 
    Ok(bonuses)
+}
+
+/// List each candidate's total bonus across the request's field matches, in candidate order.
+pub async fn list_field_match_bonuses(
+   candidates: &[ExactCandidate],
+   segments: &[Arc<SegmentState>],
+   schema: &IndexSchema,
+   request: &NormalizedRequest,
+) -> Result<Vec<f64>> {
+   let per_field =
+      try_join_all(request.field_match.iter().map(|field_match| list_bonuses(field_match, candidates, segments, schema, request))).await?;
+
+   Ok((0..candidates.len()).map(|index| per_field.iter().map(|bonuses| bonuses[index]).sum()).collect())
 }
 
 #[cfg(test)]

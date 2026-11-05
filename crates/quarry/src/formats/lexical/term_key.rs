@@ -70,6 +70,11 @@ pub fn get_term_key(field_variant: &str, token: &str, salt: u64) -> u64 {
 
 /// Format a term key the way manifests write `firstKey` and `lastKey`: 16 lowercase
 /// hexadecimal digits.
+/// The engine's own posting space for an indexed keyword field.
+pub fn get_keyword_variant(field: &str) -> String {
+   format!("{field}.kw")
+}
+
 pub fn format_term_key(key: u64) -> String {
    format!("{:016x}", key)
 }

@@ -20,17 +20,19 @@ use crate::manifest::manifest::{SharedDictionaryRef, TombstoneEntry};
 use crate::manifest::segment_entry::{get_row_group_record, SegmentEntry};
 use crate::metrics::read_context::{run_with_read_stats, ReadStats};
 use crate::query::exact::{list_exact_matches, ExactCandidate};
-use crate::query::field_match::{list_field_match_bonuses, FieldCandidate};
-use crate::query::lexical::{plan_terms, LexicalScore, PlannedTerm};
+use crate::query::field_match::list_field_match_bonuses;
+use crate::query::keyword_match::{list_keyword_hits, KeywordHit};
+use crate::query::lexical::{plan_terms, plan_typed_terms, LexicalScore, PlannedTerm};
 use crate::query::maxscore::{retrieve_lexical, LexicalContext};
 use crate::query::phrase::{get_phrase_bonus, get_proximity_bonus, list_phrase_pairs, prefetch_phrase_positions, PhraseCandidate};
 use crate::query::request::{
-   to_exact_request, to_variant_request, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, PhraseMode, QueryVector, SimilarityVector,
+   to_exact_request, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, PhraseMode, QueryVector, SimilarityVector, UnknownWord,
 };
 use crate::query::segment_reader::{load_tombstones, CachedObject, SegmentReader, TieredStore};
 use crate::query::segment_state::SegmentState;
 use crate::query::shared_dictionary::SharedDictionary;
 use crate::query::vector::{search_segment_vectors, VectorScore};
+use crate::query::word_rules::apply_word_rules;
 use crate::schema::index_schema::{FieldDefinition, IndexSchema, SortOrder};
 use crate::synonyms::expand::{SynonymIndex, SynonymTerm};
 use crate::synonyms::synonym_set::{get_synonym_set_key, parse_synonym_set};
@@ -652,8 +654,8 @@ async fn apply_field_match(
    let mut ordered = sort_final(candidates, segments, &view.schema, request.phrase.window, true).await?;
    let window = request.phrase.window.min(ordered.len());
 
-   let checks: Vec<FieldCandidate> =
-      ordered[..window].iter().map(|hit| FieldCandidate { segment_index: hit.segment_index, ordinal: hit.ordinal }).collect();
+   let checks: Vec<ExactCandidate> =
+      ordered[..window].iter().map(|hit| ExactCandidate { segment_index: hit.segment_index, ordinal: hit.ordinal }).collect();
 
    let bonuses = list_field_match_bonuses(&checks, segments, &view.schema, request).await?;
 
@@ -817,24 +819,31 @@ fn to_fused_items<T>(items: &[T], get: impl Fn(&T) -> FusedItem) -> Vec<FusedIte
    items.iter().map(get).collect()
 }
 
-/// Whether a query word appears in too few units to trust word matching, counting every
-/// searched field of the index as stored (docs/ranking.md#unknown-words).
-async fn has_unknown_word(segments: &[Arc<SegmentState>], view: &EpochView, request: &NormalizedRequest) -> Result<bool> {
+/// Find the request's unknown-word option when a query word appears in too few units to
+/// trust word matching, counting every searched field of the index as stored
+/// (docs/ranking.md#unknown-words).
+async fn find_unknown_word<'a>(
+   segments: &[Arc<SegmentState>],
+   view: &EpochView,
+   request: &'a NormalizedRequest,
+) -> Result<Option<&'a UnknownWord>> {
    let Some(unknown_word) = &request.fusion.unknown_word else {
-      return Ok(false);
+      return Ok(None);
    };
 
    let Some(tokens) = request.tokens.get(&unknown_word.variant) else {
-      return Ok(false);
+      return Ok(None);
    };
 
-   let terms = plan_terms(segments, &view.schema, &to_variant_request(request, &unknown_word.variant), &HashMap::new()).await?;
+   let terms = plan_typed_terms(segments, &view.schema, request, &request.fields, &unknown_word.variant, tokens).await?;
 
-   Ok(tokens.iter().any(|token| {
+   let is_unknown = tokens.iter().any(|token| {
       let units: u64 = terms.iter().filter(|term| term.token == *token).map(|term| term.entry.document_frequency as u64).sum();
 
       units < unknown_word.max_units
-   }))
+   });
+
+   Ok(Some(unknown_word).filter(|_| is_unknown))
 }
 
 /// Rank the word lists on their own: documents holding every exact token first, then by
@@ -878,11 +887,21 @@ async fn rank_words_first(
    Ok(ordered)
 }
 
+/// Add each keyword match's bonus to the candidates, adding the documents only it found.
+fn add_keyword_hits(candidates: &mut Vec<Candidate>, by_key: &mut HashMap<u64, usize>, hits: &[KeywordHit], view: &EpochView) {
+   for hit in hits {
+      let key = get_key(&view.segments, hit.segment_index, hit.ordinal);
+
+      find_or_add_candidate(candidates, by_key, key, hit.segment_index, hit.ordinal).score += hit.bonus;
+   }
+}
+
 /// Add each vector list's similarity bonus to the candidates, adding the documents only
 /// that list found. Lists are sorted by similarity, so a list ends at its floor, unless
 /// nothing else matched: a nearest match below the floor beats an empty page.
 fn add_similarity(
    candidates: &mut Vec<Candidate>,
+   by_key: &mut HashMap<u64, usize>,
    vectors: &[SimilarityVector],
    lists: &[Vec<VectorScore>],
    view: &EpochView,
@@ -892,8 +911,6 @@ fn add_similarity(
    if vectors.is_empty() {
       return false;
    }
-
-   let mut by_key: HashMap<u64, usize> = candidates.iter().enumerate().map(|(position, candidate)| (candidate.key, position)).collect();
 
    let has_match = !candidates.is_empty()
       || vectors.iter().zip(lists).any(|(vector, scores)| scores.first().is_some_and(|score| score.score >= vector.floor));
@@ -906,7 +923,7 @@ fn add_similarity(
       for (index, score) in scores.iter().take_while(|score| score.score >= floor).enumerate() {
          let key = get_key(&view.segments, score.segment_index, score.ordinal);
 
-         let candidate = find_or_add_candidate(candidates, &mut by_key, key, score.segment_index, score.ordinal);
+         let candidate = find_or_add_candidate(candidates, by_key, key, score.segment_index, score.ordinal);
          let rank = index + 1;
 
          candidate.offer_best_child(rank, score.best_child_index);
@@ -951,12 +968,14 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
    )
    .await?;
 
+   apply_word_rules(&segments, &view.schema, request).await?;
+
    let synonym_terms = expand_request(synonyms.as_deref(), request);
    let no_synonyms = HashMap::new();
 
    let is_words_first = request.match_mode == MatchMode::ExactWordsFirst;
 
-   let (lexical, exact, vector, similarity) = futures::try_join!(
+   let (lexical, exact, vector, similarity, unknown_word, keyword_hits) = futures::try_join!(
       get_lexical_list(&segments, view, request, &synonym_terms),
       async {
          // In exact mode the main list already searches only exact tokens.
@@ -972,10 +991,10 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
          }
       },
       try_join_all(request.vectors.iter().map(|vector| get_vector_list(&segments, view, request, &vector.query))),
+      find_unknown_word(&segments, view, request),
+      list_keyword_hits(&segments, request),
    )?;
 
-   let is_unknown_word = has_unknown_word(&segments, view, request).await?;
-   let unknown_word = request.fusion.unknown_word.as_ref().filter(|_| is_unknown_word);
    let lexical_weight = unknown_word.map_or(request.fusion.lexical_weight, |unknown_word| unknown_word.lexical_weight);
    let vector_weight = unknown_word.and_then(|unknown_word| unknown_word.vector_weight).unwrap_or(request.fusion.vector_weight);
 
@@ -1008,7 +1027,12 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
       _ => Some(&exact.terms),
    };
 
-   let is_below_floor = add_similarity(&mut candidates, &request.vectors, &similarity, view, is_unknown_word, request.fusion.below_floor);
+   let mut by_key: HashMap<u64, usize> = candidates.iter().enumerate().map(|(position, candidate)| (candidate.key, position)).collect();
+
+   add_keyword_hits(&mut candidates, &mut by_key, &keyword_hits, view);
+
+   let is_below_floor =
+      add_similarity(&mut candidates, &mut by_key, &request.vectors, &similarity, view, unknown_word.is_some(), request.fusion.below_floor);
    load_sort_keys(&mut candidates[keyed..], tier_terms, &segments, &view.schema, request).await?;
 
    let candidate_count = candidates.len();
