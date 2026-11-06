@@ -12,6 +12,7 @@ use serde::Serialize;
 use crate::build::log::get_index_prefix;
 use crate::cache::lru_cache::LruCache;
 use crate::errors::{QuarryError, Result};
+use crate::formats::document_store::Tokens;
 use crate::formats::document_store::{get_id_hash, DocumentRow};
 use crate::formats::fast_values::FastValueKind;
 use crate::formats::roaring::TombstoneSet;
@@ -24,7 +25,9 @@ use crate::query::field_match::list_field_match_bonuses;
 use crate::query::keyword_match::{list_keyword_hits, KeywordHit};
 use crate::query::lexical::{plan_terms, plan_typed_terms, LexicalScore, PlannedTerm};
 use crate::query::maxscore::{retrieve_lexical, LexicalContext};
-use crate::query::phrase::{get_phrase_bonus, get_proximity_bonus, list_phrase_pairs, prefetch_phrase_positions, PhraseCandidate};
+use crate::query::phrase::{
+   get_phrase_bonus, get_proximity_bonus, list_phrase_pairs, list_phrase_tokens, prefetch_phrase_positions, PhraseCandidate,
+};
 use crate::query::request::{
    to_exact_request, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, PhraseMode, QueryVector, SimilarityVector, UnknownWord,
 };
@@ -605,8 +608,9 @@ async fn apply_phrase(
    segments: &[Arc<SegmentState>],
    view: &EpochView,
    request: &NormalizedRequest,
+   phrase_tokens: &Tokens,
 ) -> Result<()> {
-   let pairs = list_phrase_pairs(&view.schema, request);
+   let pairs = list_phrase_pairs(&view.schema, request, phrase_tokens);
 
    if !request.phrase.enabled || pairs.is_empty() {
       return Ok(());
@@ -859,6 +863,7 @@ async fn rank_words_first(
    segments: &[Arc<SegmentState>],
    view: &EpochView,
    request: &NormalizedRequest,
+   phrase_tokens: &Tokens,
    weight: f64,
 ) -> Result<Vec<Candidate>> {
    let lists = [
@@ -873,7 +878,7 @@ async fn rank_words_first(
    let limit = request.depth.max(request.phrase.window);
    let mut ordered = sort_final(words, segments, &view.schema, limit, true).await?;
 
-   apply_phrase(&mut ordered, segments, view, request).await?;
+   apply_phrase(&mut ordered, segments, view, request, phrase_tokens).await?;
 
    // Documents still tied here keep a fixed index order, so only a tie at the cut reads IDs.
    let mut ordered = sort_final(ordered, segments, &view.schema, request.depth, true).await?;
@@ -976,6 +981,7 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
 
    let synonym_terms = expand_request(synonyms.as_deref(), request);
    let no_synonyms = HashMap::new();
+   let phrase_tokens = list_phrase_tokens(request, &synonym_terms);
 
    let is_words_first = request.match_mode == MatchMode::ExactWordsFirst;
 
@@ -1003,7 +1009,7 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
    let vector_weight = unknown_word.and_then(|unknown_word| unknown_word.vector_weight).unwrap_or(request.fusion.vector_weight);
 
    let mut candidates = if is_words_first {
-      rank_words_first(&lexical, &exact, &segments, view, request, lexical_weight).await?
+      rank_words_first(&lexical, &exact, &segments, view, request, &phrase_tokens, lexical_weight).await?
    } else {
       let lists = [
          FusedList { name: FusedListName::Lexical, weight: lexical_weight, items: to_fused_items(&lexical.scores, from_lexical) },
@@ -1050,7 +1056,7 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
    } else {
       let mut fused = sort_final(candidates, &segments, &view.schema, page_end.max(request.phrase.window), true).await?;
 
-      apply_phrase(&mut fused, &segments, view, request).await?;
+      apply_phrase(&mut fused, &segments, view, request, &phrase_tokens).await?;
       fused
    };
 

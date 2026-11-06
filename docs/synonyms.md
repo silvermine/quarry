@@ -152,8 +152,13 @@ for each variant v the request sends tokens for, with entries in the set:
 
 Synonym terms join the plan as terms of their variant ([Ranking](ranking.md#the-plan)).
 They take part in lexical retrieval, skipping, and fusion like any other term, but not in
-phrase rescoring, pair terms, or the exact-match test, which use only the tokens the
-request sent.
+pair terms or the exact-match test, which use only the tokens the request sent.
+
+A one-word synonym of one query word also joins that word in
+[phrase rescoring](ranking.md#phrase-rescore) as one of its alternatives, so a passage
+that says the synonym next to the query's other words earns the phrase bonus. An
+alternative of several words stays out of phrase rescoring, since it has no one position
+to join.
 
 ### Scoring
 
@@ -168,7 +173,9 @@ and idf(*t*) = ln(1 + (*N* − df(*t*) + 0.5) / (df(*t*) + 0.5)), with df summed
 epoch's segments and *N* the epoch's unit count for the field. The ratio stops a rare
 alternative from outscoring a common word the searcher typed; an alternative more common
 than its origin keeps its own lower IDF. A document holding both a term and its
-alternative gains from both.
+alternative gains from both, unlike [alternatives the request
+sends](ranking.md#words-with-alternatives): a synonym is a different word with its own
+evidence, and a form of a word isn't.
 
 `synonymWeight` and `maxExpansions` come from the schema's `queryDefaults` (0.5 and 16),
 and a request can override the weight ([Query execution](query.md#request)). Synonyms are

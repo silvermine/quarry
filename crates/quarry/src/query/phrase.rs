@@ -8,6 +8,7 @@ use std::sync::Arc;
 use futures::future::{try_join, try_join_all};
 
 use crate::errors::{QuarryError, Result};
+use crate::formats::document_store::Tokens;
 use crate::formats::lexical::dictionary::DictionaryEntry;
 use crate::formats::lexical::postings::{BlockedListHead, POSTINGS_PER_BLOCK};
 use crate::formats::lexical::term_key::get_term_key;
@@ -17,6 +18,7 @@ use crate::query::idf::get_idf;
 use crate::query::request::NormalizedRequest;
 use crate::query::segment_state::SegmentState;
 use crate::schema::index_schema::{FieldDefinition, IndexSchema, PhraseMode, TextField, Unit};
+use crate::synonyms::expand::SynonymTerm;
 
 /// A phrase candidate: a document in the rescore window.
 #[derive(Clone)]
@@ -99,19 +101,45 @@ fn get_positioned_field<'a>(schema: &'a IndexSchema, name: &str, variant: &str) 
       .filter(|field| field.variants.get(variant).is_some_and(|config| config.positions))
 }
 
-/// List the adjacent token pairs of every variant that has positions in at least one
-/// searched field and two or more query tokens, in variant order then token order.
-pub fn list_phrase_pairs(schema: &IndexSchema, request: &NormalizedRequest) -> Vec<PhrasePair> {
+/// Add each one-word synonym to the positions of the word it stands for, so a phrase can
+/// match through it. A synonym of several words has no one position to join.
+pub fn list_phrase_tokens<'a>(request: &'a NormalizedRequest, synonym_terms: &HashMap<String, Vec<SynonymTerm>>) -> Cow<'a, Tokens> {
+   if synonym_terms.is_empty() || !request.phrase.enabled {
+      return Cow::Borrowed(&request.tokens);
+   }
+
+   let with_synonym = |variant: &str, position: &TokenPosition| -> TokenPosition {
+      let terms = synonym_terms.get(variant).map(Vec::as_slice).unwrap_or(&[]);
+      let joining = terms
+         .iter()
+         .filter(|term| term.sequence.len() == 1 && matches!(term.origin.as_slice(), [origin] if position.tokens().contains(origin)));
+      let tokens: Vec<String> = position.tokens().iter().cloned().chain(joining.map(|term| term.token.clone())).collect();
+
+      TokenPosition::from_generated(tokens).unwrap_or_else(|| position.clone())
+   };
+
+   Cow::Owned(
+      request
+         .tokens
+         .iter()
+         .map(|(variant, positions)| (variant.clone(), positions.iter().map(|position| with_synonym(variant, position)).collect()))
+         .collect(),
+   )
+}
+
+/// List the adjacent word pairs of every variant that has positions in at least one
+/// searched field and two or more query words, in variant order then word order.
+pub fn list_phrase_pairs(schema: &IndexSchema, request: &NormalizedRequest, phrase_tokens: &Tokens) -> Vec<PhrasePair> {
    let mut pairs = Vec::new();
 
    let is_positioned = |variant: &str| request.fields.iter().any(|name| get_positioned_field(schema, name, variant).is_some());
 
-   let mut variants: Vec<&String> = request.tokens.keys().collect();
+   let mut variants: Vec<&String> = phrase_tokens.keys().collect();
 
    variants.sort();
 
    for variant in variants {
-      let tokens = &request.tokens[variant.as_str()];
+      let tokens = &phrase_tokens[variant.as_str()];
 
       if !is_positioned(variant) {
          continue;

@@ -11,6 +11,7 @@ use quarry::producer::producer::Producer;
 use quarry::query::request::SearchRequest;
 use quarry::schema::index_schema::parse_index_schema;
 use quarry::storage::blob_store::BlobStore;
+use quarry::synonyms::synonym_set::parse_synonym_set;
 use quarry::testing::memory_blob_store::MemoryBlobStore;
 
 fn get_schema() -> Value {
@@ -246,6 +247,49 @@ async fn pair_terms_cross_positions_and_score_each_query_pair_once() {
    assert!(flat["a"] > 0.1, "{}", flat["a"]);
    assert!((stacked["a"] - flat["a"]).abs() < 1e-6);
    assert!(within["a"] < 1e-6, "{}", within["a"]);
+}
+
+#[tokio::test]
+async fn a_one_word_synonym_matches_phrases_and_a_longer_one_does_not() {
+   let durable: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+   let serving: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+   let producer = Producer::new(durable.clone());
+   let schema = parse_index_schema(get_schema()).unwrap();
+   let mut transaction = producer.begin_replace("test", Some(schema), Some(1)).await.unwrap();
+   let documents = [
+      make_document("near", json!(["sprint", "fast"])),
+      make_document("spread", json!(["sprint", "x", "y", "z", "fast"])),
+      make_document("words", json!(["move", "quickly", "fast"])),
+   ];
+
+   for document in documents.iter().chain(&list_filler()) {
+      transaction.upsert_value(document, Some(1)).unwrap();
+   }
+   transaction.commit().await.unwrap();
+
+   let engine = Engine::new(EngineOptions::new(durable, serving));
+
+   engine.build("test").await.unwrap();
+
+   let set = parse_synonym_set(
+      br#"{"formatVersion":1,"variants":{"forms":[
+         {"from":["run"],"to":[["sprint"]]},
+         {"from":["jog"],"to":[["move","quickly"]]}
+      ]}}"#,
+   )
+   .unwrap();
+
+   producer.write_synonyms("test", &set).await.unwrap();
+
+   engine.build("test").await.unwrap();
+
+   let one_word = get_phrase_gain(&engine, json!(["run", "fast"]), "adjacent", "near").await;
+   let not_neighbors = get_phrase_gain(&engine, json!(["run", "fast"]), "adjacent", "spread").await;
+   let several_words = get_phrase_gain(&engine, json!(["jog", "fast"]), "adjacent", "words").await;
+
+   assert!(one_word > 0.9, "{one_word}");
+   assert_eq!(not_neighbors, 0.0);
+   assert_eq!(several_words, 0.0);
 }
 
 #[tokio::test]
