@@ -1,6 +1,7 @@
 //! Phrase rescoring: the adjacent and proximity bonuses from token positions for
 //! candidates in the phrase window (docs/ranking.md#phrase-rescore).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -10,9 +11,9 @@ use crate::errors::{QuarryError, Result};
 use crate::formats::lexical::dictionary::DictionaryEntry;
 use crate::formats::lexical::postings::{BlockedListHead, POSTINGS_PER_BLOCK};
 use crate::formats::lexical::term_key::get_term_key;
+use crate::formats::token_position::{list_distinct_words, TokenPosition};
 use crate::js_math::{js_max, js_min};
 use crate::query::idf::get_idf;
-use crate::query::lexical::get_distinct_tokens;
 use crate::query::request::NormalizedRequest;
 use crate::query::segment_state::SegmentState;
 use crate::schema::index_schema::{FieldDefinition, IndexSchema, PhraseMode, TextField, Unit};
@@ -31,10 +32,13 @@ pub struct PhraseCandidate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhrasePair {
    pub variant: String,
-   pub first: String,
-   pub second: String,
+   /// The first word's alternatives.
+   pub first: Vec<String>,
 
-   /// Whether the second token directly follows the first in the query.
+   /// The second word's alternatives.
+   pub second: Vec<String>,
+
+   /// Whether the second word directly follows the first in the query.
    pub is_query_adjacent: bool,
 }
 
@@ -119,7 +123,12 @@ pub fn list_phrase_pairs(schema: &IndexSchema, request: &NormalizedRequest) -> V
       }
 
       for window in tokens.windows(2) {
-         pairs.push(PhrasePair { variant: variant.clone(), first: window[0].clone(), second: window[1].clone(), is_query_adjacent: true });
+         pairs.push(PhrasePair {
+            variant: variant.clone(),
+            first: window[0].tokens().to_vec(),
+            second: window[1].tokens().to_vec(),
+            is_query_adjacent: true,
+         });
       }
    }
 
@@ -186,7 +195,7 @@ async fn list_phrase_reads(
             continue;
          };
 
-         for token in [&pair.first, &pair.second] {
+         for token in pair.first.iter().chain(&pair.second) {
             lookups.push((format!("{}.{}", name, pair.variant), field.unit == Unit::Child, token));
          }
       }
@@ -223,12 +232,14 @@ async fn list_phrase_reads(
    .await
 }
 
-/// List proximity pairs: every pair of distinct tokens, or, for long queries, the pairs of
-/// distinct tokens at most three apart in the query, so cost stays linear in query length.
-fn list_proximity_pairs(variant: &str, tokens: &[String]) -> Vec<PhrasePair> {
-   let distinct = get_distinct_tokens(tokens);
+/// List proximity pairs: every pair of distinct words, or, for long queries, the pairs of
+/// distinct words at most three apart in the query, so cost stays linear in query length.
+fn list_proximity_pairs(variant: &str, tokens: &[TokenPosition]) -> Vec<PhrasePair> {
+   let distinct = list_distinct_words(tokens);
    let max_gap = if distinct.len() > MAX_ALL_PAIRS_TOKENS { 3 } else { distinct.len() };
-   let adjacent: HashSet<(&str, &str)> = tokens.windows(2).map(|window| (window[0].as_str(), window[1].as_str())).collect();
+   let is_adjacent = |first: &TokenPosition, second: &TokenPosition| {
+      tokens.windows(2).any(|window| window[0].is_same_word(first) && window[1].is_same_word(second))
+   };
 
    let mut pairs = Vec::new();
 
@@ -236,9 +247,9 @@ fn list_proximity_pairs(variant: &str, tokens: &[String]) -> Vec<PhrasePair> {
       for j in (i + 1)..distinct.len().min(i + max_gap + 1) {
          pairs.push(PhrasePair {
             variant: variant.to_string(),
-            first: distinct[i].to_string(),
-            second: distinct[j].to_string(),
-            is_query_adjacent: adjacent.contains(&(distinct[i], distinct[j])),
+            first: distinct[i].tokens().to_vec(),
+            second: distinct[j].tokens().to_vec(),
+            is_query_adjacent: is_adjacent(distinct[i], distinct[j]),
          });
       }
    }
@@ -294,6 +305,51 @@ fn get_token_key(field_variant: &str, token: &str) -> String {
    format!("{field_variant}\u{0}{token}")
 }
 
+/// Merge the positions of a word's alternatives, unit by unit: sorted, and with a position
+/// that holds several of them listed once.
+fn merge_positions(reads: &[&PositionsByUnit]) -> PositionsByUnit {
+   let mut units: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+
+   for read in reads {
+      for (unit, positions) in read.iter() {
+         units.entry(*unit).or_default().extend_from_slice(positions.as_slice());
+      }
+   }
+
+   let ordinals: Vec<u32> = units.keys().copied().collect();
+   let group: Arc<Vec<Vec<u32>>> = Arc::new(
+      units
+         .into_values()
+         .map(|mut positions| {
+            positions.sort_unstable();
+            positions.dedup();
+            positions
+         })
+         .collect(),
+   );
+
+   ordinals.into_iter().enumerate().map(|(index, unit)| (unit, UnitPositions { group: group.clone(), index })).collect()
+}
+
+/// A word's positions in one field variant, and the document frequency of its most common
+/// alternative there, which is what the word's weight rests on.
+struct WordRead<'a> {
+   positions: Cow<'a, PositionsByUnit>,
+   document_frequency: u32,
+}
+
+/// Gather a word from its alternatives' reads, or `None` when the field holds none of them.
+fn get_word_read<'a>(tokens: &[String], field_variant: &str, reads: &HashMap<&str, &'a TokenRead>) -> Option<WordRead<'a>> {
+   let held: Vec<&TokenRead> = tokens.iter().filter_map(|token| reads.get(get_token_key(field_variant, token).as_str()).copied()).collect();
+   let document_frequency = held.iter().map(|read| read.entry.document_frequency).max()?;
+   let positions = match held.as_slice() {
+      [only] => Cow::Borrowed(&only.positions),
+      _ => Cow::Owned(merge_positions(&held.iter().map(|read| &read.positions).collect::<Vec<_>>())),
+   };
+
+   Some(WordRead { positions, document_frequency })
+}
+
 #[derive(Clone, Copy)]
 struct PairScore {
    weight: f64,
@@ -335,7 +391,7 @@ pub async fn get_proximity_bonus(
             continue;
          }
 
-         for token in [&pair.first, &pair.second] {
+         for token in pair.first.iter().chain(&pair.second) {
             let key = get_token_key(&field_variant, token);
 
             if seen.insert(key.clone()) {
@@ -377,18 +433,17 @@ pub async fn get_proximity_bonus(
                continue;
             }
 
-            let first_read = reads.get(get_token_key(&field_variant, &pair.first).as_str());
-            let second_read = reads.get(get_token_key(&field_variant, &pair.second).as_str());
+            let first_read = get_word_read(&pair.first, &field_variant, &reads);
+            let second_read = get_word_read(&pair.second, &field_variant, &reads);
 
             let (Some(first_read), Some(second_read)) = (first_read, second_read) else {
                continue;
             };
 
-            let first = &first_read.positions;
-            let second = &second_read.positions;
+            let first = first_read.positions.as_ref();
+            let second = second_read.positions.as_ref();
             let cost = get_best_unit_cost(first, second);
-            let weight =
-               get_idf(first_read.entry.document_frequency as f64, units) + get_idf(second_read.entry.document_frequency as f64, units);
+            let weight = get_idf(first_read.document_frequency as f64, units) + get_idf(second_read.document_frequency as f64, units);
             let proximity = if cost < request.phrase.max_gap { 1.0 / (1.0 + cost) } else { 0.0 };
 
             if weight * proximity > best.weight * best.proximity {
@@ -513,8 +568,26 @@ fn has_adjacent_positions(first: &PositionsByUnit, second: &PositionsByUnit) -> 
    })
 }
 
+/// List the dictionary entries of a word's alternatives that the field holds.
+async fn list_word_entries(segment: &SegmentState, field_variant: &str, tokens: &[String]) -> Result<Vec<DictionaryEntry>> {
+   let entries = try_join_all(tokens.iter().map(|token| segment.reader.find_term(get_term_key(field_variant, token, 0)))).await?;
+
+   Ok(entries.into_iter().flatten().collect())
+}
+
+/// Read a word's positions in a unit range, across its alternatives.
+async fn read_word_positions(segment: &SegmentState, entries: &[DictionaryEntry], range: OrdinalRange) -> Result<PositionsByUnit> {
+   let mut reads = try_join_all(entries.iter().map(|entry| read_positions_in_range(segment, entry, range.start, range.end))).await?;
+
+   if reads.len() == 1 {
+      return Ok(reads.remove(0));
+   }
+
+   Ok(merge_positions(&reads.iter().collect::<Vec<_>>()))
+}
+
 /// Compute a candidate's phrase bonus: (phraseWeight x matchedPairs) / totalPairs, where a
-/// pair matches when, in any searched positions-enabled field, the first token is
+/// pair matches when, in any searched positions-enabled field, the first word is
 /// followed immediately by the second within one value or one child
 /// (docs/ranking.md#phrase-rescore).
 pub async fn get_phrase_bonus(
@@ -534,25 +607,16 @@ pub async fn get_phrase_bonus(
          let field_variant = format!("{}.{}", name, pair.variant);
          let range = get_candidate_range(candidate, field.unit == Unit::Child);
 
-         let (first_entry, second_entry) = try_join(
-            segment.reader.find_term(get_term_key(&field_variant, &pair.first, 0)),
-            segment.reader.find_term(get_term_key(&field_variant, &pair.second, 0)),
-         )
-         .await?;
+         let (first_entries, second_entries) =
+            try_join(list_word_entries(segment, &field_variant, &pair.first), list_word_entries(segment, &field_variant, &pair.second))
+               .await?;
 
-         let (Some(first_entry), Some(second_entry)) = (first_entry, second_entry) else {
-            continue;
-         };
-
-         if range.start == range.end {
+         if first_entries.is_empty() || second_entries.is_empty() || range.start == range.end {
             continue;
          }
 
-         let (first, second) = try_join(
-            read_positions_in_range(segment, &first_entry, range.start, range.end),
-            read_positions_in_range(segment, &second_entry, range.start, range.end),
-         )
-         .await?;
+         let (first, second) =
+            try_join(read_word_positions(segment, &first_entries, range), read_word_positions(segment, &second_entries, range)).await?;
 
          if has_adjacent_positions(&first, &second) {
             return Ok::<_, QuarryError>(true);
@@ -588,23 +652,45 @@ mod tests {
    }
 
    #[test]
+   fn proximity_pairs_join_words_and_never_pair_within_one() {
+      let tokens: Vec<TokenPosition> = serde_json::from_value(serde_json::json!([["a", "b"], "c", ["b", "a"]])).unwrap();
+      let pairs = list_proximity_pairs("v", &tokens);
+
+      assert_eq!(pairs.len(), 1);
+      assert_eq!(pairs[0].first, ["a", "b"]);
+      assert_eq!(pairs[0].second, ["c"]);
+      assert!(pairs[0].is_query_adjacent);
+   }
+
+   #[test]
+   fn merged_positions_are_sorted_and_list_a_shared_position_once() {
+      let unit = |positions: Vec<u32>| UnitPositions { group: Arc::new(vec![positions]), index: 0 };
+      let first: PositionsByUnit = BTreeMap::from([(1, unit(vec![2, 5])), (4, unit(vec![0]))]);
+      let second: PositionsByUnit = BTreeMap::from([(1, unit(vec![2, 3]))]);
+      let merged = merge_positions(&[&first, &second]);
+
+      assert_eq!(merged[&1].as_slice(), [2, 3, 5]);
+      assert_eq!(merged[&4].as_slice(), [0]);
+   }
+
+   #[test]
    fn proximity_pairs_mark_query_neighbors() {
-      let tokens: Vec<String> = ["a", "b", "c", "a"].iter().map(|token| token.to_string()).collect();
+      let tokens: Vec<TokenPosition> = ["a", "b", "c", "a"].iter().map(|token| TokenPosition::from(*token)).collect();
       let pairs = list_proximity_pairs("v", &tokens);
       let listed: Vec<(&str, &str, bool)> =
-         pairs.iter().map(|pair| (pair.first.as_str(), pair.second.as_str(), pair.is_query_adjacent)).collect();
+         pairs.iter().map(|pair| (pair.first[0].as_str(), pair.second[0].as_str(), pair.is_query_adjacent)).collect();
 
       assert_eq!(listed, vec![("a", "b", true), ("a", "c", false), ("b", "c", true)]);
    }
 
    #[test]
    fn proximity_pairs_of_long_queries_stay_nearby() {
-      let tokens: Vec<String> = (0..10).map(|index| format!("t{index}")).collect();
+      let tokens: Vec<TokenPosition> = (0..10).map(|index| TokenPosition::from(format!("t{index}"))).collect();
       let pairs = list_proximity_pairs("v", &tokens);
 
       assert!(pairs.iter().all(|pair| {
-         let first: usize = pair.first[1..].parse().unwrap();
-         let second: usize = pair.second[1..].parse().unwrap();
+         let first: usize = pair.first[0][1..].parse().unwrap();
+         let second: usize = pair.second[0][1..].parse().unwrap();
 
          second - first <= 3
       }));

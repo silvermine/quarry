@@ -7,13 +7,15 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use futures::future::try_join_all;
 use hashbrown::HashMap as HashbrownMap;
+use indexmap::IndexMap;
 
 use crate::errors::Result;
 use crate::formats::lexical::dictionary::DictionaryEntry;
-use crate::formats::lexical::pairs::list_query_pairs;
+use crate::formats::lexical::pairs::{list_query_pairs, QueryPair};
 use crate::formats::lexical::postings::PostingArrays;
 use crate::formats::lexical::term_key::get_term_key;
-use crate::js_math::js_min;
+use crate::formats::token_position::{list_token_groups, TokenPosition};
+use crate::js_math::{js_max, js_min};
 use crate::query::idf::get_idf;
 use crate::query::request::{to_typed_request, NormalizedRequest};
 use crate::query::segment_state::SegmentState;
@@ -35,6 +37,10 @@ pub struct PlannedTerm {
 
    /// Set when the term is a synonym's alternative rather than a token the query sent.
    pub synonym: Option<SynonymTerm>,
+
+   /// Which group of alternatives in its field variant the term belongs to, when the group
+   /// has several: a unit earns only its best alternative's score for the group.
+   pub group: Option<u32>,
 }
 
 /// A document's lexical score, with its best child.
@@ -61,19 +67,12 @@ impl<'a> From<&'a PostingArrays> for PostingSlices<'a> {
    }
 }
 
-/// The distinct tokens in first-seen order, as `[ ...new Set(tokens) ]` lists them.
-pub(crate) fn get_distinct_tokens(tokens: &[String]) -> Vec<&str> {
-   let mut seen = HashSet::with_capacity(tokens.len());
-
-   tokens.iter().filter(|token| seen.insert(token.as_str())).map(|token| token.as_str()).collect()
-}
-
 fn get_pair_words<'a>(segment: &'a SegmentState, key: &str) -> &'a [String] {
    segment.reader.entry.pair_words.as_ref().and_then(|words| words.get(key)).map(|words| &words[..]).unwrap_or(&[])
 }
 
 /// List, per segment, the common words a query need not score on their own: those its
-/// pair terms already cover, because the query has another distinct token to pair them
+/// pair terms already cover, because the query has a token outside their group to pair them
 /// with (docs/ranking.md#pair-terms). A common word's own posting list is the longest in
 /// the segment, and its pairs carry the signal that matters, the words around it.
 fn list_covered_common_words<'a>(
@@ -87,7 +86,7 @@ fn list_covered_common_words<'a>(
       .filter(|(_, source)| {
          let tokens = request.tokens.get(source).map(|tokens| &tokens[..]).unwrap_or(&[]);
 
-         get_distinct_tokens(tokens).len() > 1
+         list_token_groups(tokens).len() > 1
       })
       .collect();
 
@@ -111,6 +110,7 @@ struct TermCandidate {
    unit: Unit,
    weight: f64,
    synonym: Option<SynonymTerm>,
+   group: Option<u32>,
    is_covered: bool,
 }
 
@@ -144,20 +144,25 @@ pub async fn plan_terms(
          let key = format!("{field_name}.{variant}");
          let weight = request.boosts.get(&key).copied().unwrap_or(field.variants[variant.as_str()].weight);
 
-         for token in get_distinct_tokens(&request.tokens[variant.as_str()]) {
-            for segment_index in 0..segments.len() {
-               let is_covered = covered.as_ref().is_some_and(|covered| covered[segment_index].contains(token));
+         for (index, tokens) in list_token_groups(&request.tokens[variant.as_str()]).into_iter().enumerate() {
+            let group = (tokens.len() > 1).then_some(index as u32);
 
-               candidates.push(TermCandidate {
-                  segment_index,
-                  field: field_name.to_string(),
-                  variant: variant.clone(),
-                  token: token.to_string(),
-                  unit: field.unit,
-                  weight,
-                  synonym: None,
-                  is_covered,
-               });
+            for token in tokens {
+               for segment_index in 0..segments.len() {
+                  let is_covered = covered.as_ref().is_some_and(|covered| covered[segment_index].contains(token));
+
+                  candidates.push(TermCandidate {
+                     segment_index,
+                     field: field_name.to_string(),
+                     variant: variant.clone(),
+                     token: token.to_string(),
+                     unit: field.unit,
+                     weight,
+                     synonym: None,
+                     group,
+                     is_covered,
+                  });
+               }
             }
          }
 
@@ -171,6 +176,7 @@ pub async fn plan_terms(
                   unit: field.unit,
                   weight,
                   synonym: Some(synonym.clone()),
+                  group: None,
                   is_covered: false,
                });
             }
@@ -190,7 +196,7 @@ pub async fn plan_terms(
          for (segment_index, segment) in segments.iter().enumerate() {
             let common: HashSet<String> = get_pair_words(segment, &key).iter().cloned().collect();
 
-            for token in list_query_pairs(tokens, &common) {
+            for QueryPair { token, group } in list_query_pairs(tokens, &common) {
                candidates.push(TermCandidate {
                   segment_index,
                   field: field_name.to_string(),
@@ -199,6 +205,7 @@ pub async fn plan_terms(
                   unit: field.unit,
                   weight,
                   synonym: None,
+                  group,
                   is_covered: false,
                });
             }
@@ -230,6 +237,7 @@ pub async fn plan_terms(
             weight: candidate.weight,
             entry,
             synonym: candidate.synonym,
+            group: candidate.group,
          };
 
          Some((term, candidate.is_covered))
@@ -360,7 +368,7 @@ pub(crate) async fn plan_typed_terms(
    request: &NormalizedRequest,
    fields: &[String],
    variant: &str,
-   tokens: &[String],
+   tokens: &[TokenPosition],
 ) -> Result<Vec<PlannedTerm>> {
    let terms = plan_terms(segments, schema, &to_typed_request(request, fields, variant, tokens), &HashMap::new()).await?;
 
@@ -468,6 +476,15 @@ impl Accumulator {
       };
 
       self.sums[slot] += contribution;
+   }
+
+   /// Keep the largest contribution for a unit, rather than their sum.
+   #[inline]
+   pub fn raise(&mut self, ordinal: u32, contribution: f64) {
+      match self.slots.get(ordinal) {
+         Some(slot) => self.sums[slot] = js_max(self.sums[slot], contribution),
+         None => self.add(ordinal, contribution),
+      }
    }
 
    #[inline]
@@ -599,9 +616,16 @@ fn collapse_children(children: Option<&Accumulator>, segment: &SegmentState) -> 
    best
 }
 
+/// A group of alternatives in one segment and field variant, while their scores are compared.
+struct GroupBest<'a> {
+   term: &'a PlannedTerm,
+   best: Accumulator,
+}
+
 /// Score documents from postings: every contribution, (weight x impact) / impactScale, is
 /// added to its unit in plan order, then children collapse into their documents with the
-/// breadth bonus (docs/ranking.md#document-and-child-scores).
+/// breadth bonus (docs/ranking.md#document-and-child-scores). Alternatives of one word add
+/// only the unit's best, after the other terms.
 ///
 /// Returns every matched document's score, unfiltered by eligibility.
 pub fn score_documents(
@@ -621,16 +645,46 @@ pub fn score_documents(
       *expected.entry((term.segment_index, term.unit)).or_default() += postings[index].ordinals.len();
    }
 
+   let mut groups: IndexMap<(usize, &str, &str, u32), GroupBest<'_>> = IndexMap::new();
+
    for (index, term) in terms.iter().enumerate() {
-      let bound = expected[&(term.segment_index, term.unit)];
-      let accumulator = get_accumulator(&mut sums[term.segment_index], &term.segment, term.unit, bound);
       let PostingSlices { ordinals, impacts } = postings[index];
       let weight = term.weight;
       let scale = term.segment.reader.entry.impact_scale;
 
+      let bound = expected[&(term.segment_index, term.unit)];
+
+      if let Some(group) = term.group {
+         let key = (term.segment_index, term.field.as_str(), term.variant.as_str(), group);
+         let entry = groups.entry(key).or_insert_with(|| {
+            let segment = &term.segment.reader.entry;
+            let size = if term.unit == Unit::Child { segment.child_count } else { segment.doc_count };
+
+            GroupBest { term, best: Accumulator::new(size as usize, bound) }
+         });
+
+         for (&ordinal, &impact) in ordinals.iter().zip(impacts) {
+            entry.best.raise(ordinal, (weight * impact as f64) / scale);
+         }
+         continue;
+      }
+
+      let accumulator = get_accumulator(&mut sums[term.segment_index], &term.segment, term.unit, bound);
+
       for (&ordinal, &impact) in ordinals.iter().zip(impacts) {
          accumulator.add(ordinal, (weight * impact as f64) / scale);
       }
+   }
+
+   for group in groups.into_values() {
+      let term = group.term;
+      let bound = expected[&(term.segment_index, term.unit)];
+      let accumulator = get_accumulator(&mut sums[term.segment_index], &term.segment, term.unit, bound);
+
+      for (ordinal, score) in group.best.iter() {
+         accumulator.add(ordinal, score);
+      }
+      group.best.release();
    }
 
    for (segment_index, segment_sums) in sums.iter().enumerate() {
@@ -727,12 +781,5 @@ mod tests {
       assert_eq!(pool.state.lock().unwrap().bytes, 16);
       assert_eq!(pool.take(4).size(), 4);
       assert_eq!(pool.state.lock().unwrap().bytes, 0);
-   }
-
-   #[test]
-   fn distinct_tokens_keep_first_seen_order() {
-      let tokens: Vec<String> = ["b", "a", "b", "c", "a"].iter().map(|token| token.to_string()).collect();
-
-      assert_eq!(get_distinct_tokens(&tokens), vec!["b", "a", "c"]);
    }
 }

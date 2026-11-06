@@ -572,7 +572,7 @@ mod tests {
       let index = SynonymIndex::new(&set);
 
       for query in cases["synonyms"]["queries"].as_array().unwrap() {
-         let tokens: Vec<String> = serde_json::from_value(query["tokens"].clone()).unwrap();
+         let tokens: crate::formats::token_position::TokenList = serde_json::from_value(query["tokens"].clone()).unwrap();
          let terms = index.expand(query["variant"].as_str().unwrap(), &tokens, query["max"].as_u64().unwrap() as usize);
          let terms: Vec<Value> =
             terms.iter().map(|term| json!({ "token": term.token, "sequence": term.sequence, "origin": term.origin })).collect();

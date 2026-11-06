@@ -837,10 +837,14 @@ async fn find_unknown_word<'a>(
 
    let terms = plan_typed_terms(segments, &view.schema, request, &request.fields, &unknown_word.variant, tokens).await?;
 
-   let is_unknown = tokens.iter().any(|token| {
-      let units: u64 = terms.iter().filter(|term| term.token == *token).map(|term| term.entry.document_frequency as u64).sum();
+   // Nested forms share their units, so a word's count is its most common form's.
+   let is_unknown = tokens.iter().any(|position| {
+      let units = position
+         .tokens()
+         .iter()
+         .map(|token| terms.iter().filter(|term| term.token == *token).map(|term| term.entry.document_frequency as u64).sum::<u64>());
 
-      units < unknown_word.max_units
+      units.max().unwrap_or(0) < unknown_word.max_units
    });
 
    Ok(Some(unknown_word).filter(|_| is_unknown))

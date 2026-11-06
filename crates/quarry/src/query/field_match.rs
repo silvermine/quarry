@@ -1,15 +1,16 @@
 //! Field matching: a bonus for documents whose whole field closely matches the query as a
 //! set of words, tolerating a word missing or wrong (docs/ranking.md#field-matching).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::future::try_join_all;
 
 use crate::errors::Result;
 use crate::formats::fast_values::{get_word_count_column, FastValueColumn, FastValueKind};
+use crate::formats::token_position::{list_distinct_words, list_words_holding};
 use crate::query::exact::{list_term_matches, ExactCandidate};
-use crate::query::lexical::{get_distinct_tokens, plan_typed_terms};
+use crate::query::lexical::plan_typed_terms;
 use crate::query::request::{FieldMatch, NormalizedRequest};
 use crate::query::segment_state::SegmentState;
 use crate::schema::index_schema::IndexSchema;
@@ -68,7 +69,8 @@ async fn list_bonuses(
       return Ok(bonuses);
    };
 
-   let query_words = get_distinct_tokens(tokens).len();
+   let words = list_distinct_words(tokens);
+   let query_words = words.len();
    let column = get_word_count_column(&field_match.field, &field_match.variant);
    let columns = load_word_counts(candidates, segments, &column).await?;
 
@@ -102,14 +104,21 @@ async fn list_bonuses(
    }))
    .await?;
 
-   let mut shared = vec![0usize; candidates.len()];
+   let mut shared: Vec<HashSet<usize>> = vec![HashSet::new(); candidates.len()];
 
-   for index in matched.into_iter().flatten() {
-      shared[index] += 1;
+   for (term, indexes) in terms.iter().zip(matched) {
+      let term_words = list_words_holding(&words, &term.token);
+
+      for index in indexes {
+         shared[index].extend(&term_words);
+      }
    }
 
    for &index in &reachable {
-      let similarity = get_similarity(shared[index], query_words, field_words[index].unwrap_or(0));
+      let count = field_words[index].unwrap_or(0);
+
+      // Two query words can share one field word through a common alternative.
+      let similarity = get_similarity(shared[index].len().min(count), query_words, count);
 
       bonuses[index] = get_bonus(field_match, similarity);
    }

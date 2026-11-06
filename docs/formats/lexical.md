@@ -89,8 +89,9 @@ all. Positions are stored only for field variants that enable them in the
 is an ordinary posting space whose tokens the builder derives: one order-independent token
 for each adjacent pair of distinct source tokens that includes one of the segment's common
 words. Where a source position holds alternatives, every combination across the two
-positions yields a pair, and alternatives at one position never pair with each other. Its terms use the same dictionary and posting formats, with impacts
-computed like any other variant's and no positions. A pair token's key input is
+positions yields a pair, and alternatives at one position never pair with each other. Its
+terms use the same dictionary and posting formats, with impacts computed like any other
+variant's and no positions. A pair token's key input is
 `{fieldVariant}:{first}` followed by U+0000 and `{second}`, where *first* is the one of
 the two tokens that sorts first by UTF-16 code units. The segment's common words are in
 its manifest entry (`pairWords`).
@@ -291,8 +292,8 @@ The terms are:
    * tf(*t*, *d*) is the number of positions holding *t* in unit *d*'s field variant.
    * len(*d*) is unit *d*'s position count in the field variant, so alternatives at one
      position count once ([Producers](../producers.md#token-positions)), and avgLen is the
-     variant's total positions divided by the number of units in which it is non-empty. A variant with
-     no non-empty units uses avgLen = 1.
+     variant's total positions divided by the number of units in which it is non-empty. A
+     variant with no non-empty units uses avgLen = 1.
    * *k₁* and *b* are the schema's `bm25` constants.
 
 **Per-segment scale.** Every segment computes its own `impactScale` from its own
@@ -337,8 +338,9 @@ the region's end.
 
 A group holds, for each posting in its block, in posting order: a varint count *c*, then
 *c* varint position deltas, where the first is the position itself and the rest are gaps
-from the previous position. Positions are 0-based [token position](../producers.md#token-positions) indexes within one
-field value, or, for a child-unit field, within one child.
+from the previous position. Positions are 0-based
+[token position](../producers.md#token-positions) indexes within one field value, or, for
+a child-unit field, within one child.
 
 ```text
 group[j]   for each posting in block j:

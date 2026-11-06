@@ -4,13 +4,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use futures::future::try_join_all;
-use indexmap::IndexMap;
-
 use crate::errors::Result;
+use crate::formats::document_store::Tokens;
 use crate::formats::lexical::postings::PostingArrays;
 use crate::query::lexical::PlannedTerm;
 use crate::query::posting_ranges::{get_unit_range, has_ordinal_in_range, list_overlapping_blocks, UnitRange, BLOCK_GAP_BYTES};
+use futures::future::try_join_all;
 
 /// A candidate document for the exact-match check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,8 +21,14 @@ pub struct ExactCandidate {
 /// A (variant, token) pair, the key exact matches are grouped by.
 type TokenKey<'a> = (&'a str, &'a str);
 
-fn list_required_keys(exact_tokens: &IndexMap<String, Vec<String>>) -> Vec<TokenKey<'_>> {
-   exact_tokens.iter().flat_map(|(variant, tokens)| tokens.iter().map(move |token| (variant.as_str(), token.as_str()))).collect()
+/// List each exact word as the (variant, token) keys that satisfy it: any of its alternatives.
+fn list_required_words(exact_tokens: &Tokens) -> Vec<Vec<TokenKey<'_>>> {
+   exact_tokens
+      .iter()
+      .flat_map(|(variant, positions)| {
+         positions.iter().map(move |position| position.tokens().iter().map(|token| (variant.as_str(), token.as_str())).collect())
+      })
+      .collect()
 }
 
 async fn read_ordinals_for_ranges(term: &PlannedTerm, ranges: &[UnitRange]) -> Result<Vec<Arc<PostingArrays>>> {
@@ -63,18 +68,15 @@ pub(crate) async fn list_term_matches(term: &PlannedTerm, candidates: &[ExactCan
       .collect())
 }
 
-/// Find the candidates that match exactly: those holding every distinct token of every
-/// exact variant the request sends, in that variant of some searched field. Only the
-/// posting blocks that can hold a candidate are read.
+/// Find the candidates that match exactly: those holding every word of every exact variant
+/// the request sends, in that variant of some searched field. A word with alternatives needs
+/// any one of them. Only the posting blocks that can hold a candidate are read.
 ///
 /// `terms` are the exact-only request's planned terms and `exact_tokens` the exact
 /// variants' tokens, by variant. Returns a flag per candidate, in candidate order.
-pub async fn list_exact_matches(
-   candidates: &[ExactCandidate],
-   terms: &[PlannedTerm],
-   exact_tokens: &IndexMap<String, Vec<String>>,
-) -> Result<Vec<bool>> {
-   let required: HashSet<TokenKey<'_>> = list_required_keys(exact_tokens).into_iter().collect();
+pub async fn list_exact_matches(candidates: &[ExactCandidate], terms: &[PlannedTerm], exact_tokens: &Tokens) -> Result<Vec<bool>> {
+   let words = list_required_words(exact_tokens);
+   let required: HashSet<TokenKey<'_>> = words.iter().flatten().copied().collect();
    let mut covered: Vec<HashSet<TokenKey<'_>>> = candidates.iter().map(|_| HashSet::new()).collect();
    let mut by_segment: HashMap<usize, Vec<usize>> = HashMap::new();
 
@@ -104,5 +106,5 @@ pub async fn list_exact_matches(
       }
    }
 
-   Ok(covered.iter().map(|tokens| tokens.len() == required.len()).collect())
+   Ok(covered.iter().map(|tokens| words.iter().all(|word| word.iter().any(|key| tokens.contains(key)))).collect())
 }

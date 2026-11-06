@@ -1,7 +1,7 @@
 //! Tokens by position: each entry of a token list is one word of the text, holding one token
 //! or several alternatives for that word (docs/producers.md#token-positions).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde::de::{SeqAccess, Visitor};
@@ -68,12 +68,24 @@ impl TokenPosition {
       }
    }
 
-   /// Get a key that two positions share when they hold the same alternatives, in any order.
+   /// Get a key that two positions with alternatives share when they hold the same ones, in
+   /// any order.
    fn get_word_key(&self) -> Vec<&str> {
       let mut key: Vec<&str> = self.tokens().iter().map(String::as_str).collect();
 
       key.sort_unstable();
       key
+   }
+
+   /// Whether two positions hold the same alternatives, in any order, so are one word.
+   pub fn is_same_word(&self, other: &TokenPosition) -> bool {
+      match (self, other) {
+         (TokenPosition::One(first), TokenPosition::One(second)) => first == second,
+         (TokenPosition::Many(first), TokenPosition::Many(second)) => {
+            first.len() == second.len() && self.get_word_key() == other.get_word_key()
+         }
+         _ => false,
+      }
    }
 }
 
@@ -105,9 +117,61 @@ pub fn list_distinct_tokens(positions: &[TokenPosition]) -> Vec<&str> {
 /// List the distinct words: positions holding the same alternatives are one word, in
 /// first-seen order. A word that shares only some alternatives with another stays its own.
 pub fn list_distinct_words(positions: &[TokenPosition]) -> Vec<&TokenPosition> {
-   let mut seen: HashSet<Vec<&str>> = HashSet::with_capacity(positions.len());
+   let mut seen_tokens: HashSet<&str> = HashSet::with_capacity(positions.len());
+   let mut seen_keys: HashSet<Vec<&str>> = HashSet::new();
 
-   positions.iter().filter(|position| seen.insert(position.get_word_key())).collect()
+   positions
+      .iter()
+      .filter(|position| match position {
+         TokenPosition::One(token) => seen_tokens.insert(token),
+         TokenPosition::Many(_) => seen_keys.insert(position.get_word_key()),
+      })
+      .collect()
+}
+
+/// List the indexes of the words that hold a token.
+pub fn list_words_holding(words: &[&TokenPosition], token: &str) -> Vec<usize> {
+   (0..words.len()).filter(|&word| words[word].tokens().iter().any(|held| held == token)).collect()
+}
+
+/// Group the distinct tokens for scoring: tokens at one position are one group, and positions
+/// sharing a token join, so a shared token counts once whichever position comes first. Both
+/// groups and their tokens are in first-seen order.
+pub fn list_token_groups(positions: &[TokenPosition]) -> Vec<Vec<&str>> {
+   let mut groups: Vec<Vec<&str>> = Vec::with_capacity(positions.len());
+   let mut owners: HashMap<&str, usize> = HashMap::with_capacity(positions.len());
+
+   for position in positions {
+      let tokens = position.tokens();
+      let target = tokens.iter().filter_map(|token| owners.get(token.as_str()).copied()).min().unwrap_or(groups.len());
+
+      if target == groups.len() {
+         groups.push(Vec::with_capacity(tokens.len()));
+      }
+
+      for token in tokens {
+         let token = token.as_str();
+
+         match owners.get(token).copied() {
+            Some(owner) if owner != target => {
+               let moved = std::mem::take(&mut groups[owner]);
+
+               moved.iter().for_each(|&other| {
+                  owners.insert(other, target);
+               });
+               groups[target].extend(moved);
+            }
+            Some(_) => {}
+            None => {
+               owners.insert(token, target);
+               groups[target].push(token);
+            }
+         }
+      }
+   }
+
+   groups.retain(|group| !group.is_empty());
+   groups
 }
 
 impl Serialize for TokenPosition {
@@ -208,6 +272,18 @@ mod tests {
       assert_eq!(serde_json::to_string(&positions).unwrap(), text);
       assert_eq!(serde_json::to_string(&positions[1]).unwrap(), r#"["b","c"]"#);
       assert_eq!(positions[1].to_js_json(), r#"["b","c"]"#);
+   }
+
+   #[test]
+   fn token_groups_join_positions_that_share_a_token() {
+      let list = |json: &str| -> Vec<Vec<String>> {
+         list_token_groups(&parse(json)).into_iter().map(|group| group.into_iter().map(str::to_string).collect()).collect()
+      };
+
+      assert_eq!(list(r#"["a","b","a"]"#), vec![vec!["a"], vec!["b"]]);
+      assert_eq!(list(r#"["a",["a","c"]]"#), vec![vec!["a", "c"]]);
+      assert_eq!(list(r#"[["a","c"],"a"]"#), vec![vec!["a", "c"]]);
+      assert_eq!(list(r#"[["a","b"],"x",["c","d"],["b","c"]]"#), vec![vec!["a", "b", "c", "d"], vec!["x"]]);
    }
 
    #[test]

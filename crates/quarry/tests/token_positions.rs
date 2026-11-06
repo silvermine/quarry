@@ -1,0 +1,317 @@
+//! End-to-end checks of several alternative tokens at one position: documents and requests
+//! with alternatives, on a small index built in memory.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+
+use quarry::engine::{Engine, EngineOptions};
+use quarry::producer::producer::Producer;
+use quarry::query::request::SearchRequest;
+use quarry::schema::index_schema::parse_index_schema;
+use quarry::storage::blob_store::BlobStore;
+use quarry::testing::memory_blob_store::MemoryBlobStore;
+
+fn get_schema() -> Value {
+   json!({
+      "fields": {
+         "title": {
+            "kind": "text",
+            "unit": "document",
+            "variants": {
+               "forms": { "weight": 1.0, "positions": true, "exact": true, "wordCounts": true },
+               "pairs": { "weight": 1.0, "pairsOf": "forms", "commonShare": 0.3 },
+            },
+         },
+      },
+   })
+}
+
+fn make_document(id: &str, forms: Value) -> Value {
+   json!({ "id": id, "fields": { "title": { "forms": forms } } })
+}
+
+/// Documents that keep every test word's document frequency below the whole corpus.
+fn list_filler() -> Vec<Value> {
+   (0..6).map(|index| make_document(&format!("filler{index}"), json!([format!("filler{index}")]))).collect()
+}
+
+async fn build_engine(documents: Vec<Value>) -> Engine {
+   let durable: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+   let serving: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+   let producer = Producer::new(durable.clone());
+   let schema = parse_index_schema(get_schema()).unwrap();
+   let mut transaction = producer.begin_replace("test", Some(schema), Some(1)).await.unwrap();
+
+   for document in documents.iter().chain(&list_filler()) {
+      transaction.upsert_value(document, Some(1)).unwrap();
+   }
+   transaction.commit().await.unwrap();
+
+   let engine = Engine::new(EngineOptions::new(durable, serving));
+
+   engine.build("test").await.unwrap();
+   engine
+}
+
+async fn search(engine: &Engine, mut request: Value) -> Vec<(String, f64)> {
+   request["index"] = json!("test");
+
+   let parsed: SearchRequest = serde_json::from_value(request).unwrap();
+
+   engine.search(parsed).await.unwrap().hits.iter().map(|hit| (hit.id.clone(), hit.score)).collect()
+}
+
+async fn list_scores(engine: &Engine, request: Value) -> HashMap<String, f64> {
+   search(engine, request).await.into_iter().collect()
+}
+
+/// Each hit's score from postings alone, before fusion turns it into rank credit.
+async fn list_lexical(engine: &Engine, mut request: Value) -> HashMap<String, f64> {
+   request["index"] = json!("test");
+
+   let parsed: SearchRequest = serde_json::from_value(request).unwrap();
+
+   engine.search(parsed).await.unwrap().hits.iter().map(|hit| (hit.id.clone(), hit.lexical.as_ref().unwrap().score)).collect()
+}
+
+async fn list_sorted_ids(engine: &Engine, request: Value) -> Vec<String> {
+   let mut ids: Vec<String> = search(engine, request).await.into_iter().map(|(id, _)| id).collect();
+
+   ids.sort();
+   ids
+}
+
+/// Words only: no phrase bonus.
+fn words_only(tokens: Value) -> Value {
+   json!({ "tokens": { "forms": tokens }, "phrase": { "enabled": false } })
+}
+
+#[tokio::test]
+async fn alternatives_do_not_lengthen_a_field() {
+   let engine = build_engine(vec![
+      make_document("stacked", json!([["run", "ran", "running"], "fast"])),
+      make_document("flat", json!(["run", "fast"])),
+   ])
+   .await;
+   let scores = list_lexical(&engine, words_only(json!(["fast"]))).await;
+
+   assert_eq!(scores["stacked"], scores["flat"]);
+}
+
+#[tokio::test]
+async fn a_document_finds_every_alternative_it_holds() {
+   let engine = build_engine(vec![make_document("stacked", json!([["run", "ran"], "fast"]))]).await;
+
+   for token in ["run", "ran"] {
+      assert_eq!(list_sorted_ids(&engine, words_only(json!([token]))).await, vec!["stacked"]);
+   }
+}
+
+#[tokio::test]
+async fn a_query_word_scores_its_best_alternative_rather_than_their_sum() {
+   let engine = build_engine(vec![make_document("both", json!([["run", "ran"]])), make_document("run-only", json!(["run"]))]).await;
+   let scores = list_lexical(&engine, words_only(json!([["run", "ran"]]))).await;
+   let rarest = list_lexical(&engine, words_only(json!(["ran"]))).await;
+
+   assert_eq!(scores["both"], rarest["both"]);
+   assert!(scores["run-only"] < scores["both"]);
+}
+
+#[tokio::test]
+async fn different_query_words_still_add_up() {
+   let engine = build_engine(vec![make_document("a", json!([["run", "ran"], "fast"]))]).await;
+   let both = list_lexical(&engine, words_only(json!([["run", "ran"], "fast"]))).await;
+   let word = list_lexical(&engine, words_only(json!([["run", "ran"]]))).await;
+   let other = list_lexical(&engine, words_only(json!(["fast"]))).await;
+
+   assert!((both["a"] - (word["a"] + other["a"])).abs() < 1e-9);
+}
+
+async fn get_phrase_gain(engine: &Engine, tokens: Value, mode: &str, id: &str) -> f64 {
+   let with =
+      list_scores(engine, json!({ "tokens": { "forms": tokens }, "phrase": { "enabled": true, "mode": mode, "weight": 1.0 } })).await;
+   let without = list_scores(engine, words_only(tokens)).await;
+
+   with[id] - without[id]
+}
+
+#[tokio::test]
+async fn phrases_match_through_any_alternative_in_both_modes() {
+   let engine = build_engine(vec![
+      make_document("indexed", json!([["run", "ran"], "fast"])),
+      make_document("apart", json!(["ran", "x", "y", "z", "fast"])),
+   ])
+   .await;
+
+   for mode in ["adjacent", "proximity"] {
+      let sent_flat = get_phrase_gain(&engine, json!(["run", "fast"]), mode, "indexed").await;
+      let sent_stacked = get_phrase_gain(&engine, json!([["ran", "run"], "fast"]), mode, "indexed").await;
+      let apart = get_phrase_gain(&engine, json!([["ran", "run"], "fast"]), mode, "apart").await;
+
+      assert!(sent_flat > 0.9, "{mode} {sent_flat}");
+      assert!(sent_stacked > 0.9, "{mode} {sent_stacked}");
+      assert!(apart < sent_stacked, "{mode} {apart}");
+   }
+}
+
+#[tokio::test]
+async fn alternatives_of_one_word_are_never_neighbors() {
+   let engine = build_engine(vec![make_document("stacked", json!([["run", "ran"]]))]).await;
+   let adjacent = get_phrase_gain(&engine, json!(["run", "ran"]), "adjacent", "stacked").await;
+   let proximity = get_phrase_gain(&engine, json!(["run", "ran"]), "proximity", "stacked").await;
+
+   assert_eq!(adjacent, 0.0);
+   assert!(proximity.is_finite());
+   assert!(proximity < 0.9, "{proximity}");
+}
+
+#[tokio::test]
+async fn a_word_with_alternatives_is_one_word_to_word_rules() {
+   let engine = build_engine(vec![
+      make_document("run", json!(["run", "fast"])),
+      make_document("ran", json!(["ran", "fast"])),
+      make_document("neither", json!(["walk", "fast"])),
+   ])
+   .await;
+   let forms = json!({ "forms": [ [ "run", "ran" ] ] });
+
+   let required = list_sorted_ids(&engine, json!({ "tokens": { "forms": [ "fast" ] }, "required": forms })).await;
+   let excluded = list_sorted_ids(&engine, json!({ "tokens": { "forms": [ "fast" ] }, "excluded": forms })).await;
+   let minimum = list_sorted_ids(
+      &engine,
+      json!({ "tokens": { "forms": [ [ "run", "ran" ], "fast" ] }, "minimumShouldMatch": { "variant": "forms", "value": 2 } }),
+   )
+   .await;
+
+   assert_eq!(required, vec!["ran", "run"]);
+   assert_eq!(excluded, vec!["neither"]);
+   assert_eq!(minimum, vec!["ran", "run"]);
+}
+
+#[tokio::test]
+async fn exact_matching_needs_one_alternative_of_each_word() {
+   let engine = build_engine(vec![
+      make_document("partial", json!(["ran", "run", "ran"])),
+      make_document("all", json!(["ran", "x", "x", "x", "x", "x", "x", "x", "fast"])),
+   ])
+   .await;
+   let hits = search(&engine, json!({ "tokens": { "forms": [ [ "run", "ran" ], "fast" ] }, "match": "exact" })).await;
+
+   assert_eq!(hits.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["all", "partial"]);
+}
+
+#[tokio::test]
+async fn field_matching_counts_words_and_not_alternatives() {
+   let engine = build_engine(vec![
+      make_document("title", json!([["run", "ran", "running"], "fast"])),
+      make_document("longer", json!(["run", "fast", "away", "now"])),
+   ])
+   .await;
+   let request = |weight: f64| {
+      json!({
+         "tokens": { "forms": [ "run", "fast" ] },
+         "phrase": { "enabled": false },
+         "fieldMatch": [ { "field": "title", "variant": "forms", "weight": weight, "minSimilarity": 1.0 } ],
+      })
+   };
+   let with = list_scores(&engine, request(1.0)).await;
+   let without = list_scores(&engine, words_only(json!(["run", "fast"]))).await;
+
+   assert!(with["title"] - without["title"] > 0.9);
+   assert_eq!(with["longer"], without["longer"]);
+}
+
+#[tokio::test]
+async fn pair_terms_cross_positions_and_score_each_query_pair_once() {
+   let engine = build_engine(vec![
+      make_document("a", json!(["the", ["run", "ran"]])),
+      make_document("b", json!(["the", "walk"])),
+      make_document("c", json!(["the", "swim"])),
+      make_document("d", json!(["the", "jump"])),
+   ])
+   .await;
+   let pairs_only = |tokens: Value| {
+      json!({
+         "tokens": { "forms": tokens },
+         "phrase": { "enabled": false },
+         "boosts": { "title.forms": 1e-9 },
+      })
+   };
+   let stacked = list_lexical(&engine, pairs_only(json!(["the", ["run", "ran"]]))).await;
+   let flat = list_lexical(&engine, pairs_only(json!(["the", "ran"]))).await;
+   let within = list_lexical(&engine, pairs_only(json!([["the", "run"]]))).await;
+
+   assert!(flat["a"] > 0.1, "{}", flat["a"]);
+   assert!((stacked["a"] - flat["a"]).abs() < 1e-6);
+   assert!(within["a"] < 1e-6, "{}", within["a"]);
+}
+
+#[tokio::test]
+async fn a_position_needs_at_least_one_token_and_at_most_the_limit() {
+   let durable: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+   let producer = Producer::new(durable);
+   let schema = parse_index_schema(get_schema()).unwrap();
+   let mut transaction = producer.begin_replace("test", Some(schema), Some(1)).await.unwrap();
+   let oversized: Vec<String> = (0..65).map(|index| index.to_string()).collect();
+
+   assert!(transaction.upsert_value(&make_document("a", json!([[]])), Some(1)).is_err());
+   assert!(transaction.upsert_value(&make_document("b", json!([oversized])), Some(1)).is_err());
+   assert!(transaction.upsert_value(&make_document("c", json!([["x", "y"], "z"])), Some(1)).is_ok());
+   assert!(serde_json::from_value::<SearchRequest>(json!({ "index": "test", "tokens": { "forms": [ [] ] } })).is_err());
+}
+
+#[tokio::test]
+async fn merging_keeps_positions_with_alternatives() {
+   let durable: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+   let serving: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+   let producer = Producer::new(durable.clone());
+   let schema = parse_index_schema(get_schema()).unwrap();
+   let mut first = producer.begin_replace("test", Some(schema), Some(1)).await.unwrap();
+
+   first.upsert_value(&make_document("a", json!([["run", "ran"], "fast"])), Some(1)).unwrap();
+   for document in &list_filler() {
+      first.upsert_value(document, Some(1)).unwrap();
+   }
+   first.commit().await.unwrap();
+
+   let engine = Engine::new(EngineOptions::new(durable, serving));
+
+   engine.build("test").await.unwrap();
+
+   let mut second = producer.begin("test").await.unwrap();
+
+   second.upsert_value(&make_document("b", json!(["ran", "far"])), Some(2)).unwrap();
+   second.commit().await.unwrap();
+   engine.build("test").await.unwrap();
+
+   let request = json!({ "tokens": { "forms": [ "run", "fast" ] }, "phrase": { "enabled": true, "mode": "adjacent", "weight": 1.0 } });
+   let with = list_scores(&engine, request).await;
+   let without = list_scores(&engine, words_only(json!(["run", "fast"]))).await;
+
+   assert!(with["a"] - without["a"] > 0.9);
+}
+
+#[tokio::test]
+async fn query_words_sharing_a_token_score_the_same_in_any_order() {
+   let engine = build_engine(vec![make_document("a", json!(["run", "ran"])), make_document("b", json!(["run"]))]).await;
+   let first = list_lexical(&engine, words_only(json!(["run", ["run", "ran"]]))).await;
+   let second = list_lexical(&engine, words_only(json!([["ran", "run"], "run"]))).await;
+
+   assert_eq!(first, second);
+}
+
+#[tokio::test]
+async fn a_common_word_with_nothing_to_pair_with_keeps_its_score() {
+   let engine = build_engine(vec![
+      make_document("a", json!(["run", "fast"])),
+      make_document("b", json!(["run", "far"])),
+      make_document("c", json!(["run", "away"])),
+      make_document("d", json!(["run", "home"])),
+   ])
+   .await;
+   let ids = list_sorted_ids(&engine, words_only(json!(["run", ["running", "run"]]))).await;
+
+   assert_eq!(ids, vec!["a", "b", "c", "d"]);
+}

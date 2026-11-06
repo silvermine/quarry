@@ -7,7 +7,8 @@ use std::sync::Arc;
 use futures::future::try_join_all;
 
 use crate::errors::Result;
-use crate::query::lexical::{get_distinct_tokens, plan_typed_terms, read_all_postings, PlannedTerm};
+use crate::formats::token_position::{list_distinct_words, list_words_holding, TokenPosition};
+use crate::query::lexical::{plan_typed_terms, read_all_postings, PlannedTerm};
 use crate::query::request::NormalizedRequest;
 use crate::query::segment_state::SegmentState;
 use crate::schema::index_schema::{IndexSchema, Unit};
@@ -17,7 +18,7 @@ async fn plan_rule(
    schema: &IndexSchema,
    request: &NormalizedRequest,
    variant: &str,
-   tokens: &[String],
+   tokens: &[TokenPosition],
 ) -> Result<Vec<(PlannedTerm, Vec<u32>)>> {
    let terms = plan_typed_terms(segments, schema, request, &request.fields, variant, tokens).await?;
    let postings = read_all_postings(&terms).await?;
@@ -38,15 +39,21 @@ async fn plan_rule(
       .collect())
 }
 
-/// Count, per segment, how many distinct tokens each document holds in any searched field.
-fn count_held_tokens(held: &[(PlannedTerm, Vec<u32>)], segment_count: usize) -> Vec<HashMap<u32, u32>> {
-   let mut seen: HashSet<(usize, &str, u32)> = HashSet::new();
+/// Count, per segment, how many of the distinct words each document holds in any searched
+/// field. Holding any alternative of a word holds the word.
+fn count_held_words(held: &[(PlannedTerm, Vec<u32>)], tokens: &[TokenPosition], segment_count: usize) -> Vec<HashMap<u32, u32>> {
+   let words = list_distinct_words(tokens);
+   let mut seen: HashSet<(usize, usize, u32)> = HashSet::new();
    let mut counts = vec![HashMap::new(); segment_count];
 
    for (term, documents) in held {
+      let term_words = list_words_holding(&words, &term.token);
+
       for &document in documents {
-         if seen.insert((term.segment_index, term.token.as_str(), document)) {
-            *counts[term.segment_index].entry(document).or_insert(0) += 1;
+         for &word in &term_words {
+            if seen.insert((term.segment_index, word, document)) {
+               *counts[term.segment_index].entry(document).or_insert(0) += 1;
+            }
          }
       }
    }
@@ -59,12 +66,12 @@ async fn apply_required(
    schema: &IndexSchema,
    request: &NormalizedRequest,
    variant: &str,
-   tokens: &[String],
+   tokens: &[TokenPosition],
 ) -> Result<()> {
    let held = plan_rule(segments, schema, request, variant, tokens).await?;
-   let needed = get_distinct_tokens(tokens).len() as u32;
+   let needed = list_distinct_words(tokens).len() as u32;
 
-   for (segment, counts) in segments.iter().zip(count_held_tokens(&held, segments.len())) {
+   for (segment, counts) in segments.iter().zip(count_held_words(&held, tokens, segments.len())) {
       for ordinal in 0..segment.reader.entry.doc_count {
          if counts.get(&ordinal).copied().unwrap_or(0) < needed {
             segment.deny(ordinal);
@@ -80,7 +87,7 @@ async fn apply_excluded(
    schema: &IndexSchema,
    request: &NormalizedRequest,
    variant: &str,
-   tokens: &[String],
+   tokens: &[TokenPosition],
 ) -> Result<()> {
    for (term, documents) in plan_rule(segments, schema, request, variant, tokens).await? {
       documents.into_iter().for_each(|document| segments[term.segment_index].deny(document));
@@ -100,7 +107,7 @@ async fn apply_minimum(segments: &[Arc<SegmentState>], schema: &IndexSchema, req
       return Ok(());
    };
 
-   let needed = minimum.value.resolve(get_distinct_tokens(tokens).len());
+   let needed = minimum.value.resolve(list_distinct_words(tokens).len());
 
    if needed <= 1 {
       return Ok(());
@@ -108,7 +115,7 @@ async fn apply_minimum(segments: &[Arc<SegmentState>], schema: &IndexSchema, req
 
    let held = plan_rule(segments, schema, request, &minimum.variant, tokens).await?;
 
-   for (segment, counts) in segments.iter().zip(count_held_tokens(&held, segments.len())) {
+   for (segment, counts) in segments.iter().zip(count_held_words(&held, tokens, segments.len())) {
       segment.set_word_matches(counts.into_iter().filter(|(_, count)| *count >= needed).map(|(document, _)| document).collect());
    }
 

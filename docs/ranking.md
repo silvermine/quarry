@@ -218,6 +218,38 @@ up to 32 KiB is read whole. A longer list is blocked, and its head, 8 + 16 × B 
 blocks (the dictionary entry's head length), holds the skip table: each block's last
 ordinal, offset, position group offset, maximum impact, and count.
 
+### Words with alternatives
+
+A position in a request can hold alternatives for one word, the same way a position in a
+[document](producers.md#token-positions) can. Alternatives are often nested, such as a
+word and its stem, so a document that holds one tends to hold the others, at the same
+position.
+Adding their scores would count one word several times, and one word with many forms could
+outweigh a second word of the query.
+
+```text
+word(d)         in one segment and field variant: the largest contribution among the word's
+                   alternatives that unit d holds
+score(d)        the sum of its terms' contributions, with each word's alternatives adding
+                   only word(d)
+```
+
+   * **The rarest form leads.** An alternative's impact includes its own IDF, so a
+     document holding the rare surface form scores above one holding only the common
+     stem. A document that holds the form several times keeps that form's term frequency,
+     but term frequency doesn't add across different forms.
+   * **Words that share a token join.** Two query words with an alternative in common
+     count as one group, so the shared token isn't counted twice and the order of the
+     words doesn't change the score.
+   * **Only within a variant.** Different fields and different variants still add, so a
+     match in an `exact` variant still adds to a match in a stemmed one.
+   * **Bounds stay upper bounds.** The skipping rules below still sum each term's bound,
+     and a word's largest contribution can't exceed that sum, so
+     [exactness](#why-the-result-is-exact) holds. Words with many alternatives prune less
+     than they could.
+   * **Pair terms from two words** with alternatives are alternatives of each other in the
+     same way.
+
 ### Pair terms
 
 BM25 weighs a word by its rarity, so a phrase made entirely of common words, such as a
@@ -240,20 +272,22 @@ common words   for each segment and pair variant: the source variant's tokens fo
                   entry's pairWords
 pair(a, b)     the token that sorts first by UTF-16 code units, then U+0000, then the other;
                   so pair(a, b) = pair(b, a)
-indexed        in each value or child, for each adjacent pair (tᵢ, tᵢ₊₁) of source tokens with
-                  tᵢ ≠ tᵢ₊₁ and at least one of them common: one occurrence of pair(tᵢ, tᵢ₊₁)
-queried        for each segment g, with g's own common words: the distinct query tokens of the
+indexed        in each value or child, for each adjacent pair of source positions, for each
+                  combination (tᵢ, tᵢ₊₁) of their alternatives with tᵢ ≠ tᵢ₊₁ and at least one
+                  of them common: pair(tᵢ, tᵢ₊₁), once per position pair, and all at one position
+queried        for each segment g, with g's own common words: the distinct query words of the
                   source variant, u₀ … uₙ₋₁ in order of first occurrence; for each i < j, in that
-                  order, with at least one of uᵢ and uⱼ common: pair(uᵢ, uⱼ), once
+                  order, for each combination of their alternatives that has two distinct
+                  tokens with at least one common: pair(uᵢ, uⱼ), once
                when n > 8, only the pairs with j − i ≤ 3
 ```
 
    * **Scored like any term.** A pair variant stores no positions, and its postings carry
      impacts computed by BM25 from its own df, tf, and lengths, where a unit's length is
-     its number of pair tokens ([Impacts](formats/lexical.md#impacts)). Its weight is the
-     variant's schema weight or the request's boost. Pair terms join the plan, the bounds,
-     and the skipping rules exactly like other terms, so the exactness argument below
-     covers them unchanged.
+     its number of pair positions ([Impacts](formats/lexical.md#impacts)). Its weight is
+     the variant's schema weight or the request's boost. Pair terms join the plan, the
+     bounds, and the skipping rules exactly like other terms, so the exactness argument
+     below covers them unchanged.
    * **Only pairs with a common word.** A pair of two rare words needs no help, since each
      word already carries its own weight, and leaving such pairs out keeps the pair
      variant small. A token repeated next to itself forms no pair.
@@ -282,7 +316,7 @@ word to them.
 
 ```text
 covered        in segment g, for a pair variant whose source variant has at least two
-                  distinct query tokens: g's common words for that variant
+                  distinct query words: g's common words for that variant
 left out       in pairs mode, a planned term of the source variant whose token is covered in
                   g and whose df, summed over the epoch's segments, is more than
                   commonWordsShare × the epoch's units
@@ -615,7 +649,9 @@ request's `fieldMatch` does that for a field the caller names:
 
 ```text
 similarity      s = 2 × shared / (query words + field words)
-                counting distinct tokens of the entry's variant, in any order
+                counting distinct words of the entry's variant, in any order; a query word is
+                shared when the field holds any of its alternatives, and shared is at most
+                the smaller count
 bonus           when s >= minSimilarity:
                    fused(d) += weight × (s − minSimilarity) / (1 − minSimilarity)
                 when minSimilarity is 1 and s is 1:
@@ -629,7 +665,7 @@ field is treated as one set of words, across all its values. The bonus applies t
 recency.
 
 A variant used this way needs `wordCounts: true` in the schema, on a document-unit field.
-That keeps a column of each document's distinct token count; changing it needs a rebuild.
+That keeps a column of each document's distinct word count; changing it needs a rebuild.
 A segment built without it earns no bonus. Weights and minimums depend on the corpus, so
 the engine has no defaults for them; `queryDefaults.fieldMatch` sets them once for an
 index.
@@ -673,8 +709,8 @@ other words, while the embedding may still recognize what was meant. With
 `fusion.unknownWord`, in any match mode, a query with such a word swaps in other weights:
 
 ```text
-unknown         a token of the named variant whose units across the searched fields,
-                in all segments, number fewer than maxUnits
+unknown         a word of the named variant whose most common alternative's units across the
+                searched fields, in all segments, number fewer than maxUnits
 weights         word lists: unknownWord.lexicalWeight
                 vector: unknownWord.vectorWeight, if given
                 each of vectors: its unknownWordWeight, if given
@@ -701,13 +737,13 @@ guarantee when the searcher asks for it, by sorting documents into two tiers bef
 
 A text variant declared `exact` in the schema carries tokens in the searcher's own
 spelling (typically lowercased surface forms); a pair variant is exact when its source is.
-A document is an **exact match** when every distinct token of every exact variant the
-request sends tokens for is present in that variant of at least one searched field, in
-the document itself or in any of its children. Each token is tested on its own: one
-token may be found in one field and another token in a different field, or in a
-different child, and the document still matches. The test uses only the tokens the
-request sent, so a pair variant's derived tokens never count toward it. Exact matching is
-a test of presence, so it never changes a score.
+A document is an **exact match** when every word of every exact variant the request sends
+tokens for is present in that variant of at least one searched field, in the document
+itself or in any of its children. A word with alternatives is present when any of them is.
+Each word is tested on its own: one word may be found in one field and another word in a
+different field, or in a different child, and the document still matches. The test uses
+only the tokens the request sent, so a pair variant's derived tokens never count toward
+it. Exact matching is a test of presence, so it never changes a score.
 
 ### Rules
 
@@ -787,9 +823,11 @@ phrase          for each d in the top `window` by fused score (only these can ga
    * Phrase rescore runs only when `phrase.enabled` is true and the mode yields at least
      one pair. Ties in fused score at the window's edge break by the final order's rules
      below, so the window is well defined.
-   * Positions are 0-based token indexes within one field value, or within one child for a
-     child-unit field. Two tokens co-occur only within one value or one child, never
-     across a child boundary.
+   * Positions are 0-based [token position](producers.md#token-positions) indexes within
+     one field value, or within one child for a child-unit field. A word with alternatives
+     occupies every position that holds any of them, in the query and in the document, so
+     alternatives add no distance. Two tokens co-occur only within one value or one child,
+     never across a child boundary.
    * **Only the best child counts.** For a child-unit field, both modes look only in the
      document's best child ([Fusion](#fusion)), the child where the query's words
      matched best; a document with no best child is checked in every child. The best
@@ -811,17 +849,18 @@ adjacent        pairs = for each positions-enabled variant v with two or more qu
 ### Proximity mode
 
 ```text
-pairs           for each positions-enabled variant v with two or more distinct query tokens:
-                   u₀ … uₙ₋₁ = the distinct tokens of tokens[v], in order of first occurrence;
+pairs           for each positions-enabled variant v with two or more distinct query words:
+                   u₀ … uₙ₋₁ = the distinct words of tokens[v], in order of first occurrence;
                    every pair (uᵢ, uⱼ) with i < j, or, when n > 8, only those with j − i ≤ 3
 neighbor        a pair is a query neighbor when uⱼ directly follows uᵢ somewhere in tokens[v]
 cost            in one value or child, with positions P of uᵢ and Q of uⱼ:
-                   the least, over p in P and q in Q, of q − p − 1 when q > p, or p − q when q < p
-                   (an in-order neighbor costs 0, a swapped neighbor 1, and a forward gap of
-                   g words costs g, or g + 1 reversed)
+                   the least, over p in P and q in Q, of q − p − 1 when q > p, p − q when q < p,
+                   or 1 when q = p (an in-order neighbor costs 0, a swapped neighbor or a shared
+                   position 1, and a forward gap of g words costs g, or g + 1 reversed)
 per field       for each searched field f with v positions-enabled whose segment dictionary
-                   holds both tokens:
-                   w(f) = idf(uᵢ) + idf(uⱼ), with df from the segment's dictionary entries and
+                   holds both words:
+                   w(f) = idf(uᵢ) + idf(uⱼ), with df from the segment's dictionary entries, the
+                      most common held alternative's for a word with several, and
                       N the segment's units (documents or children), at least df
                    cost(f) = the least cost over d's values or children in f; ∞ if none holds both
                    prox(f) = 1 / (1 + cost(f)) when cost(f) < phrase.maxGap,

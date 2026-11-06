@@ -7,7 +7,9 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 
 use crate::errors::{QuarryError, Result};
+use crate::formats::document_store::Tokens;
 pub use crate::formats::permissions::Claim;
+use crate::formats::token_position::TokenPosition;
 use crate::producer::format::decode_lenient_base64;
 use crate::schema::index_schema::{
    check_field_match, check_minimum_should_match, check_unknown_word, has_text_variant, list_exact_variants, FieldDefinition, IndexSchema,
@@ -134,7 +136,7 @@ pub struct SearchRequest {
    #[serde(default)]
    pub epoch: Option<f64>,
    #[serde(default)]
-   pub tokens: Option<IndexMap<String, Vec<String>>>,
+   pub tokens: Option<Tokens>,
    #[serde(default)]
    pub fields: Option<Vec<String>>,
    #[serde(default)]
@@ -166,9 +168,9 @@ pub struct SearchRequest {
    #[serde(default)]
    pub keyword_match: Option<Vec<KeywordMatch>>,
    #[serde(default)]
-   pub required: Option<IndexMap<String, Vec<String>>>,
+   pub required: Option<Tokens>,
    #[serde(default)]
-   pub excluded: Option<IndexMap<String, Vec<String>>>,
+   pub excluded: Option<Tokens>,
    #[serde(default)]
    pub minimum_should_match: Option<MinimumShouldMatch>,
    #[serde(default)]
@@ -234,8 +236,8 @@ pub struct FusionOptions {
 /// Which words a document must or must not hold.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WordRules {
-   pub required: IndexMap<String, Vec<String>>,
-   pub excluded: IndexMap<String, Vec<String>>,
+   pub required: Tokens,
+   pub excluded: Tokens,
    pub minimum_should_match: Option<MinimumShouldMatch>,
 }
 
@@ -244,7 +246,7 @@ pub struct WordRules {
 pub struct NormalizedRequest {
    pub index: String,
    pub epoch: Option<u64>,
-   pub tokens: IndexMap<String, Vec<String>>,
+   pub tokens: Tokens,
    pub fields: Vec<String>,
    pub boosts: IndexMap<String, f64>,
    pub vector: Option<QueryVector>,
@@ -263,7 +265,7 @@ pub struct NormalizedRequest {
    pub common_words_share: f64,
 
    /// The tokens of the request's exact variants (docs/ranking.md#exact-matching).
-   pub exact_tokens: IndexMap<String, Vec<String>>,
+   pub exact_tokens: Tokens,
    pub synonyms: SynonymOptions,
    pub fusion: FusionOptions,
    pub vector_scan_target: usize,
@@ -516,7 +518,7 @@ fn resolve_paging(request: &SearchRequest, schema: &IndexSchema) -> Result<(usiz
    Ok((k, from, depth))
 }
 
-fn list_exact_tokens(tokens: &IndexMap<String, Vec<String>>, schema: &IndexSchema) -> IndexMap<String, Vec<String>> {
+fn list_exact_tokens(tokens: &Tokens, schema: &IndexSchema) -> Tokens {
    let exact = list_exact_variants(schema);
 
    tokens
@@ -541,7 +543,7 @@ pub fn to_exact_request(request: &NormalizedRequest) -> NormalizedRequest {
 
 /// Derive the request that plans a variant's typed tokens in some fields, for asking which
 /// words units hold rather than for scoring.
-pub fn to_typed_request(request: &NormalizedRequest, fields: &[String], variant: &str, tokens: &[String]) -> NormalizedRequest {
+pub fn to_typed_request(request: &NormalizedRequest, fields: &[String], variant: &str, tokens: &[TokenPosition]) -> NormalizedRequest {
    NormalizedRequest {
       tokens: IndexMap::from([(variant.to_string(), tokens.to_vec())]),
       fields: fields.to_vec(),
@@ -590,7 +592,7 @@ fn resolve_synonyms(request: &SearchRequest, schema: &IndexSchema, match_mode: M
    }
 }
 
-fn resolve_match(request: &SearchRequest, schema: &IndexSchema, exact_tokens: &IndexMap<String, Vec<String>>) -> Result<MatchMode> {
+fn resolve_match(request: &SearchRequest, schema: &IndexSchema, exact_tokens: &Tokens) -> Result<MatchMode> {
    let match_mode = request.match_mode.unwrap_or(schema.query_defaults.match_mode);
 
    if match_mode != MatchMode::Loose && exact_tokens.is_empty() {

@@ -528,7 +528,7 @@ into a vector first ([Producers](producers.md)).
 | --- | --- | --- |
 | `index` | The index identifier, `[a-z0-9-]{1,64}` | Required |
 | `epoch` | An epoch number to pin, or `null` for the newest epoch | `null` |
-| `tokens` | Query tokens keyed by variant name. Each variant's tokens apply to every searched field that declares that variant, in order (order matters for phrases). A pair variant takes no tokens of its own: its pair tokens come from its source variant's ([Ranking](ranking.md#pair-terms)) | No lexical retrieval |
+| `tokens` | Query tokens keyed by variant name. Each variant's tokens apply to every searched field that declares that variant, in order (order matters for phrases). An entry is one token, or an array of alternatives for one word, as in [documents](producers.md#token-positions) ([Ranking](ranking.md#words-with-alternatives)). A pair variant takes no tokens of its own: its pair tokens come from its source variant's ([Ranking](ranking.md#pair-terms)) | No lexical retrieval |
 | `fields` | The text fields to search | Every `text` field in the schema |
 | `boosts` | Weights keyed by field variant (`{field}.{variant}`); a boost replaces that variant's schema weight for this query | The schema's weights |
 | `vector` | `field`, a vector field in the schema, and `f32`, base64 of exactly that field's `dims` little-endian float32 values | No vector retrieval |
@@ -589,7 +589,8 @@ engine never clamps or ignores an out-of-range value.
      tokens for at least one variant the schema declares `exact`.
    * Within one variant, the scoring plan uses each distinct token once; repeated tokens
      still count in the `adjacent` phrase check, which uses the token sequence as given.
-     Pair terms and the `proximity` phrase check use distinct tokens.
+     Pair terms and the `proximity` phrase check use distinct words: entries holding the
+     same alternatives, in any order, are one word.
    * **Filters.** A `keyword` field takes one of `anyOf` and `noneOf`, each an array of
      strings. With `anyOf`, a document passes when any of its values is in the array; with
      `noneOf`, when none is, so a document with no value passes. A `date` or `number`
@@ -621,12 +622,14 @@ not hold, as filters do for other values:
 
    * A document holds a word when any searched field or child holds it. Synonyms do not
      count: a rule is about the words themselves.
-   * `required` needs every distinct token listed, and `excluded` rules out any document
-     holding one. Their tokens need not appear in `tokens`, and they add no score.
-   * `minimumShouldMatch` counts the distinct tokens `tokens` sends for its variant. Its
+   * `required` needs every distinct word listed, and `excluded` rules out any document
+     holding one. Their words need not appear in `tokens`, and they add no score. An entry
+     can hold [alternatives](producers.md#token-positions), and a document holds the word
+     when it holds any of them.
+   * `minimumShouldMatch` counts the distinct words `tokens` sends for its variant. Its
      value is a count (`2`), a count that may be missing when negative (`-1`), or either
      as a percentage (`"75%"`, `"-25%"`, rounded down). The result is kept between 1 and
-     the number of tokens. A query with no tokens for the variant ignores it.
+     the number of words. A query with no tokens for the variant ignores it.
    * `required` and `excluded` rule a document out of every list, vector results and pins
      included. `minimumShouldMatch` limits only the word lists, as a minimum in other
      engines

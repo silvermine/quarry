@@ -596,9 +596,9 @@ has its own postings, its own document frequency, and its own impact.
 
 A multi-word synonym can't be stacked this way, because an entry holds single tokens for
 one position, and a token's position is all an index records. Send those
-[at query time](synonyms.md). An analyzer that numbers positions itself, for example leaving
-gaps at punctuation, groups its tokens by position and sends them in order. Its numbers
-aren't sent.
+[at query time](synonyms.md). An analyzer that numbers positions itself, for example
+leaving gaps at punctuation, groups its tokens by position and sends them in order. Its
+numbers aren't sent.
 
 Audience attributes have only these two kinds. Quarry has no notion of expiry: a
 time-limited grant is the caller's concern, expressed by no longer issuing or sending the
