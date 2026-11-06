@@ -16,6 +16,7 @@ use serde_json::{Map, Number, Value};
 use crate::build::segment_writer::{SegmentChild, SegmentDocument, Tokens};
 use crate::errors::QuarryError;
 use crate::formats::permissions::{Audience, AudienceAttribute};
+use crate::formats::token_position::{TokenList, MAX_ALTERNATIVES};
 use crate::ids::ksuid::is_ksuid;
 use crate::schema::index_schema::{AttributeKind, FieldDefinition, IndexSchema, Unit, Variant};
 use crate::synonyms::compile::is_synonym_set_hash;
@@ -783,11 +784,14 @@ fn parse_tokens(value: &Value, variants: &IndexMap<String, Variant>, place: &str
          return fail(format!("{place}.{variant} is a pair variant, which the builder derives; send its source variant instead"), line);
       }
 
-      let Some(tokens) = tokens.as_array().filter(|items| items.iter().all(Value::is_string)) else {
-         return fail(format!("{place}.{variant} must be an array of strings"), line);
+      let Ok(positions) = TokenList::deserialize(tokens) else {
+         return fail(
+            format!("{place}.{variant} must be an array of tokens, each a string or at most {MAX_ALTERNATIVES} alternatives"),
+            line,
+         );
       };
 
-      result.insert(variant.clone(), tokens.iter().filter_map(|token| token.as_str().map(str::to_string)).collect());
+      result.insert(variant.clone(), positions);
    }
 
    Ok(result)
@@ -1425,7 +1429,7 @@ mod tests {
       let mut document = Document::new("d");
       let mut tokens = Tokens::new();
 
-      tokens.insert("exact".to_string(), vec!["a".to_string()]);
+      tokens.insert("exact".to_string(), vec!["a".into()]);
       document.fields.insert("title".to_string(), FieldValue::Tokens(tokens));
       document.fields.insert("rating".to_string(), FieldValue::Number(f64::NAN));
 

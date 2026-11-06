@@ -1990,14 +1990,14 @@ mod tests {
       .unwrap();
       let mut document = SegmentDocument { id: "a".to_string(), version: 5, ..SegmentDocument::default() };
 
-      document.text.insert("title".to_string(), IndexMap::from([("exact".to_string(), vec!["x".to_string()])]));
+      document.text.insert("title".to_string(), IndexMap::from([("exact".to_string(), vec!["x".into()])]));
       document.keywords.insert("type".to_string(), vec!["t".to_string()]);
       assert_eq!(validate_survivor(&document, &schema), Ok(()));
 
       document.keywords.insert("site".to_string(), vec!["s".to_string()]);
       assert!(validate_survivor(&document, &schema).is_err());
       document.keywords.shift_remove("site");
-      document.text.insert("title".to_string(), IndexMap::from([("loose".to_string(), vec!["x".to_string()])]));
+      document.text.insert("title".to_string(), IndexMap::from([("loose".to_string(), vec!["x".into()])]));
       assert!(validate_survivor(&document, &schema).is_err());
    }
 }

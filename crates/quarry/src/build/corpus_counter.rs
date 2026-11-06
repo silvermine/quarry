@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::build::segment_writer::{CorpusStatistics, CorpusTerm, PairWords, SegmentDocument, Tokens};
 use crate::errors::Result;
 use crate::formats::lexical::pairs::{choose_common_words_by_frequency, compare_utf16, list_text_pairs};
+use crate::formats::token_position::{list_distinct_tokens, TokenPosition};
 use crate::schema::index_schema::{list_pair_variants, FieldDefinition, IndexSchema, Unit};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -218,30 +219,31 @@ fn count(
    lengths: &mut HashMap<String, LengthTotals>,
    frequencies: &mut HashMap<String, HashMap<Box<str>, u32>>,
    field_variant: &str,
-   tokens: &[String],
+   positions: &[TokenPosition],
 ) {
-   if tokens.is_empty() {
+   if positions.is_empty() {
       return;
    }
 
    let totals = lengths.entry_ref(field_variant).or_default();
 
-   totals.tokens += tokens.len() as u64;
+   totals.tokens += positions.len() as u64;
    totals.units += 1;
 
    let frequencies = frequencies.entry_ref(field_variant).or_default();
-   let mut seen: HashSet<&str> = HashSet::with_capacity(tokens.len());
 
-   for token in tokens {
-      if seen.insert(token) {
-         add_frequency(frequencies, token, 1);
-      }
+   for token in list_distinct_tokens(positions) {
+      add_frequency(frequencies, token, 1);
    }
 }
 
 /// Visit each text unit's variants: the variant, its tokens, and for a pair variant its
 /// source variant's tokens.
-fn for_each_unit(schema: &IndexSchema, document: &SegmentDocument, mut visit: impl FnMut(&str, &[String], Option<&[String]>)) {
+fn for_each_unit(
+   schema: &IndexSchema,
+   document: &SegmentDocument,
+   mut visit: impl FnMut(&str, &[TokenPosition], Option<&[TokenPosition]>),
+) {
    for (field_name, field) in &schema.fields {
       let FieldDefinition::Text(field) = field else {
          continue;
@@ -304,9 +306,28 @@ mod tests {
    fn document(tokens: &[&str]) -> SegmentDocument {
       let mut text = Tokens::new();
 
-      text.insert("plain".to_string(), tokens.iter().map(|token| token.to_string()).collect());
+      text.insert("plain".to_string(), tokens.iter().map(|token| TokenPosition::from(*token)).collect());
 
       SegmentDocument { id: "d".to_string(), text: IndexMap::from([("body".to_string(), text)]), ..SegmentDocument::default() }
+   }
+
+   #[test]
+   fn alternatives_count_once_toward_length_and_each_toward_frequency() {
+      let schema =
+         parse_index_schema(serde_json::json!({ "fields": { "body": { "kind": "text", "variants": { "plain": { "weight": 1 } } } } }))
+            .unwrap();
+      let mut counter = CorpusCounter::new(&schema);
+      let mut text = Tokens::new();
+
+      text.insert("plain".to_string(), serde_json::from_value(serde_json::json!([["run", "ran"], "fast"])).unwrap());
+      counter.add_sources(&SegmentDocument {
+         id: "d".to_string(),
+         text: IndexMap::from([("body".to_string(), text)]),
+         ..SegmentDocument::default()
+      });
+
+      assert_eq!(counter.get_average_length("body.plain"), Some(2.0));
+      assert_eq!(counter.frequencies["body.plain"].get("ran"), Some(&1));
    }
 
    #[test]

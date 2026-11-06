@@ -17,6 +17,7 @@ use crate::errors::{QuarryError, Result};
 use crate::formats::byte_writer::ByteWriter;
 use crate::formats::header::{read_header, write_header, Magic, HEADER_SIZE};
 use crate::formats::permissions::Audience;
+use crate::formats::token_position::TokenList;
 use crate::schema::canonical_json::{write_js_key, write_js_string, JsJson};
 
 pub const ROWS_PER_GROUP: usize = 128;
@@ -271,8 +272,8 @@ pub fn encode_child_map(child_base: &[u32]) -> Vec<u8> {
    writer.into_bytes()
 }
 
-/// A text field's tokens: variant, then the tokens in order.
-pub type Tokens = IndexMap<String, Vec<String>>;
+/// A text field's tokens: variant, then the tokens by position.
+pub type Tokens = IndexMap<String, TokenList>;
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct SourceChild {

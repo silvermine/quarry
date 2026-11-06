@@ -8,5 +8,6 @@ pub mod lexical;
 pub mod permissions;
 pub mod roaring;
 pub mod segment_meta;
+pub mod token_position;
 pub mod tombstones;
 pub mod vectors;

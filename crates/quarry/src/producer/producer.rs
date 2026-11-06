@@ -725,7 +725,7 @@ mod tests {
 
    fn document(id: &str, collection: &str) -> Document {
       let mut document = Document::new(id);
-      let tokens = [("exact".to_string(), vec!["storm".to_string()])].into();
+      let tokens = [("exact".to_string(), vec!["storm".into()])].into();
 
       document.fields.insert("title".to_string(), FieldValue::Tokens(tokens));
       document.fields.insert("collection".to_string(), FieldValue::Keywords(vec![collection.to_string()]));

@@ -566,7 +566,7 @@ A **delete** names the document and a version:
 | `id` | Non-empty UTF-8 string of at most 512 bytes, unique within the index. It is the stable document key, and the final ranking tie-break compares it as bytes |
 | `op` | `"upsert"` or `"delete"` |
 | `version` | An integer that never decreases for a document, on the index's one version scale. The API takes it as a `u64`, and the index stores it as one; in a part or a commit record it is a JSON number, and, as an interchange rule, it must be from 0 to 2⁵³ − 1, the integers every JSON implementation reads exactly, so the library refuses a larger one. Always present in a part: the library writes the caller's version or the transaction's begin time. Two different bodies for one document must never share a version. See [versions](#versions) and [the version rule](builder.md#the-version-rule) |
-| Text fields | An object keyed by variant name. Each value is the array of that variant's tokens in order, so a token's index in the array is its position (used by phrase scoring). A [pair variant](ranking.md#pair-terms) is never sent: the builder derives its tokens from its source variant |
+| Text fields | An object keyed by variant name. Each value is the array of that variant's [token positions](#token-positions) in text order: an entry is one token, or an array of alternative tokens for one word. A [pair variant](ranking.md#pair-terms) is never sent: the builder derives its tokens from its source variant |
 | `keyword` fields | Always an array of strings, even for one value |
 | `date` fields | An ISO 8601 date (`YYYY-MM-DD`, meaning midnight UTC) or a date-time with an offset; stored as milliseconds since the Unix epoch, UTC |
 | `number` fields | A JSON number |
@@ -574,6 +574,31 @@ A **delete** names the document and a version:
 | Vectors | Base64 of exactly the schema's dimension count (`dims`) of little-endian float32 values, every one finite (no NaN or infinity) |
 | `stored` | An object of JSON values, one per stored field |
 | Audiences | An array of at most 65,535 records. Each record has a `type` string, an optional `value` string (a record without one matches claims of its type with any value; see [permissions](formats/permissions.md)), and optional `attributes` mapping each attribute name declared in the schema to a string (an `exact` attribute) or a non-empty array of at most 65,535 strings (an `anyOf` attribute). Duplicate `anyOf` values are removed |
+
+### Token positions
+
+An entry's index in a variant's array is its position, so positions are always 0, 1, 2,
+and so on, with one per word of the text. An entry with several tokens holds alternatives
+for that one word, all at its position:
+
+```json
+{ "title": { "forms": [ [ "running", "run" ], "quickly" ] } }
+```
+
+Use this for what an analyzer knows about a word: its inflected and stemmed forms, its
+subwords, or a one-word synonym to find at index time. The alternatives are a set, with no
+order and no primary form. Repeats are dropped, and an entry may hold from 1 to 64
+distinct tokens. An array of plain strings means one token per position, as it always has.
+
+Everything that measures a text counts positions: the field length that BM25 normalizes
+by ([Lexical format](formats/lexical.md#impacts)), and phrase distance. Each alternative
+has its own postings, its own document frequency, and its own impact.
+
+A multi-word synonym can't be stacked this way, because an entry holds single tokens for
+one position, and a token's position is all an index records. Send those
+[at query time](synonyms.md). An analyzer that numbers positions itself, for example leaving
+gaps at punctuation, groups its tokens by position and sends them in order. Its numbers
+aren't sent.
 
 Audience attributes have only these two kinds. Quarry has no notion of expiry: a
 time-limited grant is the caller's concern, expressed by no longer issuing or sending the

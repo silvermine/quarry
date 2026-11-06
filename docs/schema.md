@@ -152,7 +152,7 @@ match `[a-z][a-z0-9_]*`; names beginning with an underscore are reserved for the
 | `variants` | `text` | Map of variant name to its options |
 | `weight` | text variant | Default query-time weight of the variant |
 | `positions` | text variant | `true` to store [positions](formats/lexical.md#positions-bsps) for phrase rescoring; default `false` |
-| `wordCounts` | text variant | `true` to keep each document's count of distinct tokens, which [field matching](ranking.md#field-matching) needs; document-unit fields only; default `false` |
+| `wordCounts` | text variant | `true` to keep each document's count of distinct words (positions holding the same alternatives are one word), which [field matching](ranking.md#field-matching) needs; document-unit fields only; default `false` |
 | `exact` | text variant | `true` when the variant's tokens keep the searcher's own spelling, for [exact matching](ranking.md#exact-matching); default `false`. A variant name is exact in every field that declares it or in none, and a pair variant takes exactness from its source |
 | `pairsOf` | text variant | Makes this a [pair variant](ranking.md#pair-terms) whose tokens the builder derives from the named variant of the same field |
 | `commonShare` | pair variant | A token is a common word when it appears in more than this share of a segment's units; greater than 0 and less than 1; default 0.05 |

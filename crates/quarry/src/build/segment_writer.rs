@@ -31,6 +31,7 @@ use crate::formats::lexical::postings::{encode_posting_list, Posting, POSTINGS_P
 use crate::formats::lexical::term_key::{get_keyword_variant, get_term_key};
 use crate::formats::permissions::{build_string_table, encode_permission_index, encode_string_table, AttributeSpec, Audience};
 use crate::formats::segment_meta::{encode_segment_meta, is_meta_section};
+use crate::formats::token_position::{list_distinct_words, TokenPosition};
 use crate::formats::vectors::{
    build_partitions, encode_partition_directory, encode_rescore_matrix, encode_row_map, encode_signature_matrix, get_signature,
    quantize_int8, PartitioningOptions, RowOwner, NO_CHILD,
@@ -545,7 +546,7 @@ fn sorted_names<'a>(names: impl Iterator<Item = &'a String>) -> Vec<&'a String> 
    sorted
 }
 
-fn get_unit_tokens<'d>(text: Option<&'d Tokens>, variant: &str) -> &'d [String] {
+fn get_unit_tokens<'d>(text: Option<&'d Tokens>, variant: &str) -> &'d [TokenPosition] {
    text.and_then(|tokens| tokens.get(variant)).map(Vec::as_slice).unwrap_or(&[])
 }
 
@@ -562,12 +563,14 @@ pub fn derive_pair_words(documents: &[SegmentDocument], schema: &IndexSchema) ->
 
       for (variant, source) in list_pair_variants(field) {
          let config = &field.variants[&variant];
-         let units: Vec<&[String]> = match field.unit {
-            Unit::Document => documents.iter().map(|document| get_unit_tokens(document.text.get(field_name), &source)).collect(),
-            Unit::Child => documents
-               .iter()
-               .flat_map(|document| document.children.iter().map(|child| get_unit_tokens(child.text.get(field_name), &source)))
-               .collect(),
+         let list_tokens = |text: Option<&'_ Tokens>| -> Vec<String> {
+            get_unit_tokens(text, &source).iter().flat_map(TokenPosition::tokens).cloned().collect()
+         };
+         let units: Vec<Vec<String>> = match field.unit {
+            Unit::Document => documents.iter().map(|document| list_tokens(document.text.get(field_name))).collect(),
+            Unit::Child => {
+               documents.iter().flat_map(|document| document.children.iter().map(|child| list_tokens(child.text.get(field_name)))).collect()
+            }
          };
 
          result
@@ -595,7 +598,7 @@ fn for_each_text_unit(
    plan: &TextPlan<'_>,
    documents: &[SegmentDocument],
    child_base: &[u32],
-   mut visit: impl FnMut(u32, &[String]) -> Result<()>,
+   mut visit: impl FnMut(u32, &[TokenPosition]) -> Result<()>,
 ) -> Result<()> {
    let mut visit_text = |text: Option<&Tokens>, ordinal: u32| -> Result<()> {
       match plan.pairs_of {
@@ -680,11 +683,11 @@ fn collect_terms(
    for plan in &plans {
       let mut lengths = vec![0u32; if plan.is_child { child_count } else { documents.len() }];
 
-      for_each_text_unit(plan, documents, child_base, |ordinal, tokens| {
-         for token in tokens {
+      for_each_text_unit(plan, documents, child_base, |ordinal, positions| {
+         for token in positions.iter().flat_map(TokenPosition::tokens) {
             collector.count(plan.variant, plan.is_child, token, true, plan.has_positions)?;
          }
-         lengths[ordinal as usize] = tokens.len() as u32;
+         lengths[ordinal as usize] = positions.len() as u32;
          Ok(())
       })?;
 
@@ -698,10 +701,12 @@ fn collect_terms(
    collector.allocate();
 
    for plan in &plans {
-      for_each_text_unit(plan, documents, child_base, |ordinal, tokens| {
-         for (position, token) in tokens.iter().enumerate() {
-            if let Some(term) = collector.find(plan.variant, plan.is_child, token) {
-               collector.place(term, ordinal, position as u32);
+      for_each_text_unit(plan, documents, child_base, |ordinal, positions| {
+         for (position, alternatives) in positions.iter().enumerate() {
+            for token in alternatives.tokens() {
+               if let Some(term) = collector.find(plan.variant, plan.is_child, token) {
+                  collector.place(term, ordinal, position as u32);
+               }
             }
          }
          Ok(())
@@ -1122,7 +1127,7 @@ fn write_fast_columns(documents: &[SegmentDocument], schema: &IndexSchema, files
             .map(|document| {
                let tokens = document.text.get(field_name).and_then(|variants| variants.get(variant_name));
 
-               Some(tokens.map_or(0, |tokens| tokens.iter().collect::<HashSet<_>>().len()) as f64)
+               Some(tokens.map_or(0, |tokens| list_distinct_words(tokens).len()) as f64)
             })
             .collect();
 

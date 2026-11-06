@@ -73,7 +73,7 @@ scoring with block maxima is the established approach in high-performance lexica
 Quarry applies it where every skipped block is also a skipped network request. The
 skipping rules are in [ranking](../ranking.md#lexical-retrieval).
 
-**Positions** record where in a field value each token occurs (token 0, 1, 2, and so on).
+**Positions** record where in a field value each token occurs (word 0, 1, 2, and so on).
 They exist for one purpose: recognizing phrases. "Solar panel efficiency" as a phrase
 means those three tokens appear next to each other in order, and only positions can prove
 it. Positions are bulky, so they live in separate files and are read only when needed,
@@ -88,7 +88,8 @@ all. Positions are stored only for field variants that enable them in the
 **Pair terms** need no structure of their own. A [pair variant](../ranking.md#pair-terms)
 is an ordinary posting space whose tokens the builder derives: one order-independent token
 for each adjacent pair of distinct source tokens that includes one of the segment's common
-words. Its terms use the same dictionary and posting formats, with impacts
+words. Where a source position holds alternatives, every combination across the two
+positions yields a pair, and alternatives at one position never pair with each other. Its terms use the same dictionary and posting formats, with impacts
 computed like any other variant's and no positions. A pair token's key input is
 `{fieldVariant}:{first}` followed by U+0000 and `{second}`, where *first* is the one of
 the two tokens that sorts first by UTF-16 code units. The segment's common words are in
@@ -287,9 +288,10 @@ The terms are:
    * *N* and df count units: documents for a document-unit field, children for a
      child-unit field. df(*t*) is the number of units with at least one occurrence of *t*
      in the field variant.
-   * tf(*t*, *d*) is the number of occurrences of *t* in unit *d*'s field variant.
-   * len(*d*) is unit *d*'s token count in the field variant, and avgLen is the variant's
-     total tokens divided by the number of units in which it is non-empty. A variant with
+   * tf(*t*, *d*) is the number of positions holding *t* in unit *d*'s field variant.
+   * len(*d*) is unit *d*'s position count in the field variant, so alternatives at one
+     position count once ([Producers](../producers.md#token-positions)), and avgLen is the
+     variant's total positions divided by the number of units in which it is non-empty. A variant with
      no non-empty units uses avgLen = 1.
    * *k₁* and *b* are the schema's `bm25` constants.
 
@@ -335,8 +337,8 @@ the region's end.
 
 A group holds, for each posting in its block, in posting order: a varint count *c*, then
 *c* varint position deltas, where the first is the position itself and the rest are gaps
-from the previous position. Positions are 0-based token indexes within one field value,
-or, for a child-unit field, within one child.
+from the previous position. Positions are 0-based [token position](../producers.md#token-positions) indexes within one
+field value, or, for a child-unit field, within one child.
 
 ```text
 group[j]   for each posting in block j:
