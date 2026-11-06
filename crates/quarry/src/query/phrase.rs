@@ -248,7 +248,8 @@ fn list_proximity_pairs(variant: &str, tokens: &[String]) -> Vec<PhrasePair> {
 
 /// Get the cheapest co-occurrence cost of two tokens within one unit: the forward gap
 /// minus one when the second follows the first, or the gap itself when it precedes it, so
-/// an exact in-order neighbor costs 0 and a swapped neighbor costs 1.
+/// an exact in-order neighbor costs 0 and a swapped neighbor costs 1. Two tokens at one
+/// position are not in order, so they cost the same as swapped neighbors.
 fn get_pair_cost(first: &[u32], second: &[u32]) -> f64 {
    let mut best = f64::INFINITY;
    let mut j = 0;
@@ -258,8 +259,15 @@ fn get_pair_cost(first: &[u32], second: &[u32]) -> f64 {
          j += 1;
       }
 
-      if j < second.len() {
-         best = js_min(best, (second[j] as f64) - (position as f64) - 1.0);
+      let is_shared = second.get(j) == Some(&position);
+      let following = if is_shared { j + 1 } else { j };
+
+      if is_shared {
+         best = js_min(best, 1.0);
+      }
+
+      if let Some(&next) = second.get(following) {
+         best = js_min(best, (next as f64) - (position as f64) - 1.0);
       }
 
       if j > 0 {
@@ -570,6 +578,13 @@ mod tests {
       assert_eq!(get_pair_cost(&[4], &[3]), 1.0);
       assert_eq!(get_pair_cost(&[1, 10], &[5, 20]), 3.0);
       assert_eq!(get_pair_cost(&[1], &[]), f64::INFINITY);
+   }
+
+   #[test]
+   fn pair_cost_of_tokens_at_one_position_stays_finite() {
+      assert_eq!(get_pair_cost(&[3], &[3]), 1.0);
+      assert_eq!(get_pair_cost(&[3], &[3, 4]), 0.0);
+      assert_eq!(get_pair_cost(&[3], &[2, 3]), 1.0);
    }
 
    #[test]
