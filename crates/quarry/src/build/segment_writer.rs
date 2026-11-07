@@ -1228,7 +1228,7 @@ fn write_vector_fields(
          max_partitions: field.partitioning.max_partitions as usize,
          kmeans_passes: field.partitioning.kmeans_passes as usize,
       };
-      let partitioned = build_partitions(&signatures, rows, field.dims as usize, &partitioning, options.segment_id);
+      let partitioned = build_partitions(&signatures, rows, field.dims as usize, &partitioning);
       let mut ordered_signatures = Vec::with_capacity(signatures.len());
       let mut quantized = Vec::with_capacity(quantized_rows.len());
       let mut ordered_owners = Vec::with_capacity(rows);

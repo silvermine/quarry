@@ -192,10 +192,11 @@ ordinal, then child index.
       matrix, row map, and directory in that order.
 
 The random number generator used for reseeding is SplitMix64, seeded with the first eight
-bytes, read big-endian, of the MD5 digest of the segment identifier's UTF-8 bytes. Each
+bytes, read big-endian, of the MD5 digest of the field's signatures in input order. Each
 reseed draws one 64-bit output *x* and uses input row *x* mod rows. Naming the generator
 makes builds reproducible across implementations: any builder given the same input rows
-and the same segment identifier writes byte-identical files.
+writes byte-identical files, so rebuilding the same documents never changes vector
+results.
 
 SplitMix64, with all arithmetic modulo 2⁶⁴:
 

@@ -220,8 +220,8 @@ pub fn parse_partition_directory(bytes: &[u8], dims: usize) -> Result<PartitionD
 }
 
 /// Deterministic random numbers for partition builds: SplitMix64 seeded with the first
-/// eight bytes, big-endian, of the MD5 digest of the segment identifier, so the same
-/// inputs and segment produce byte-identical files in every implementation.
+/// eight bytes, big-endian, of the MD5 digest of the field's signatures in input order, so
+/// the same rows produce byte-identical files in every build and implementation.
 #[derive(Debug, Clone)]
 pub struct SplitMix64 {
    state: u64,
@@ -232,8 +232,8 @@ impl SplitMix64 {
       SplitMix64 { state: seed }
    }
 
-   pub fn for_segment(segment_id: &str) -> SplitMix64 {
-      let digest = Md5::digest(segment_id.as_bytes());
+   pub fn for_signatures(signatures: &[u8]) -> SplitMix64 {
+      let digest = Md5::digest(signatures);
       let mut first = [0u8; 8];
 
       first.copy_from_slice(&digest[..8]);
@@ -364,9 +364,9 @@ fn recompute_centroids(input: &KMeansInput<'_>, assignment: &[u32], random: &mut
 /// Partition a field's rows with Hamming-space k-means (docs/formats/vectors.md): seed
 /// centroids from evenly spaced rows, assign each row to its nearest centroid (ties to the
 /// lowest partition), recompute centroids by majority vote between passes, then order
-/// rows stably by partition. `segment_id` seeds the generator that reseeds empty
+/// rows stably by partition. The signatures seed the generator that reseeds empty
 /// partitions; the directory is `None` when the field is unpartitioned.
-pub fn build_partitions(signatures: &[u8], rows: usize, dims: usize, options: &PartitioningOptions, segment_id: &str) -> PartitionResult {
+pub fn build_partitions(signatures: &[u8], rows: usize, dims: usize, options: &PartitioningOptions) -> PartitionResult {
    let count = get_partition_count(rows, options);
    let width = dims / 8;
 
@@ -374,7 +374,7 @@ pub fn build_partitions(signatures: &[u8], rows: usize, dims: usize, options: &P
       return PartitionResult { order: (0..rows as u32).collect(), directory: None };
    }
 
-   let mut random = SplitMix64::for_segment(segment_id);
+   let mut random = SplitMix64::for_signatures(signatures);
    let input = KMeansInput { signatures, rows, width, count };
    let mut centroids = vec![0u8; count * width];
    let mut assignment = vec![0u32; rows];
@@ -497,11 +497,11 @@ mod tests {
    fn split_mix_matches_the_reference_sequence() {
       assert_eq!(SplitMix64::new(0).next_u64(), 0xe220_a839_7b1d_cdaf);
 
-      let mut random = SplitMix64::for_segment("segment-a");
+      let mut random = SplitMix64::for_signatures(b"signatures");
 
-      assert_eq!(random.next_u64(), 0xaf75_54b7_d401_974a);
-      assert_eq!(random.next_u64(), 0xde9e_7a89_67f6_76dd);
-      assert_eq!(random.next_below(1000), 688);
+      assert_eq!(random.next_u64(), 0x46cb_f381_37d4_8433);
+      assert_eq!(random.next_u64(), 0xbe09_5fc4_2d30_03dd);
+      assert_eq!(random.next_below(1000), 243);
    }
 
    #[test]
@@ -518,15 +518,15 @@ mod tests {
    fn builds_partitions_with_reseeding() {
       let signatures = [0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0x0f, 0, 0, 0, 0xff, 0xff, 0, 0x01];
       let options = PartitioningOptions { min_rows: 0, max_partitions: 4, kmeans_passes: 3 };
-      let result = build_partitions(&signatures, 6, 32, &options, "segment-a");
+      let result = build_partitions(&signatures, 6, 32, &options);
       let directory = result.directory.unwrap();
 
-      assert_eq!(result.order, vec![0, 1, 5, 4, 2, 3]);
-      assert_eq!(directory.offsets, vec![0, 3, 4, 6, 6]);
-      assert_eq!(hex::encode(&directory.centroids), "ffff00000f0000000000ffffffff0000");
+      assert_eq!(result.order, vec![0, 1, 5, 2, 3, 4]);
+      assert_eq!(directory.offsets, vec![0, 2, 3, 5, 6]);
+      assert_eq!(hex::encode(&directory.centroids), "ffff0000ffff00010000ffff0f000000");
       assert_eq!(parse_partition_directory(&encode_partition_directory(&directory), 32).unwrap(), directory);
 
-      let unpartitioned = build_partitions(&signatures, 6, 32, &PartitioningOptions { min_rows: 7, ..options }, "segment-a");
+      let unpartitioned = build_partitions(&signatures, 6, 32, &PartitioningOptions { min_rows: 7, ..options });
 
       assert_eq!(unpartitioned, PartitionResult { order: vec![0, 1, 2, 3, 4, 5], directory: None });
    }

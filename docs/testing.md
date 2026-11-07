@@ -51,9 +51,9 @@ measurements.
 
 A **fixed clock** is a `Clock` whose time a test sets and advances explicitly. Combined
 with **seeded random sources** for every random choice the engine makes (the random bytes
-of KSUIDs, claim nonces, temporary file names, and k-means initialization for vector
-partitions), it makes builds byte-reproducible: building the same fixture transactions
-twice produces the same object keys and identical bytes.
+of KSUIDs, claim nonces, and temporary file names), it makes builds byte-reproducible:
+building the same fixture transactions twice produces the same object keys and identical
+bytes.
 
 Reproducibility lets time-dependent rules (claim leases, build deadlines, and the check
 that a transaction stayed open no longer than `maxTransactionSeconds`) be tested at exact
