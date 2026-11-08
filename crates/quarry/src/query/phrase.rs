@@ -110,9 +110,10 @@ pub fn list_phrase_tokens<'a>(request: &'a NormalizedRequest, synonym_terms: &Ha
 
    let with_synonym = |variant: &str, position: &TokenPosition| -> TokenPosition {
       let terms = synonym_terms.get(variant).map(Vec::as_slice).unwrap_or(&[]);
-      let joining = terms
-         .iter()
-         .filter(|term| term.sequence.len() == 1 && matches!(term.origin.as_slice(), [origin] if position.tokens().contains(origin)));
+      let joining = terms.iter().filter(|term| {
+         term.sequence.len() == 1
+            && matches!(term.origin.as_slice(), [origin] if origin.tokens().iter().any(|token| position.tokens().contains(token)))
+      });
       let tokens: Vec<String> = position.tokens().iter().cloned().chain(joining.map(|term| term.token.clone())).collect();
 
       TokenPosition::from_generated(tokens).unwrap_or_else(|| position.clone())

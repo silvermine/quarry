@@ -1765,7 +1765,7 @@ mod tests {
       harness.build("build-a").await;
       harness.clock.advance(1_000);
 
-      let lowercase = |term: &str| vec![term.to_lowercase()];
+      let lowercase = |term: &str| vec![term.to_lowercase().into()];
       let analyze: IndexMap<String, Analyzer> = IndexMap::from([("exact".to_string(), &lowercase as Analyzer)]);
       let set = compile_synonym_set(&parse_solr_synonyms("car, auto").unwrap(), &analyze);
       let hash = harness.producer.write_synonyms("news", &set).await.unwrap();

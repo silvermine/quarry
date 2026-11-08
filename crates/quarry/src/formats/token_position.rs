@@ -70,7 +70,7 @@ impl TokenPosition {
 
    /// Get a key that two positions with alternatives share when they hold the same ones, in
    /// any order.
-   fn get_word_key(&self) -> Vec<&str> {
+   pub(crate) fn get_word_key(&self) -> Vec<&str> {
       let mut key: Vec<&str> = self.tokens().iter().map(String::as_str).collect();
 
       key.sort_unstable();

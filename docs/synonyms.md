@@ -63,11 +63,13 @@ let set = compile_synonym_set(&rules, &[ ("exact", analyze_exact), ("stem", anal
 let hash = producer.write_synonyms("articles", set).await?;
 ```
 
-`compile_synonym_set` analyzes every term once per variant. Terms that analyze to the same
-tokens collapse, so `box, boxes` adds nothing to a stemmed variant, and an alternative
-equal to its own term is dropped. For each distinct token sequence, the set stores the
-union, in rule order, of the alternatives of every rule the sequence appears in. A variant
-with no entries is left out, and queries on it gain nothing.
+`compile_synonym_set` analyzes every term once per variant. An analysis returns tokens by
+position, as [token lists](producers.md#token-positions) do: a position is one token or
+several alternative forms of one word, and the set keeps every form. Terms that analyze to
+the same tokens collapse, so `box, boxes` adds nothing to a stemmed variant, and an
+alternative equal to its own term is dropped. For each distinct token sequence, the set
+stores the union, in rule order, of the alternatives of every rule the sequence appears
+in. A variant with no entries is left out, and queries on it gain nothing.
 
 The compiled set is JSON:
 
@@ -78,10 +80,17 @@ The compiled set is JSON:
       "exact": [
          { "from": [ "gray" ], "to": [ [ "grey" ] ] },
          { "from": [ "grey" ], "to": [ [ "gray" ] ] }
+      ],
+      "stem": [
+         { "from": [ [ "boxes", "box" ] ], "to": [ [ [ "crates", "crate" ] ] ] }
       ]
    }
 }
 ```
+
+A word in `from` or `to` is a string, or an array of its forms. A query finds an entry
+through any one form of each of its words, and the forms of one word in an alternative
+score as one word ([Scoring](#scoring)).
 
 ### Warnings
 
@@ -154,7 +163,7 @@ Synonym terms join the plan as terms of their variant ([Ranking](ranking.md#the-
 They take part in lexical retrieval, skipping, and fusion like any other term, but not in
 pair terms or the exact-match test, which use only the tokens the request sent.
 
-A one-word synonym of one query word also joins that word in
+A one-word synonym of one query word, with all its forms, also joins that word in
 [phrase rescoring](ranking.md#phrase-rescore) as one of its alternatives, so a passage
 that says the synonym next to the query's other words earns the phrase bonus. An
 alternative of several words stays out of phrase rescoring, since it has no one position
@@ -170,12 +179,15 @@ synonymWeight × min(1, Σ idf(origin) / Σ idf(alternative))
 
 where *origin* is the matched sequence, *alternative* the sequence the term belongs to,
 and idf(*t*) = ln(1 + (*N* − df(*t*) + 0.5) / (df(*t*) + 0.5)), with df summed over the
-epoch's segments and *N* the epoch's unit count for the field. The ratio stops a rare
-alternative from outscoring a common word the searcher typed; an alternative more common
-than its origin keeps its own lower IDF. A document holding both a term and its
+epoch's segments and *N* the epoch's unit count for the field. A word with several forms
+counts its rarest form, since that is the most a unit can earn from it. The ratio stops a
+rare alternative from outscoring a common word the searcher typed; an alternative more
+common than its origin keeps its own lower IDF. A document holding both a term and its
 alternative gains from both, unlike [alternatives the request
 sends](ranking.md#words-with-alternatives): a synonym is a different word with its own
-evidence, and a form of a word isn't.
+evidence, and a form of a word isn't. For the same reason, the forms of one word in an
+alternative score as that word does when a request sends it: a unit earns only its best
+form.
 
 `synonymWeight` and `maxExpansions` come from the schema's `queryDefaults` (0.5 and 16),
 and a request can override the weight ([Query execution](query.md#request)). Synonyms are

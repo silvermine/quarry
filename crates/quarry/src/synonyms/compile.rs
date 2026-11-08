@@ -11,10 +11,11 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::errors::{QuarryError, Result};
 use crate::formats::lexical::pairs::compare_utf16;
+use crate::formats::token_position::TokenPosition;
 use crate::schema::canonical_json::{canonicalize_json, get_canonical_hash};
 use crate::storage::blob_store::{BlobStore, PutResult};
 use crate::storage::create_with_confirmation::create_with_confirmation;
-use crate::synonyms::synonym_set::{get_sequence_key, parse_synonym_set, SynonymEntry, SynonymSet};
+use crate::synonyms::synonym_set::{get_word_sequence_key, parse_synonym_set, SynonymEntry, SynonymSet};
 
 /// A rule with more alternatives than this is flagged as large.
 const LARGE_RULE_TERMS: usize = 20;
@@ -76,8 +77,9 @@ pub struct SynonymWarning {
    pub message: String,
 }
 
-/// The analysis of one variant: a term to that variant's tokens.
-pub type Analyzer<'a> = &'a dyn Fn(&str) -> Vec<String>;
+/// The analysis of one variant: a term to that variant's tokens by position, each position
+/// one token or several alternative forms of one word, as in token lists.
+pub type Analyzer<'a> = &'a dyn Fn(&str) -> Vec<TokenPosition>;
 
 /// The whitespace `String.prototype.trim` removes: ECMAScript white space and line
 /// terminators. It differs from Rust's `char::is_whitespace` at U+0085 and U+FEFF.
@@ -154,8 +156,8 @@ fn normalize_term(term: &str) -> String {
 }
 
 struct BuilderEntry {
-   from: Vec<String>,
-   to: IndexMap<String, Vec<String>>,
+   from: Vec<TokenPosition>,
+   to: IndexMap<String, Vec<TokenPosition>>,
 }
 
 #[derive(Default)]
@@ -164,12 +166,12 @@ struct EntryBuilder {
 }
 
 impl EntryBuilder {
-   fn add(&mut self, from: &[String], alternatives: &[Vec<String>]) {
-      let key = get_sequence_key(from);
+   fn add(&mut self, from: &[TokenPosition], alternatives: &[Vec<TokenPosition>]) {
+      let key = get_word_sequence_key(from);
       let entry = self.entries.entry(key.clone()).or_insert_with(|| BuilderEntry { from: from.to_vec(), to: IndexMap::new() });
 
       for alternative in alternatives {
-         let alternative_key = get_sequence_key(alternative);
+         let alternative_key = get_word_sequence_key(alternative);
 
          if alternative_key != key && !entry.to.contains_key(&alternative_key) {
             entry.to.insert(alternative_key, alternative.clone());
@@ -187,15 +189,17 @@ impl EntryBuilder {
    }
 }
 
-fn analyze_terms(terms: &[String], analyze: Analyzer) -> Vec<Vec<String>> {
+fn analyze_terms(terms: &[String], analyze: Analyzer) -> Vec<Vec<TokenPosition>> {
    let mut seen: HashSet<String> = HashSet::new();
 
-   terms.iter().map(|term| analyze(term)).filter(|tokens| !tokens.is_empty() && seen.insert(get_sequence_key(tokens))).collect()
+   terms.iter().map(|term| analyze(term)).filter(|words| !words.is_empty() && seen.insert(get_word_sequence_key(words))).collect()
 }
 
 /// Compile rules for the variants that use them. Each term is analyzed with its variant's
 /// own analysis, so alternatives match the tokens a query sends for that variant, and
-/// terms that analyze alike collapse. A term expands to the union of the alternatives of
+/// terms that analyze alike collapse. A word the analysis gives several forms keeps them
+/// all: a query finds the entry through any one of them, and an alternative's forms score
+/// as one word. A term expands to the union of the alternatives of
 /// every rule it appears in, one hop only: alternatives are never expanded again.
 pub fn compile_synonym_set(rules: &[SynonymRule], analyze: &IndexMap<String, Analyzer>) -> SynonymSet {
    let mut names: Vec<&String> = analyze.keys().collect();
@@ -388,12 +392,16 @@ mod tests {
    use super::*;
    use crate::testing::memory_blob_store::MemoryBlobStore;
 
-   fn lowercase(term: &str) -> Vec<String> {
-      term.split_whitespace().map(str::to_lowercase).collect()
+   fn lowercase(term: &str) -> Vec<TokenPosition> {
+      term.split_whitespace().map(|word| TokenPosition::from(word.to_lowercase())).collect()
    }
 
    fn strings(values: &[&str]) -> Vec<String> {
       values.iter().map(|value| value.to_string()).collect()
+   }
+
+   fn words(values: &[&str]) -> Vec<TokenPosition> {
+      values.iter().map(|value| TokenPosition::from(*value)).collect()
    }
 
    #[test]
@@ -413,7 +421,7 @@ mod tests {
    #[test]
    fn compiles_one_hop_per_variant() {
       let rules = parse_solr_synonyms("tv, television, TV\nnyc => new york\n").unwrap();
-      let upper = |term: &str| vec![term.to_uppercase()];
+      let upper = |term: &str| vec![TokenPosition::from(term.to_uppercase())];
       let mut analyze: IndexMap<String, Analyzer> = IndexMap::new();
 
       analyze.insert("loose".to_string(), &lowercase);
@@ -422,9 +430,22 @@ mod tests {
       let set = compile_synonym_set(&rules, &analyze);
 
       assert_eq!(set.variants.keys().collect::<Vec<_>>(), vec!["exact", "loose"]);
-      assert_eq!(set.variants["loose"][0], SynonymEntry { from: strings(&["tv"]), to: vec![strings(&["television"])] });
-      assert_eq!(set.variants["loose"][2], SynonymEntry { from: strings(&["nyc"]), to: vec![strings(&["new", "york"])] });
-      assert_eq!(set.variants["exact"][2].to, vec![strings(&["NEW YORK"])]);
+      assert_eq!(set.variants["loose"][0], SynonymEntry { from: words(&["tv"]), to: vec![words(&["television"])] });
+      assert_eq!(set.variants["loose"][2], SynonymEntry { from: words(&["nyc"]), to: vec![words(&["new", "york"])] });
+      assert_eq!(set.variants["exact"][2].to, vec![words(&["NEW YORK"])]);
+   }
+
+   #[test]
+   fn keeps_every_form_of_a_word() {
+      let rules = parse_solr_synonyms("boxes, crates\ncrate, crates\n").unwrap();
+      let stem = |term: &str| vec![TokenPosition::new(vec![term.to_string(), term.trim_end_matches(['e', 's']).to_string()]).unwrap()];
+      let analyze: IndexMap<String, Analyzer> = IndexMap::from([("stacked".to_string(), &stem as Analyzer)]);
+      let set = compile_synonym_set(&rules, &analyze);
+      let json = String::from_utf8(serialize_synonym_set(&set).unwrap()).unwrap();
+
+      // "crates" and "crate" share a stem, but not every form, so they stay two words.
+      assert!(json.contains(r#"{"from":[["boxes","box"]],"to":[[["crates","crat"]]]}"#), "{json}");
+      assert!(json.contains(r#"{"from":[["crates","crat"]],"to":[[["boxes","box"]],[["crate","crat"]]]}"#), "{json}");
    }
 
    #[test]
@@ -487,10 +508,11 @@ mod tests {
          return;
       };
       let golden: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-      let loose = |term: &str| term.split(is_js_whitespace).filter(|token| !token.is_empty()).map(str::to_lowercase).collect();
-      let exact = |term: &str| if term.is_empty() { vec![] } else { vec![term.to_string()] };
-      let parity = |term: &str| vec![if term.encode_utf16().count() % 2 == 1 { "odd" } else { "even" }.to_string()];
-      let characters = |term: &str| term.chars().map(String::from).collect();
+      let loose =
+         |term: &str| term.split(is_js_whitespace).filter(|token| !token.is_empty()).map(|token| token.to_lowercase().into()).collect();
+      let exact = |term: &str| if term.is_empty() { vec![] } else { vec![TokenPosition::from(term)] };
+      let parity = |term: &str| vec![TokenPosition::from(if term.encode_utf16().count() % 2 == 1 { "odd" } else { "even" })];
+      let characters = |term: &str| term.chars().map(|character| TokenPosition::from(character.to_string())).collect();
       let mut analyze: IndexMap<String, Analyzer> = IndexMap::new();
 
       analyze.insert("loose".to_string(), &loose);

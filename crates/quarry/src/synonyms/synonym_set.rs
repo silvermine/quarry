@@ -6,13 +6,15 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 
 use crate::errors::{QuarryError, Result};
+use crate::formats::token_position::TokenPosition;
 
-/// One compiled entry: a token sequence and its alternatives, each a token sequence.
+/// One compiled entry: a word sequence and its alternatives, each a word sequence. A word
+/// is one token or, as in token lists, several alternative forms of one word.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SynonymEntry {
-   pub from: Vec<String>,
-   pub to: Vec<Vec<String>>,
+   pub from: Vec<TokenPosition>,
+   pub to: Vec<Vec<TokenPosition>>,
 }
 
 /// A compiled synonym set: for each text variant, the entries that apply to its tokens.
@@ -37,13 +39,21 @@ pub fn get_sequence_key<S: AsRef<str>>(tokens: &[S]) -> String {
    key
 }
 
+/// Get the key that identifies a word sequence, whatever order each word's forms are in. A
+/// sequence of one-token words has the same key as its tokens.
+pub fn get_word_sequence_key(words: &[TokenPosition]) -> String {
+   let keys: Vec<String> = words.iter().map(|word| word.get_word_key().join("\u{1}")).collect();
+
+   get_sequence_key(&keys)
+}
+
 /// Get a set's storage key, relative to the index prefix.
 pub fn get_synonym_set_key(hash: &str) -> String {
    format!("synonyms/{}.json", hash.replacen("sha256:", "", 1))
 }
 
-fn is_valid_sequence(tokens: &[String]) -> bool {
-   !tokens.is_empty() && tokens.iter().all(|token| !token.is_empty())
+fn is_valid_sequence(words: &[TokenPosition]) -> bool {
+   !words.is_empty() && words.iter().flat_map(TokenPosition::tokens).all(|token| !token.is_empty())
 }
 
 /// Parse and validate a serialized set.
@@ -72,10 +82,16 @@ mod tests {
    fn parses_and_keys_sets() {
       let set = parse_synonym_set(br#"{"formatVersion":1,"variants":{"loose":[{"from":["tv"],"to":[["television"]]}]}}"#).unwrap();
 
-      assert_eq!(set.variants["loose"][0].to, vec![vec!["television".to_string()]]);
+      assert_eq!(set.variants["loose"][0].to, vec![vec![TokenPosition::from("television")]]);
       assert!(parse_synonym_set(br#"{"formatVersion":1,"variants":{"loose":[{"from":[],"to":[["x"]]}]}}"#).is_err());
       assert!(parse_synonym_set(br#"{"formatVersion":2,"variants":{}}"#).is_err());
       assert_eq!(get_sequence_key(&["a", "b"]), "a\u{0}b");
+
+      let forms: Vec<TokenPosition> = serde_json::from_str(r#"["a", ["c", "b"]]"#).unwrap();
+      let reordered: Vec<TokenPosition> = serde_json::from_str(r#"["a", ["b", "c"]]"#).unwrap();
+
+      assert_eq!(get_word_sequence_key(&forms), get_word_sequence_key(&reordered));
+      assert_eq!(get_word_sequence_key(&[TokenPosition::from("a"), TokenPosition::from("b")]), "a\u{0}b");
       assert_eq!(get_synonym_set_key("sha256:abc"), "synonyms/abc.json");
    }
 }

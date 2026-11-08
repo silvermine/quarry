@@ -2,6 +2,7 @@
 //! token sequences gain from a compiled synonym set.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 
@@ -13,16 +14,19 @@ use crate::synonyms::synonym_set::{get_sequence_key, SynonymEntry, SynonymSet};
 const MAX_SEQUENCE_PATHS: usize = 256;
 
 /// An alternative token a query gains from a synonym: the token, the alternative sequence
-/// it belongs to, and the query tokens that sequence stands for.
+/// it belongs to, the query words that sequence stands for, and, when the token is one of
+/// several forms of one alternative word, that word's number among the expansion's
+/// words with forms, so the forms score as one word.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SynonymTerm {
    pub token: String,
-   pub sequence: Vec<String>,
-   pub origin: Vec<String>,
+   pub sequence: Vec<TokenPosition>,
+   pub origin: Vec<TokenPosition>,
+   pub group: Option<u32>,
 }
 
 struct VariantIndex {
-   entries: HashMap<String, SynonymEntry>,
+   entries: HashMap<String, Arc<SynonymEntry>>,
    longest: usize,
 }
 
@@ -39,9 +43,14 @@ impl SynonymIndex {
          let longest = entries.iter().map(|entry| entry.from.len()).max().unwrap_or(0);
          let mut keyed = HashMap::new();
 
-         // A later entry with the same key replaces an earlier one, as `new Map` does.
+         // A later entry with the same key replaces an earlier one, as `new Map` does. An
+         // entry whose words have forms is found by any one form of each word.
          for entry in entries {
-            keyed.insert(get_sequence_key(&entry.from), entry.clone());
+            let shared = Arc::new(entry.clone());
+
+            for path in list_paths(&entry.from) {
+               keyed.insert(get_sequence_key(&path), shared.clone());
+            }
          }
 
          variants.insert(variant.clone(), VariantIndex { entries: keyed, longest });
@@ -64,6 +73,7 @@ impl SynonymIndex {
 
       let sent: HashSet<&str> = list_distinct_tokens(tokens).into_iter().collect();
       let mut result: IndexMap<String, SynonymTerm> = IndexMap::new();
+      let mut groups = 0u32;
       let mut start = 0;
 
       while start < tokens.len() {
@@ -74,17 +84,26 @@ impl SynonymIndex {
 
          for entry in entries {
             // Alternatives the query already sends add nothing, so they do not use the cap.
-            let fresh = entry.to.iter().filter(|sequence| sequence.iter().any(|token| !sent.contains(token.as_str())));
+            let fresh = entry
+               .to
+               .iter()
+               .filter(|sequence| sequence.iter().flat_map(TokenPosition::tokens).any(|token| !sent.contains(token.as_str())));
 
             for sequence in fresh.take(max_expansions) {
-               for token in sequence {
-                  if sent.contains(token.as_str()) || result.contains_key(token) {
-                     continue;
+               for word in sequence {
+                  let group = matches!(word, TokenPosition::Many(_)).then_some(groups);
+
+                  groups += u32::from(group.is_some());
+
+                  for token in word.tokens() {
+                     if sent.contains(token.as_str()) || result.contains_key(token) {
+                        continue;
+                     }
+
+                     let term = SynonymTerm { token: token.clone(), sequence: sequence.clone(), origin: entry.from.clone(), group };
+
+                     result.insert(token.clone(), term);
                   }
-
-                  let term = SynonymTerm { token: token.clone(), sequence: sequence.clone(), origin: entry.from.clone() };
-
-                  result.insert(token.clone(), term);
                }
             }
          }
@@ -109,6 +128,12 @@ fn find_longest<'a>(index: &'a VariantIndex, tokens: &[TokenPosition], start: us
 
 /// List the entries for every sequence that takes one alternative from each position.
 fn list_sequence_entries<'a>(index: &'a VariantIndex, positions: &[TokenPosition]) -> Vec<&'a SynonymEntry> {
+   list_paths(positions).iter().filter_map(|path| index.entries.get(&get_sequence_key(path)).map(Arc::as_ref)).collect()
+}
+
+/// List the token sequences that take one alternative from each position, at most
+/// `MAX_SEQUENCE_PATHS` of them.
+fn list_paths(positions: &[TokenPosition]) -> Vec<Vec<&str>> {
    let mut paths: Vec<Vec<&str>> = vec![Vec::with_capacity(positions.len())];
 
    for position in positions {
@@ -125,17 +150,13 @@ fn list_sequence_entries<'a>(index: &'a VariantIndex, positions: &[TokenPosition
       paths = extended.take(MAX_SEQUENCE_PATHS).collect();
    }
 
-   paths.iter().filter_map(|path| index.entries.get(&get_sequence_key(path))).collect()
+   paths
 }
 
 #[cfg(test)]
 mod tests {
    use super::*;
    use crate::synonyms::synonym_set::parse_synonym_set;
-
-   fn strings(values: &[&str]) -> Vec<String> {
-      values.iter().map(|value| value.to_string()).collect()
-   }
 
    fn positions(values: &[&str]) -> Vec<TokenPosition> {
       values.iter().map(|value| TokenPosition::from(*value)).collect()
@@ -155,7 +176,7 @@ mod tests {
       let terms = index.expand("loose", &positions(&["new", "york", "tv", "apple"]), 1);
 
       assert_eq!(terms.iter().map(|term| term.token.as_str()).collect::<Vec<_>>(), vec!["nyc", "television"]);
-      assert_eq!(terms[0].origin, strings(&["new", "york"]));
+      assert_eq!(terms[0].origin, positions(&["new", "york"]));
 
       let all = index.expand("loose", &positions(&["new", "york"]), 16);
 
@@ -166,5 +187,32 @@ mod tests {
       let tokens: Vec<String> = index.expand("loose", &forms, 16).into_iter().map(|term| term.token).collect();
 
       assert_eq!(tokens, vec!["yorkshire", "television", "telly"]);
+   }
+
+   #[test]
+   fn finds_words_by_any_form_and_groups_each_alternative_word() {
+      let set = parse_synonym_set(
+         br#"{"formatVersion":1,"variants":{"stacked":[
+                {"from":[["boxes","box"]],"to":[[["crates","crate"]],[["bins","bin"],"lid"]]}
+            ]}}"#,
+      )
+      .unwrap();
+      let index = SynonymIndex::new(&set);
+      let found = |query: serde_json::Value| -> Vec<(String, Option<u32>)> {
+         let positions: Vec<TokenPosition> = serde_json::from_value(query).unwrap();
+
+         index.expand("stacked", &positions, 16).into_iter().map(|term| (term.token, term.group)).collect()
+      };
+      let expected = vec![
+         ("crates".to_string(), Some(0)),
+         ("crate".to_string(), Some(0)),
+         ("bins".to_string(), Some(1)),
+         ("bin".to_string(), Some(1)),
+         ("lid".to_string(), None),
+      ];
+
+      assert_eq!(found(serde_json::json!(["box"])), expected);
+      assert_eq!(found(serde_json::json!([["boxes", "box"]])), expected);
+      assert!(found(serde_json::json!(["bo"])).is_empty());
    }
 }

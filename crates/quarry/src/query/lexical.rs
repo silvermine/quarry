@@ -144,7 +144,12 @@ pub async fn plan_terms(
          let key = format!("{field_name}.{variant}");
          let weight = request.boosts.get(&key).copied().unwrap_or(field.variants[variant.as_str()].weight);
 
-         for (index, tokens) in list_token_groups(&request.tokens[variant.as_str()]).into_iter().enumerate() {
+         let token_groups = list_token_groups(&request.tokens[variant.as_str()]);
+
+         // Synonym groups are numbered after the query's own, so the two never share one.
+         let synonym_base = token_groups.len() as u32;
+
+         for (index, tokens) in token_groups.into_iter().enumerate() {
             let group = (tokens.len() > 1).then_some(index as u32);
 
             for token in tokens {
@@ -176,7 +181,7 @@ pub async fn plan_terms(
                   unit: field.unit,
                   weight,
                   synonym: Some(synonym.clone()),
-                  group: None,
+                  group: synonym.group.map(|group| synonym_base + group),
                   is_covered: false,
                });
             }
@@ -311,11 +316,13 @@ fn drop_common_words(terms: Vec<(PlannedTerm, bool)>, segments: &[Arc<SegmentSta
       .collect()
 }
 
-fn sum_idf(tokens: &[String], term: &PlannedTerm, frequencies: &HashMap<String, f64>, units: f64) -> f64 {
-   tokens.iter().fold(0.0, |sum, token| {
-      let frequency = frequencies.get(&get_frequency_key(&term.field, &term.variant, token)).copied().unwrap_or(0.0);
+/// Sum the IDF of each word, a word with forms counting its rarest form the plan holds,
+/// since a unit earns a word's best form.
+fn sum_idf(words: &[TokenPosition], term: &PlannedTerm, frequencies: &HashMap<String, f64>, units: f64) -> f64 {
+   words.iter().fold(0.0, |sum, word| {
+      let known = word.tokens().iter().filter_map(|token| frequencies.get(&get_frequency_key(&term.field, &term.variant, token)).copied());
 
-      sum + get_idf(frequency, units)
+      sum + get_idf(known.reduce(f64::min).unwrap_or(0.0), units)
    })
 }
 
@@ -337,11 +344,10 @@ fn weight_synonyms(terms: Vec<PlannedTerm>, segments: &[Arc<SegmentState>], requ
    let mut get_ratio = |term: &PlannedTerm, synonym: &SynonymTerm| -> f64 {
       let key = get_frequency_key(&term.field, &term.variant, &term.token);
       let units = unit_counts.get(term.unit);
-      let origin = sum_idf(&synonym.origin, term, &frequencies, units);
 
       let ratio = match ratios.get(&key) {
          Some(ratio) => *ratio,
-         None => js_min(1.0, origin / sum_idf(&synonym.sequence, term, &frequencies, units)),
+         None => js_min(1.0, sum_idf(&synonym.origin, term, &frequencies, units) / sum_idf(&synonym.sequence, term, &frequencies, units)),
       };
 
       ratios.insert(key, ratio);

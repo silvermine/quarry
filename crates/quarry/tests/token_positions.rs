@@ -293,6 +293,38 @@ async fn a_one_word_synonym_matches_phrases_and_a_longer_one_does_not() {
 }
 
 #[tokio::test]
+async fn a_synonym_with_forms_scores_its_best_form_like_a_query_word() {
+   let durable: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+   let serving: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+   let producer = Producer::new(durable.clone());
+   let schema = parse_index_schema(get_schema()).unwrap();
+   let mut transaction = producer.begin_replace("test", Some(schema), Some(1)).await.unwrap();
+   let documents = [make_document("both", json!([["ran", "run"], "fast"])), make_document("other", json!(["walk"]))];
+
+   for document in documents.iter().chain(&list_filler()) {
+      transaction.upsert_value(document, Some(1)).unwrap();
+   }
+   transaction.commit().await.unwrap();
+
+   let engine = Engine::new(EngineOptions::new(durable, serving));
+
+   engine.build("test").await.unwrap();
+
+   let set =
+      parse_synonym_set(br#"{"formatVersion":1,"variants":{"forms":[{"from":[["sprints","sprint"]],"to":[[["ran","run"]]]}]}}"#).unwrap();
+
+   producer.write_synonyms("test", &set).await.unwrap();
+   engine.build("test").await.unwrap();
+
+   let request = |tokens: Value| json!({ "tokens": { "forms": tokens }, "phrase": { "enabled": false }, "synonyms": { "weight": 1.0 } });
+   let synonym = list_lexical(&engine, request(json!(["sprint"]))).await;
+   let typed = list_lexical(&engine, words_only(json!([["ran", "run"]]))).await;
+
+   // Found by one form of the entry's word, the alternative word counts once, not per form.
+   assert!((synonym["both"] - typed["both"]).abs() < 1e-9, "{} vs {}", synonym["both"], typed["both"]);
+}
+
+#[tokio::test]
 async fn a_position_needs_at_least_one_token_and_at_most_the_limit() {
    let durable: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
    let producer = Producer::new(durable);
