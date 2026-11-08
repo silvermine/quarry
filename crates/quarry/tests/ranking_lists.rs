@@ -831,3 +831,51 @@ async fn highlights_read_a_child_field_in_the_best_child_only() {
 
    assert!(engine.search(serde_json::from_value(bad).unwrap()).await.is_err());
 }
+
+#[tokio::test]
+async fn collapse_keeps_one_result_per_value_and_counts_the_rest() {
+   let (schema, documents) = get_sort_engine_input();
+   let engine = build_engine_with(schema, &documents).await;
+   let request =
+      json!({ "index": "test", "tokens": { "exact": ["storm"] }, "collapse": { "field": "tag" }, "phrase": { "enabled": false } });
+   let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+   let hits: Vec<(&str, Option<usize>)> = response.hits.iter().map(|hit| (hit.id.as_str(), hit.collapsed)).collect();
+
+   // a and c share tag x and tie, so a, earlier in the index, stands for both; e has no
+   // tag and stands alone.
+   assert_eq!(hits, vec![("b", Some(0)), ("a", Some(1)), ("e", Some(0))]);
+
+   // Browsing collapses before the cursor, so paging never shows a group twice.
+   let mut seen = Vec::new();
+   let mut after = Value::Null;
+
+   loop {
+      let mut request = json!({ "sort": [ { "field": "year", "order": "desc" } ], "collapse": { "field": "tag" }, "k": 1 });
+
+      if !after.is_null() {
+         request["searchAfter"] = after.clone();
+      }
+
+      let (ids, last, _) = list_by_sort(&engine, request).await;
+
+      if ids.is_empty() {
+         break;
+      }
+
+      seen.extend(ids);
+      after = last[0].clone();
+   }
+
+   assert_eq!(seen, vec!["b", "c", "d", "e"]);
+
+   let rejected = [
+      json!({ "tokens": { "exact": ["storm"] }, "collapse": { "field": "year" } }),
+      json!({ "tokens": { "exact": ["storm"] }, "collapse": { "field": "tag" }, "sort": [ { "field": "year" } ], "searchAfter": [ 2001, "a" ] }),
+   ];
+
+   for mut request in rejected {
+      request["index"] = json!("test");
+
+      assert!(engine.search(serde_json::from_value(request.clone()).unwrap()).await.is_err(), "{request}");
+   }
+}

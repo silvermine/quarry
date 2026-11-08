@@ -20,6 +20,7 @@ use crate::js_math::{js_max, js_min};
 use crate::manifest::manifest::{SharedDictionaryRef, TombstoneEntry};
 use crate::manifest::segment_entry::{get_row_group_record, SegmentEntry};
 use crate::metrics::read_context::{run_with_read_stats, ReadStats};
+use crate::query::collapse::{collapse, list_collapse_keys};
 use crate::query::exact::{list_exact_matches, ExactCandidate};
 use crate::query::facets::{count_facets, FacetCounts};
 use crate::query::field_match::list_field_match_bonuses;
@@ -98,6 +99,11 @@ pub struct SearchHit {
    /// Where the hit holds the query's words, when the request asks for highlights.
    #[serde(skip_serializing_if = "Option::is_none")]
    pub highlights: Option<Vec<Highlight>>,
+
+   /// How many other candidates share the hit's collapse value, when the request
+   /// collapses.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub collapsed: Option<usize>,
 }
 
 /// A hit's stored fields, in schema order, serialized as one JSON object.
@@ -193,6 +199,9 @@ struct Candidate {
 
    /// The request's sort values, when it sorts by fields.
    sort_values: Vec<Option<SortScalar>>,
+
+   /// How many other candidates this one's collapse group held, when the request collapses.
+   collapsed: Option<usize>,
    id: Option<String>,
 }
 
@@ -211,6 +220,7 @@ impl Candidate {
          best_child_index: None,
          tie_values: Vec::new(),
          sort_values: Vec::new(),
+         collapsed: None,
          id: None,
       }
    }
@@ -904,6 +914,7 @@ async fn build_hits(
          stored: StoredFields(stored),
          sort,
          highlights: None,
+         collapsed: candidate.collapsed,
       })
    }))
    .await
@@ -1158,6 +1169,10 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
 
    apply_recency(&mut fused, &segments, view).await?;
 
+   let fused = match &request.collapse {
+      Some(field) => collapse_candidates(fused, field, &segments, &view.schema, request).await?,
+      None => fused,
+   };
    let sorted = sort_final(fused, &segments, &view.schema, &request.sort, page_end, false).await?;
    let ordered = apply_pins(sorted, &segments, view, request).await?;
 
@@ -1169,9 +1184,8 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
 
    if let Some(fields) = &request.highlight {
       let tokens = join_synonym_tokens(request, &synonym_terms);
-      let tokens = &tokens;
       let found = try_join_all(page.iter().map(|candidate| {
-         list_highlights(&segments[candidate.segment_index], candidate.ordinal, candidate.best_child_index, fields, tokens, &view.schema)
+         list_highlights(&segments[candidate.segment_index], candidate.ordinal, candidate.best_child_index, fields, &tokens, &view.schema)
       }))
       .await?;
 
@@ -1191,7 +1205,7 @@ async fn prepare_candidates(
    segments: &[Arc<SegmentState>],
    request: &NormalizedRequest,
 ) -> Result<(Vec<Candidate>, usize, Vec<FacetCounts>)> {
-   let documents: Vec<(usize, u32)> = candidates.iter().map(|candidate| (candidate.segment_index, candidate.ordinal)).collect();
+   let documents = list_documents(&candidates);
    let (facets, sort_values) = load_facets_and_sort_values(&documents, segments, request).await?;
    let count = candidates.len();
 
@@ -1243,6 +1257,33 @@ async fn load_facets_and_sort_values(
    .await
 }
 
+/// List candidates as (segment index, ordinal) pairs, in order.
+fn list_documents(candidates: &[Candidate]) -> Vec<(usize, u32)> {
+   candidates.iter().map(|candidate| (candidate.segment_index, candidate.ordinal)).collect()
+}
+
+/// Keep each collapse group's best candidate in the final order, an exact tie keeping the
+/// document earlier in the index, and record how many others its group held.
+async fn collapse_candidates(
+   candidates: Vec<Candidate>,
+   field: &str,
+   segments: &[Arc<SegmentState>],
+   schema: &IndexSchema,
+   request: &NormalizedRequest,
+) -> Result<Vec<Candidate>> {
+   let documents = list_documents(&candidates);
+   let keys = list_collapse_keys(field, &documents, segments).await?;
+   let compare = |a: &Candidate, b: &Candidate| compare_without_id(schema, &request.sort, a, b).then(a.key.cmp(&b.key));
+
+   Ok(collapse(candidates, &keys, compare)
+      .into_iter()
+      .map(|(mut candidate, others)| {
+         candidate.collapsed = Some(others);
+         candidate
+      })
+      .collect())
+}
+
 /// Whether a request only sorts: a sort with no tokens and no vector, so every eligible
 /// document is a candidate.
 fn is_browse(request: &NormalizedRequest) -> bool {
@@ -1265,7 +1306,22 @@ async fn browse(segments: &[Arc<SegmentState>], view: &EpochView, request: &Norm
       .collect();
    let (facets, mut values) = load_facets_and_sort_values(&documents, segments, request).await?;
    let mut ids: Vec<Option<String>> = vec![None; documents.len()];
+   let mut others: Vec<Option<usize>> = vec![None; documents.len()];
    let mut kept: Vec<usize> = (0..documents.len()).collect();
+
+   // Collapsing comes before the cursor, so a group a page has shown never returns.
+   if let Some(field) = &request.collapse {
+      let keys = list_collapse_keys(field, &documents, segments).await?;
+      let compare = |a: &usize, b: &usize| compare_sort_values(&request.sort, &values[*a], &values[*b]).then(a.cmp(b));
+
+      kept = collapse(kept, &keys, compare)
+         .into_iter()
+         .map(|(position, count)| {
+            others[position] = Some(count);
+            position
+         })
+         .collect();
+   }
 
    if let Some(after) = &request.search_after {
       let orders: Vec<Ordering> = values.iter().map(|row| compare_sort_values(&request.sort, row, &after.values)).collect();
@@ -1300,6 +1356,7 @@ async fn browse(segments: &[Arc<SegmentState>], view: &EpochView, request: &Norm
 
          candidate.sort_values = std::mem::take(&mut values[position]);
          candidate.id = ids[position].take();
+         candidate.collapsed = others[position];
          candidate
       })
       .collect();
@@ -1347,6 +1404,7 @@ mod tests {
          stored: StoredFields(vec![("title".to_string(), serde_json::json!("T")), ("a".to_string(), serde_json::json!(1))]),
          sort: None,
          highlights: None,
+         collapsed: None,
       };
 
       assert_eq!(

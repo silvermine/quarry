@@ -1,3 +1,4 @@
+pub mod collapse;
 pub mod exact;
 pub mod facets;
 pub mod field_match;

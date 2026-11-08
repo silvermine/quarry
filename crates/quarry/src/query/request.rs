@@ -61,6 +61,12 @@ pub struct FacetInput {
    pub ranges: Option<Vec<FacetRangeInput>>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CollapseInput {
+   pub field: String,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HighlightInput {
@@ -202,6 +208,8 @@ pub struct SearchRequest {
    pub search_after: Option<Vec<serde_json::Value>>,
    #[serde(default)]
    pub highlight: Option<HighlightInput>,
+   #[serde(default)]
+   pub collapse: Option<CollapseInput>,
    #[serde(default)]
    pub claims: Option<Vec<Claim>>,
    #[serde(default)]
@@ -372,6 +380,9 @@ pub struct NormalizedRequest {
 
    /// The text fields to report highlight positions in, when the request asks for them.
    pub highlight: Option<Vec<String>>,
+
+   /// The fast keyword field whose values results are collapsed by, one result per value.
+   pub collapse: Option<String>,
    pub claims: Vec<Claim>,
    pub phrase: PhraseOptions,
 
@@ -852,15 +863,30 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
    let has_vectors = request.vectors.as_ref().is_some_and(|vectors| !vectors.is_empty());
 
    let sort = normalize_sort(request, schema)?;
+   let search_after = normalize_search_after(request, &sort, from)?;
    let highlight = request.highlight.as_ref().map(|input| input.fields.clone().unwrap_or_else(|| fields.clone()));
 
    if let Some(name) = highlight.iter().flatten().find(|name| schema.as_text(name).is_none()) {
       return Err(invalid(format!("highlight fields must be text fields: {name}")));
    }
-   let search_after = normalize_search_after(request, &sort, from)?;
 
-   if request.tokens.is_none() && request.vector.is_none() && !has_vectors && sort.is_empty() {
+   let has_query = request.tokens.is_some() || request.vector.is_some() || has_vectors;
+
+   if !has_query && sort.is_empty() {
       return Err(invalid("a request needs tokens, a vector, or a sort"));
+   }
+
+   let collapse = request.collapse.as_ref().map(|input| input.field.clone());
+   let collapse_kind = collapse.as_ref().map(|name| schema.fields.get(name).and_then(FieldDefinition::fast_value_kind));
+
+   if collapse_kind.is_some_and(|kind| kind != Some(FastValueKind::Keyword)) {
+      return Err(invalid("collapse needs a fast keyword field"));
+   }
+
+   // A scored query collapses its candidates after rescoring, which a cursor cannot page
+   // through without repeating a group; it pages with from instead.
+   if collapse.is_some() && search_after.is_some() && has_query {
+      return Err(invalid("a query with tokens or a vector pages a collapsed result with from, not searchAfter"));
    }
 
    if !sort.is_empty() && request.pins.as_ref().is_some_and(|pins| !pins.is_empty()) {
@@ -934,6 +960,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       sort,
       search_after,
       highlight,
+      collapse,
       claims: request.claims.clone().unwrap_or_default(),
       phrase: resolve_phrase(request, schema),
       match_mode,

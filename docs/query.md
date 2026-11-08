@@ -540,6 +540,7 @@ into a vector first ([Producers](producers.md)).
 | `facets` | Fast fields to count the candidates by; see [facets](#facets) | None |
 | `sort` | Fast fields to order results by, each `field` with an `order` of `asc` (the default) or `desc`; see [sort](#sort) | Score order |
 | `searchAfter` | A sorted page's cursor: the `sort` of the last hit of the previous page ([Sort](#sort)) | None |
+| `collapse` | `{ "field": ... }`, a fast keyword field: return one result per value of it ([Collapse](#collapse)) | None |
 | `highlight` | `{}`, or `{ "fields": [...] }` naming text fields: report where each returned hit holds the query's words ([Highlights](#highlights)) | No highlights; with `{}`, the searched `fields` |
 | `claims` | The caller's permission claims ([Permissions](formats/permissions.md)) | None |
 | `phrase.enabled` | Whether to run the phrase rescore | `queryDefaults.phraseEnabled`, `true` by default |
@@ -719,6 +720,33 @@ A cursor needs no server state, because the order is total and the caller pins t
 no pins. The response's `candidates` and facets describe the whole result on every page,
 not only what follows the cursor.
 
+### Collapse
+
+Some corpora hold many documents that a results page should show once: the chapters of
+one book, the pages of one site. `collapse` keeps one result per value of a fast keyword
+field:
+
+```jsonc
+"collapse": { "field": "series" }
+```
+
+   * **The group's best.** Each group keeps its best document in the
+     [final order](ranking.md#final-order-pins-and-paging), after phrase rescoring,
+     field matching, and recency; an exact tie keeps the document earlier in the index. A
+     document with several values belongs to the group of its least value, and one with
+     no value stands alone.
+   * **`hits[].collapsed`** counts the other candidates its group held, so a page can
+     offer "4 more from this series".
+   * **Within the candidates.** A query collapses its candidates, the documents its lists
+     kept within `depth`, so a page can hold fewer than `k` hits when many candidates
+     share values; a larger `depth` gives it more to choose from. The response's
+     `candidates` and facets count before collapsing. Pins are placed after it, so a
+     pinned document may share a value with another hit.
+   * **Paging.** A query with tokens or a vector pages a collapsed result with `from`. A
+     [browse](#sort) collapses every eligible document before its cursor applies, so it
+     pages with `searchAfter` and never shows a group twice; its groups keep their first
+     document in sort order, and a tie keeps the document earlier in the index.
+
 ### Highlights
 
 A search page marks the query's words in each result. The engine stores no text to mark,
@@ -798,6 +826,7 @@ The values above are illustrative.
 | `hits[].lexical`, `hits[].vector` | The document's rank and score in each retrieval list; omitted for a list the document is not in |
 | `hits[].bestChild` | The child that best matched (`key` and `anchor` from the document store), for deep-linking; omitted when the match was on the document itself |
 | `hits[].stored` | The schema's `stored` fields from the document store |
+| `hits[].collapsed` | Present when the request [collapses](#collapse): how many other candidates share the hit's value |
 | `hits[].highlights` | Present when the request asks for [highlights](#highlights): each field variant's `field`, `variant`, `positions`, and for a child-unit field `child` |
 | `hits[].sort` | Present when the request sorts: the hit's sort values, then its ID, which a [`searchAfter`](#sort) takes to continue after it |
 | `candidates` | Distinct eligible documents across both retrieval lists before paging |
