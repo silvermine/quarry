@@ -680,3 +680,121 @@ async fn facets_count_the_candidates_by_value_and_range() {
       assert!(engine.search(serde_json::from_value(request).unwrap()).await.is_err(), "{facet}");
    }
 }
+
+fn get_sort_engine_input() -> (Value, Vec<Value>) {
+   let schema = json!({
+      "fields": {
+         "title": { "kind": "text", "variants": { "exact": { "weight": 1.0 } } },
+         "tag": { "kind": "keyword", "fast": true },
+         "year": { "kind": "number", "fast": true },
+      },
+   });
+   let documents =
+      [("a", "storm", 2001.0, "x"), ("b", "storm storm", 2010.0, "y"), ("c", "storm", 2010.0, "x"), ("d", "calm", 1990.0, "z")]
+         .iter()
+         .map(|(id, title, year, tag)| {
+            let tokens: Vec<&str> = title.split(' ').collect();
+
+            json!({ "id": id, "fields": { "title": { "exact": tokens }, "year": year, "tag": [tag] } })
+         })
+         .chain(std::iter::once(json!({ "id": "e", "fields": { "title": { "exact": ["storm"] } } })))
+         .collect();
+
+   (schema, documents)
+}
+
+async fn list_by_sort(engine: &Engine, mut request: Value) -> (Vec<String>, Vec<Value>, usize) {
+   request["index"] = json!("test");
+
+   let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+   let last = response.hits.last().and_then(|hit| hit.sort.clone()).map(Value::from).unwrap_or(Value::Null);
+
+   (response.hits.iter().map(|hit| hit.id.clone()).collect(), vec![last], response.candidates)
+}
+
+#[tokio::test]
+async fn a_sort_orders_by_fields_with_missing_values_last() {
+   let (schema, documents) = get_sort_engine_input();
+   let engine = build_engine_with(schema, &documents).await;
+   let words = json!({ "exact": ["storm"] });
+
+   // Equal years fall back to score: b holds the word twice.
+   let (ids, _, _) = list_by_sort(&engine, json!({ "tokens": words, "sort": [ { "field": "year", "order": "desc" } ] })).await;
+
+   assert_eq!(ids, vec!["b", "c", "a", "e"]);
+
+   let (ids, _, _) = list_by_sort(&engine, json!({ "tokens": words, "sort": [ { "field": "year" } ] })).await;
+
+   assert_eq!(ids, vec!["a", "b", "c", "e"]);
+
+   let (ids, _, _) =
+      list_by_sort(&engine, json!({ "tokens": words, "sort": [ { "field": "tag" }, { "field": "year", "order": "desc" } ] })).await;
+
+   assert_eq!(ids, vec!["c", "a", "b", "e"]);
+}
+
+#[tokio::test]
+async fn a_sort_with_no_words_browses_every_eligible_document_and_pages_by_cursor() {
+   let (schema, documents) = get_sort_engine_input();
+   let engine = build_engine_with(schema, &documents).await;
+   let sort = json!([ { "field": "year", "order": "desc" } ]);
+   let mut seen = Vec::new();
+   let mut after = Value::Null;
+
+   loop {
+      let mut request = json!({ "sort": sort, "k": 2, "facets": [ { "field": "tag" } ] });
+
+      if !after.is_null() {
+         request["searchAfter"] = after.clone();
+      }
+
+      let (ids, last, candidates) = list_by_sort(&engine, request).await;
+
+      // Counts describe the whole result on every page, not what is left of it.
+      assert_eq!(candidates, 5);
+
+      if ids.is_empty() {
+         break;
+      }
+
+      seen.extend(ids);
+      after = last[0].clone();
+   }
+
+   // b and c tie on year, so their IDs order them; e has no year and comes last.
+   assert_eq!(seen, vec!["b", "c", "a", "d", "e"]);
+
+   let filtered = json!({ "sort": sort, "filters": [ { "field": "tag", "anyOf": ["x"] } ] });
+
+   assert_eq!(list_by_sort(&engine, filtered).await.0, vec!["c", "a"]);
+
+   let rejected = [
+      json!({}),
+      json!({ "sort": [ { "field": "title" } ] }),
+      json!({ "sort": [ { "field": "year" }, { "field": "year" } ] }),
+      json!({ "sort": sort, "searchAfter": [ 2010 ] }),
+      json!({ "sort": sort, "searchAfter": [ "2010", "b" ] }),
+      json!({ "searchAfter": [ 2010, "b" ], "tokens": { "exact": ["storm"] } }),
+      json!({ "sort": sort, "searchAfter": [ 2010, "b" ], "from": 1 }),
+      json!({ "sort": sort, "pins": [ { "id": "a", "rank": 1 } ] }),
+   ];
+
+   for mut request in rejected {
+      request["index"] = json!("test");
+
+      assert!(engine.search(serde_json::from_value(request.clone()).unwrap()).await.is_err(), "{request}");
+   }
+}
+
+#[tokio::test]
+async fn a_browse_breaks_ties_by_the_schema_tie_breaks() {
+   let (mut schema, documents) = get_sort_engine_input();
+
+   schema["tieBreak"] = json!([ { "field": "year", "order": "desc" } ]);
+
+   let engine = build_engine_with(schema, &documents).await;
+   let (ids, _, _) = list_by_sort(&engine, json!({ "sort": [ { "field": "tag" } ], "k": 1 })).await;
+
+   // a and c share tag x; c's later year puts it first, though a's ID sorts first.
+   assert_eq!(ids, vec!["c"]);
+}

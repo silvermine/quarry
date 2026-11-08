@@ -455,6 +455,21 @@ impl SegmentReader {
       self.load(&format!("fast/{}.strings.json", field), parse_string_list).await
    }
 
+   /// Get a field's fast column and, for a keyword column, its string table, read at once.
+   pub async fn get_fast_column_with_strings(
+      &self,
+      field: &str,
+      kind: FastValueKind,
+   ) -> Result<(Option<Arc<FastValueColumn>>, Option<Arc<Vec<String>>>)> {
+      if kind != FastValueKind::Keyword || !self.entry.fast.contains_key(field) {
+         return Ok((self.get_fast_column(field, kind).await?, None));
+      }
+
+      let (column, strings) = futures::try_join!(self.get_fast_column(field, kind), self.get_keyword_strings(field))?;
+
+      Ok((column, Some(strings)))
+   }
+
    pub async fn get_permission_index(&self, attributes: &[AttributeSpec]) -> Result<Option<Arc<PermissionIndex>>> {
       let Some(audiences) = &self.entry.audiences else {
          return Ok(None);

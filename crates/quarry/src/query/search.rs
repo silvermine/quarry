@@ -30,11 +30,13 @@ use crate::query::phrase::{
    get_phrase_bonus, get_proximity_bonus, list_phrase_pairs, list_phrase_tokens, prefetch_phrase_positions, PhraseCandidate,
 };
 use crate::query::request::{
-   to_exact_request, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, PhraseMode, QueryVector, SimilarityVector, UnknownWord,
+   to_exact_request, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, PhraseMode, QueryVector, SimilarityVector, SortKey,
+   UnknownWord,
 };
 use crate::query::segment_reader::{load_tombstones, CachedObject, SegmentReader, TieredStore};
 use crate::query::segment_state::SegmentState;
 use crate::query::shared_dictionary::SharedDictionary;
+use crate::query::sort::{compare_sort_values, list_sort_values, SortScalar};
 use crate::query::vector::{search_segment_vectors, VectorScore};
 use crate::query::word_rules::apply_word_rules;
 use crate::schema::index_schema::{FieldDefinition, FusionMethod, IndexSchema, SortOrder};
@@ -85,6 +87,11 @@ pub struct SearchHit {
    #[serde(skip_serializing_if = "Option::is_none")]
    pub best_child: Option<serde_json::Value>,
    pub stored: StoredFields,
+
+   /// The hit's sort values then its ID, when the request sorts by fields: the
+   /// `searchAfter` that continues after this hit.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub sort: Option<Vec<serde_json::Value>>,
 }
 
 /// A hit's stored fields, in schema order, serialized as one JSON object.
@@ -177,6 +184,9 @@ struct Candidate {
    best_rank: Option<usize>,
    best_child_index: Option<u32>,
    tie_values: Vec<Option<f64>>,
+
+   /// The request's sort values, when it sorts by fields.
+   sort_values: Vec<Option<SortScalar>>,
    id: Option<String>,
 }
 
@@ -194,6 +204,7 @@ impl Candidate {
          best_rank: None,
          best_child_index: None,
          tie_values: Vec::new(),
+         sort_values: Vec::new(),
          id: None,
       }
    }
@@ -476,10 +487,7 @@ async fn list_tie_values(candidates: &[Candidate], segments: &[Arc<SegmentState>
       let reader = &segments[candidate.segment_index].reader;
 
       try_join_all(schema.tie_break.iter().map(|tie_break| async move {
-         let kind = match schema.fields.get(&tie_break.field) {
-            Some(FieldDefinition::Date(_)) => FastValueKind::Date,
-            _ => FastValueKind::Number,
-         };
+         let kind = schema.fields.get(&tie_break.field).and_then(FieldDefinition::fast_value_kind).unwrap_or(FastValueKind::Number);
 
          let Some(column) = reader.get_fast_column(&tie_break.field, kind).await? else {
             return Ok::<_, QuarryError>(None);
@@ -492,7 +500,13 @@ async fn list_tie_values(candidates: &[Candidate], segments: &[Arc<SegmentState>
    .await
 }
 
-fn compare_without_id(schema: &IndexSchema, a: &Candidate, b: &Candidate) -> Ordering {
+fn compare_without_id(schema: &IndexSchema, sort: &[SortKey], a: &Candidate, b: &Candidate) -> Ordering {
+   let by_sort = compare_sort_values(sort, &a.sort_values, &b.sort_values);
+
+   if by_sort != Ordering::Equal {
+      return by_sort;
+   }
+
    if a.tier != b.tier {
       return a.tier.cmp(&b.tier);
    }
@@ -611,10 +625,11 @@ async fn sort_final(
    mut candidates: Vec<Candidate>,
    segments: &[Arc<SegmentState>],
    schema: &IndexSchema,
+   sort: &[SortKey],
    limit: usize,
    is_membership_only: bool,
 ) -> Result<Vec<Candidate>> {
-   candidates.sort_by(|a, b| compare_without_id(schema, a, b));
+   candidates.sort_by(|a, b| compare_without_id(schema, sort, a, b));
 
    let mut runs: Vec<(usize, usize)> = Vec::new();
    let mut start = 0;
@@ -622,7 +637,7 @@ async fn sort_final(
    while start < candidates.len() {
       let mut end = start + 1;
 
-      while end < candidates.len() && compare_without_id(schema, &candidates[start], &candidates[end]) == Ordering::Equal {
+      while end < candidates.len() && compare_without_id(schema, sort, &candidates[start], &candidates[end]) == Ordering::Equal {
          end += 1;
       }
 
@@ -717,7 +732,7 @@ async fn apply_field_match(
       return Ok(candidates);
    }
 
-   let mut ordered = sort_final(candidates, segments, &view.schema, request.phrase.window, true).await?;
+   let mut ordered = sort_final(candidates, segments, &view.schema, &request.sort, request.phrase.window, true).await?;
    let window = request.phrase.window.min(ordered.len());
 
    let checks: Vec<ExactCandidate> =
@@ -868,14 +883,20 @@ async fn build_hits(
          row.get("children").and_then(|children| children.as_array()).and_then(|children| children.get(child as usize)).cloned()
       });
 
+      let id = get_row_id(&row)?;
+      let sort = (!request.sort.is_empty()).then(|| {
+         candidate.sort_values.iter().map(SortScalar::to_json).chain(std::iter::once(serde_json::Value::from(id.as_str()))).collect()
+      });
+
       Ok::<_, QuarryError>(SearchHit {
          rank: request.from + index + 1,
-         id: get_row_id(&row)?,
+         id,
          score: candidate.score,
          lexical: candidate.lexical.map(|lexical| RankedScore { rank: lexical.rank, score: lexical.score }),
          vector: candidate.vector.map(|vector| RankedScore { rank: vector.rank, score: vector.score }),
          best_child,
          stored: StoredFields(stored),
+         sort,
       })
    }))
    .await
@@ -938,12 +959,12 @@ async fn rank_words_first(
    load_sort_keys(&mut words, Some(&exact.terms), segments, &view.schema, request).await?;
 
    let limit = request.depth.max(request.phrase.window);
-   let mut ordered = sort_final(words, segments, &view.schema, limit, true).await?;
+   let mut ordered = sort_final(words, segments, &view.schema, &request.sort, limit, true).await?;
 
    apply_phrase(&mut ordered, segments, view, request, phrase_tokens).await?;
 
    // Documents still tied here keep a fixed index order, so only a tie at the cut reads IDs.
-   let mut ordered = sort_final(ordered, segments, &view.schema, request.depth, true).await?;
+   let mut ordered = sort_final(ordered, segments, &view.schema, &request.sort, request.depth, true).await?;
 
    ordered.truncate(request.depth);
 
@@ -1041,6 +1062,10 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
 
    apply_word_rules(&segments, &view.schema, request).await?;
 
+   if is_browse(request) {
+      return browse(&segments, view, request).await;
+   }
+
    let synonym_terms = expand_request(synonyms.as_deref(), request);
    let no_synonyms = HashMap::new();
    let phrase_tokens = list_phrase_tokens(request, &synonym_terms);
@@ -1107,14 +1132,7 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
       add_similarity(&mut candidates, &mut by_key, &request.vectors, &similarity, view, unknown_word.is_some(), request.fusion.below_floor);
    load_sort_keys(&mut candidates[keyed..], tier_terms, &segments, &view.schema, request).await?;
 
-   let candidate_count = candidates.len();
-   let facets = count_facets(
-      &request.facets,
-      candidates.iter().map(|candidate| (candidate.segment_index, candidate.ordinal)),
-      &segments,
-      &view.schema,
-   )
-   .await?;
+   let (candidates, candidate_count, facets) = prepare_candidates(candidates, &segments, request).await?;
 
    let page_end = request.from + request.k + request.pins.len();
 
@@ -1123,7 +1141,7 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
    let fused = if is_words_first {
       candidates
    } else {
-      let mut fused = sort_final(candidates, &segments, &view.schema, page_end.max(request.phrase.window), true).await?;
+      let mut fused = sort_final(candidates, &segments, &view.schema, &request.sort, page_end.max(request.phrase.window), true).await?;
 
       apply_phrase(&mut fused, &segments, view, request, &phrase_tokens).await?;
       fused
@@ -1133,7 +1151,7 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
 
    apply_recency(&mut fused, &segments, view).await?;
 
-   let sorted = sort_final(fused, &segments, &view.schema, page_end, false).await?;
+   let sorted = sort_final(fused, &segments, &view.schema, &request.sort, page_end, false).await?;
    let ordered = apply_pins(sorted, &segments, view, request).await?;
 
    let page_start = request.from.min(ordered.len());
@@ -1142,6 +1160,136 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
    let hits = build_hits(&ordered[page_start..page_stop], &segments, view, request).await?;
 
    Ok(ScopeResult { hits, candidates: candidate_count, below_floor: is_below_floor, facets })
+}
+
+/// Load the candidates' sort values, count them and their facets, then drop those a
+/// `searchAfter` cursor has passed, so the counts describe the whole result, not what is
+/// left of it.
+async fn prepare_candidates(
+   mut candidates: Vec<Candidate>,
+   segments: &[Arc<SegmentState>],
+   request: &NormalizedRequest,
+) -> Result<(Vec<Candidate>, usize, Vec<FacetCounts>)> {
+   let documents: Vec<(usize, u32)> = candidates.iter().map(|candidate| (candidate.segment_index, candidate.ordinal)).collect();
+   let (facets, sort_values) = load_facets_and_sort_values(&documents, segments, request).await?;
+   let count = candidates.len();
+
+   for (candidate, values) in candidates.iter_mut().zip(sort_values) {
+      candidate.sort_values = values;
+   }
+
+   let Some(after) = &request.search_after else {
+      return Ok((candidates, count, facets));
+   };
+
+   let orders: Vec<Ordering> =
+      candidates.iter().map(|candidate| compare_sort_values(&request.sort, &candidate.sort_values, &after.values)).collect();
+   let tied: Vec<usize> = (0..candidates.len()).filter(|&position| orders[position] == Ordering::Equal).collect();
+
+   load_ids(&mut candidates, &tied, segments).await?;
+
+   let kept = candidates
+      .into_iter()
+      .zip(orders)
+      .filter(|(candidate, order)| is_after_cursor(*order, candidate.id.as_deref(), &after.id))
+      .map(|(candidate, _)| candidate)
+      .collect();
+
+   Ok((kept, count, facets))
+}
+
+/// Whether a document follows the cursor, given how its sort values compare with the
+/// cursor's: a document with the cursor's own values follows it only when its ID does.
+fn is_after_cursor(order: Ordering, id: Option<&str>, after_id: &str) -> bool {
+   match order {
+      Ordering::Greater => true,
+      Ordering::Equal => id.is_some_and(|id| id > after_id),
+      Ordering::Less => false,
+   }
+}
+
+async fn load_facets_and_sort_values(
+   documents: &[(usize, u32)],
+   segments: &[Arc<SegmentState>],
+   request: &NormalizedRequest,
+) -> Result<(Vec<FacetCounts>, Vec<Vec<Option<SortScalar>>>)> {
+   try_join(count_facets(&request.facets, documents, segments), async {
+      match request.sort.is_empty() {
+         true => Ok(Vec::new()),
+         false => list_sort_values(&request.sort, documents, segments).await,
+      }
+   })
+   .await
+}
+
+/// Whether a request only sorts: a sort with no tokens and no vector, so every eligible
+/// document is a candidate.
+fn is_browse(request: &NormalizedRequest) -> bool {
+   !request.sort.is_empty()
+      && request.tokens.values().all(|tokens| tokens.is_empty())
+      && request.vector.is_none()
+      && request.vectors.is_empty()
+}
+
+/// Answer a request that only sorts: every eligible document in field order, with no
+/// scores (docs/query.md#sort). Every eligible document is counted, but only the page's
+/// documents, and any tied with the last of them, become candidates for the final order.
+async fn browse(segments: &[Arc<SegmentState>], view: &EpochView, request: &NormalizedRequest) -> Result<ScopeResult> {
+   let documents: Vec<(usize, u32)> = segments
+      .iter()
+      .enumerate()
+      .flat_map(|(segment_index, segment)| {
+         (0..segment.reader.entry.doc_count).filter(|&ordinal| segment.is_eligible(ordinal)).map(move |ordinal| (segment_index, ordinal))
+      })
+      .collect();
+   let (facets, mut values) = load_facets_and_sort_values(&documents, segments, request).await?;
+   let mut ids: Vec<Option<String>> = vec![None; documents.len()];
+   let mut kept: Vec<usize> = (0..documents.len()).collect();
+
+   if let Some(after) = &request.search_after {
+      let orders: Vec<Ordering> = values.iter().map(|row| compare_sort_values(&request.sort, row, &after.values)).collect();
+      let tied: Vec<usize> = kept.iter().copied().filter(|&position| orders[position] == Ordering::Equal).collect();
+      let tied_ids = try_join_all(tied.iter().map(|&position| read_id(segments, documents[position].0, documents[position].1))).await?;
+
+      for (position, id) in tied.into_iter().zip(tied_ids) {
+         ids[position] = Some(id);
+      }
+
+      kept.retain(|&position| is_after_cursor(orders[position], ids[position].as_deref(), &after.id));
+   }
+
+   let page_end = request.from + request.k;
+   let compare = |a: &usize, b: &usize| compare_sort_values(&request.sort, &values[*a], &values[*b]);
+
+   if kept.len() > page_end && page_end > 0 {
+      kept.select_nth_unstable_by(page_end - 1, compare);
+
+      let cut = kept[page_end - 1];
+      let tail: Vec<usize> = kept[page_end..].iter().copied().filter(|position| compare(position, &cut) == Ordering::Equal).collect();
+
+      kept.truncate(page_end);
+      kept.extend(tail);
+   }
+
+   let mut candidates: Vec<Candidate> = kept
+      .into_iter()
+      .map(|position| {
+         let (segment_index, ordinal) = documents[position];
+         let mut candidate = Candidate::new(get_key(&view.segments, segment_index, ordinal), segment_index, ordinal);
+
+         candidate.sort_values = std::mem::take(&mut values[position]);
+         candidate.id = ids[position].take();
+         candidate
+      })
+      .collect();
+
+   load_sort_keys(&mut candidates, None, segments, &view.schema, request).await?;
+
+   let sorted = sort_final(candidates, segments, &view.schema, &request.sort, page_end, false).await?;
+   let page = &sorted[request.from.min(sorted.len())..page_end.min(sorted.len())];
+   let hits = build_hits(page, segments, view, request).await?;
+
+   Ok(ScopeResult { hits, candidates: documents.len(), below_floor: false, facets })
 }
 
 /// Run one query against one epoch (docs/query.md and docs/ranking.md).
@@ -1176,6 +1324,7 @@ mod tests {
          vector: None,
          best_child: Some(serde_json::json!({ "key": "c1" })),
          stored: StoredFields(vec![("title".to_string(), serde_json::json!("T")), ("a".to_string(), serde_json::json!(1))]),
+         sort: None,
       };
 
       assert_eq!(

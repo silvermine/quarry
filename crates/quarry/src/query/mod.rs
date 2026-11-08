@@ -13,5 +13,6 @@ pub mod search;
 pub mod segment_reader;
 pub mod segment_state;
 pub mod shared_dictionary;
+pub mod sort;
 pub mod vector;
 pub mod word_rules;

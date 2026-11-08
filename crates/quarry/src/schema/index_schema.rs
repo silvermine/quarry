@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::errors::{QuarryError, Result};
+use crate::formats::fast_values::FastValueKind;
 use crate::formats::lexical::term_key::{is_valid_field_name, is_valid_variant_name};
 use crate::formats::permissions::MAX_ATTRIBUTES;
 use crate::schema::canonical_json::get_canonical_hash_of;
@@ -249,6 +250,16 @@ impl FieldDefinition {
          FieldDefinition::Keyword(field) => field.fast,
          FieldDefinition::Date(field) | FieldDefinition::Number(field) => field.fast,
          _ => false,
+      }
+   }
+
+   /// The kind of fast-value column this field has, or `None` when it has none.
+   pub fn fast_value_kind(&self) -> Option<FastValueKind> {
+      match self {
+         FieldDefinition::Keyword(field) if field.fast => Some(FastValueKind::Keyword),
+         FieldDefinition::Date(field) if field.fast => Some(FastValueKind::Date),
+         FieldDefinition::Number(field) if field.fast => Some(FastValueKind::Number),
+         _ => None,
       }
    }
 

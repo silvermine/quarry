@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use futures::future::try_join_all;
 
 use crate::errors::{QuarryError, Result};
-use crate::formats::fast_values::{FastValueColumn, FastValueKind};
+use crate::formats::fast_values::FastValueColumn;
 use crate::formats::permissions::{
    compile_claims, union_visible_bitmaps, AttributeKind, AttributeSpec, BitmapRange, CompiledClaims, DefaultVisibility, PermissionIndex,
 };
@@ -160,6 +160,18 @@ fn get_permission_field(schema: &IndexSchema) -> Option<&PermissionField> {
    schema.fields.values().find_map(|field| field.as_permission())
 }
 
+/// Group documents, given as (segment index, ordinal) pairs, by segment: each segment's
+/// positions in the input, segments in index order.
+pub fn group_by_segment(documents: &[(usize, u32)]) -> std::collections::BTreeMap<usize, Vec<usize>> {
+   let mut groups: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+
+   for (position, &(segment_index, _)) in documents.iter().enumerate() {
+      groups.entry(segment_index).or_default().push(position);
+   }
+
+   groups
+}
+
 /// One segment's query-time state: its reader, and the visibility data that decides
 /// whether each of its documents is eligible (docs/ranking.md#the-collector).
 pub struct SegmentState {
@@ -273,11 +285,8 @@ impl SegmentState {
          Filter::AnyOf { field, .. } | Filter::NoneOf { field, .. } | Filter::Range { field, .. } => field,
       };
 
-      let kind = match schema.fields.get(field_name.as_str()) {
-         Some(FieldDefinition::Keyword(_)) => FastValueKind::Keyword,
-         Some(FieldDefinition::Date(_)) => FastValueKind::Date,
-         Some(FieldDefinition::Number(_)) => FastValueKind::Number,
-         _ => return Err(QuarryError::InvalidRequest(format!("filter field must be a fast field: {}", field_name))),
+      let Some(kind) = schema.fields.get(field_name.as_str()).and_then(FieldDefinition::fast_value_kind) else {
+         return Err(QuarryError::InvalidRequest(format!("filter field must be a fast field: {}", field_name)));
       };
 
       let column = reader.get_fast_column(field_name, kind).await?;
@@ -404,20 +413,13 @@ impl SegmentState {
          return matches!(check.filter, Filter::NoneOf { .. });
       };
 
-      let (gt, gte, lt, lte) = match &check.filter {
+      let bounds = match &check.filter {
          Filter::AnyOf { .. } => return SegmentState::holds_filter_value(check, column, ordinal).unwrap_or(false),
          Filter::NoneOf { .. } => return SegmentState::holds_filter_value(check, column, ordinal) == Some(false),
-         Filter::Range { gt, gte, lt, lte, .. } => (*gt, *gte, *lt, *lte),
+         Filter::Range { bounds, .. } => bounds,
       };
 
-      let Ok(Some(value)) = column.get_number(ordinal) else {
-         return false;
-      };
-
-      gt.is_none_or(|gt| value > gt)
-         && gte.is_none_or(|gte| value >= gte)
-         && lt.is_none_or(|lt| value < lt)
-         && lte.is_none_or(|lte| value <= lte)
+      matches!(column.get_number(ordinal), Ok(Some(value)) if bounds.contains(value))
    }
 }
 

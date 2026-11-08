@@ -400,10 +400,10 @@ mod tests {
             Filter::NoneOf { field, values } => {
                json!({ "kind": "noneOf", "field": field, "values": values })
             }
-            Filter::Range { field, gt, gte, lt, lte } => {
+            Filter::Range { field, bounds } => {
                let mut value = json!({ "kind": "range", "field": field });
 
-               for (name, bound) in [("gt", gt), ("gte", gte), ("lt", lt), ("lte", lte)] {
+               for (name, bound) in [("gt", bounds.gt), ("gte", bounds.gte), ("lt", bounds.lt), ("lte", bounds.lte)] {
                   if let Some(bound) = bound {
                      value[name] = json!(bound);
                   }

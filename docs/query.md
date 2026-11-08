@@ -538,6 +538,8 @@ into a vector first ([Producers](producers.md)).
 | `minimumShouldMatch` | `variant` and `value`: how many of that variant's query tokens a result must hold ([Word rules](#word-rules)) | `queryDefaults.minimumShouldMatch`, or none |
 | `filters` | Conditions every returned document must meet, combined with AND | None |
 | `facets` | Fast fields to count the candidates by; see [facets](#facets) | None |
+| `sort` | Fast fields to order results by, each `field` with an `order` of `asc` (the default) or `desc`; see [sort](#sort) | Score order |
+| `searchAfter` | A sorted page's cursor: the `sort` of the last hit of the previous page ([Sort](#sort)) | None |
 | `claims` | The caller's permission claims ([Permissions](formats/permissions.md)) | None |
 | `phrase.enabled` | Whether to run the phrase rescore | `queryDefaults.phraseEnabled`, `true` by default |
 | `phrase.window` | How many top fused candidates the phrase rescore examines | `queryDefaults.rescoreWindow` |
@@ -573,8 +575,8 @@ engine never clamps or ignores an out-of-range value.
    * `k` is an integer of at least 1, `from` an integer of at least 0, and `from + k` may
      not exceed 1,000.
    * `depth` is an integer of at least `from + k` and at most 1,000.
-   * A request needs `tokens`, `vector`, `vectors`, or a combination. With only one, the
-     other list is empty and fusion ranks by that list alone.
+   * A request needs `tokens`, `vector`, `vectors`, or a combination, or a `sort`. With
+     only one list, the other is empty and fusion ranks by that list alone.
    * Every field in `fields`, `boosts`, `vector`, and `filters` must exist in the schema
      with a suitable kind; a vector's length must match the field's `dims`. Every field in
      `filters` must be declared `fast: true`.
@@ -675,6 +677,47 @@ best matches rather than the whole index. A caller that wants counts over more m
 raises `depth`, which costs what a deeper query costs. **Planned, not built:** counting
 every match, which needs every posting of the query's words read whole.
 
+### Sort
+
+By default results come in score order. A `sort` orders them by the values of fast
+fields instead, as "newest first" or "by title" does:
+
+```jsonc
+"sort": [ { "field": "published", "order": "desc" }, { "field": "title" } ]
+```
+
+   * **Order.** Keys apply in turn, at most 8, each field once. A document with no value
+     for a key sorts after every document that has one, in either order. A keyword
+     document with several values sorts by the first of them in the key's order: its
+     least for `asc` and its greatest for `desc`. Keywords compare as UTF-8 bytes, and
+     dates as milliseconds since the Unix epoch. Documents equal on every key keep the
+     [final order](ranking.md#final-order-pins-and-paging) among themselves: score, the
+     schema's tie-breaks, then ID.
+   * **With words or a vector**, the sort orders the request's candidates, the documents
+     its retrieval lists found within `depth`, so it orders the best matches rather than
+     every document that holds a query word.
+   * **With neither**, the request browses: every eligible document is a candidate, after
+     filters, word rules, and permissions, with a score of 0. A browse reads each
+     segment's sort columns whole and checks every document's eligibility, so its cost
+     grows with the index rather than with `depth`. Its [facets](#facets) count every
+     eligible document.
+   * **Pins** place documents in score order, so a sorted request takes none.
+
+Each hit of a sorted request carries `sort`: its value for each key (`null` for a missing
+value), then its ID. Sending that array back as `searchAfter` returns the hits that follow
+it, so a caller pages through any number of results with `k` per page and no `from`:
+
+```jsonc
+"sort": [ { "field": "published", "order": "desc" } ],
+"searchAfter": [ 1735689600000, "doc-1182" ],
+"k": 20
+```
+
+A cursor needs no server state, because the order is total and the caller pins the epoch
+([Pinned epochs](#pinned-epochs)). `searchAfter` needs a `sort` and takes no `from` and
+no pins. The response's `candidates` and facets describe the whole result on every page,
+not only what follows the cursor.
+
 ### Depth
 
 The **depth** of a query is how many documents each retrieval list keeps. The lexical
@@ -725,6 +768,7 @@ The values above are illustrative.
 | `hits[].lexical`, `hits[].vector` | The document's rank and score in each retrieval list; omitted for a list the document is not in |
 | `hits[].bestChild` | The child that best matched (`key` and `anchor` from the document store), for deep-linking; omitted when the match was on the document itself |
 | `hits[].stored` | The schema's `stored` fields from the document store |
+| `hits[].sort` | Present when the request sorts: the hit's sort values, then its ID, which a [`searchAfter`](#sort) takes to continue after it |
 | `candidates` | Distinct eligible documents across both retrieval lists before paging |
 | `belowFloor` | Present and `true` when `fusion.belowFloor` is `nearest` and the hits came from below the similarity floors |
 | `facets` | Present when the request names facets: one entry per facet, in request order, with its `field`, `values` (`value` and `count`) for a keyword or `ranges` (`key` and `count`), `min`, and `max` for a date or number, and `missing` ([Facets](#facets)) |

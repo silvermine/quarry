@@ -8,14 +8,16 @@ use serde::Deserialize;
 
 use crate::errors::{QuarryError, Result};
 use crate::formats::document_store::Tokens;
+use crate::formats::fast_values::FastValueKind;
 pub use crate::formats::permissions::Claim;
 use crate::formats::token_position::TokenPosition;
 use crate::producer::format::decode_lenient_base64;
+use crate::query::sort::SortScalar;
 use crate::schema::index_schema::{
    check_field_match, check_minimum_should_match, check_unknown_word, has_text_variant, list_exact_variants, FieldDefinition, IndexSchema,
 };
 pub use crate::schema::index_schema::{
-   BelowFloor, CommonWords, FieldMatch, FusionMethod, MatchMode, MinimumShouldMatch, PhraseMode, UnknownWord,
+   BelowFloor, CommonWords, FieldMatch, FusionMethod, MatchMode, MinimumShouldMatch, PhraseMode, SortOrder, UnknownWord,
 };
 
 const MAX_RESULTS: usize = 1000;
@@ -57,6 +59,14 @@ pub struct FacetInput {
    pub size: Option<f64>,
    #[serde(default)]
    pub ranges: Option<Vec<FacetRangeInput>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SortInput {
+   pub field: String,
+   #[serde(default)]
+   pub order: Option<SortOrder>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -180,6 +190,10 @@ pub struct SearchRequest {
    #[serde(default)]
    pub facets: Option<Vec<FacetInput>>,
    #[serde(default)]
+   pub sort: Option<Vec<SortInput>>,
+   #[serde(default)]
+   pub search_after: Option<Vec<serde_json::Value>>,
+   #[serde(default)]
    pub claims: Option<Vec<Claim>>,
    #[serde(default)]
    pub phrase: Option<PhraseInput>,
@@ -219,13 +233,48 @@ pub struct SearchRequest {
 pub enum Filter {
    AnyOf { field: String, values: Vec<String> },
    NoneOf { field: String, values: Vec<String> },
-   Range { field: String, gt: Option<f64>, gte: Option<f64>, lt: Option<f64>, lte: Option<f64> },
+   Range { field: String, bounds: Bounds },
+}
+
+/// The bounds of a range filter or a facet range; a value is in range when it meets every
+/// bound given.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Bounds {
+   pub gt: Option<f64>,
+   pub gte: Option<f64>,
+   pub lt: Option<f64>,
+   pub lte: Option<f64>,
+}
+
+impl Bounds {
+   pub fn contains(&self, value: f64) -> bool {
+      self.gt.is_none_or(|bound| value > bound)
+         && self.gte.is_none_or(|bound| value >= bound)
+         && self.lt.is_none_or(|bound| value < bound)
+         && self.lte.is_none_or(|bound| value <= bound)
+   }
+}
+
+/// A fast field a request orders its results by (docs/query.md#sort).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SortKey {
+   pub field: String,
+   pub kind: FastValueKind,
+   pub descending: bool,
+}
+
+/// Where a sorted page starts: after the document with these sort values and this ID.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchAfter {
+   pub values: Vec<Option<SortScalar>>,
+   pub id: String,
 }
 
 /// A facet to count over a request's candidates (docs/query.md#facets).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Facet {
    pub field: String,
+   pub column: FastValueKind,
    pub kind: FacetKind,
 }
 
@@ -242,19 +291,7 @@ pub enum FacetKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FacetRange {
    pub key: String,
-   pub gt: Option<f64>,
-   pub gte: Option<f64>,
-   pub lt: Option<f64>,
-   pub lte: Option<f64>,
-}
-
-impl FacetRange {
-   pub fn contains(&self, value: f64) -> bool {
-      self.gt.is_none_or(|bound| value > bound)
-         && self.gte.is_none_or(|bound| value >= bound)
-         && self.lt.is_none_or(|bound| value < bound)
-         && self.lte.is_none_or(|bound| value <= bound)
-   }
+   pub bounds: Bounds,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -321,6 +358,8 @@ pub struct NormalizedRequest {
    pub vectors: Vec<SimilarityVector>,
    pub filters: Vec<Filter>,
    pub facets: Vec<Facet>,
+   pub sort: Vec<SortKey>,
+   pub search_after: Option<SearchAfter>,
    pub claims: Vec<Claim>,
    pub phrase: PhraseOptions,
 
@@ -491,13 +530,14 @@ fn normalize_filter(filter: &FilterInput, schema: &IndexSchema) -> Result<Filter
 
    let is_date = matches!(field, FieldDefinition::Date(_));
 
-   Ok(Filter::Range {
-      field: filter.field.clone(),
-      gt: to_bound(&filter.gt, is_date)?,
-      gte: to_bound(&filter.gte, is_date)?,
-      lt: to_bound(&filter.lt, is_date)?,
-      lte: to_bound(&filter.lte, is_date)?,
-   })
+   Ok(Filter::Range { field: filter.field.clone(), bounds: to_bounds([&filter.gt, &filter.gte, &filter.lt, &filter.lte], is_date)? })
+}
+
+/// Read a range's `gt`, `gte`, `lt`, and `lte`, in that order.
+fn to_bounds(given: [&Option<FilterBound>; 4], is_date: bool) -> Result<Bounds> {
+   let [gt, gte, lt, lte] = given;
+
+   Ok(Bounds { gt: to_bound(gt, is_date)?, gte: to_bound(gte, is_date)?, lt: to_bound(lt, is_date)?, lte: to_bound(lte, is_date)? })
 }
 
 /// The most facets one request may count, and the most values or ranges one facet may
@@ -507,14 +547,13 @@ const MAX_FACET_ENTRIES: usize = 1000;
 const DEFAULT_FACET_SIZE: usize = 10;
 
 fn normalize_facet(facet: &FacetInput, schema: &IndexSchema) -> Result<Facet> {
-   let field = schema.fields.get(&facet.field).filter(|field| field.is_fast());
    let field_name = facet.field.clone();
 
-   let Some(field) = field else {
+   let Some(column) = schema.fields.get(&facet.field).and_then(FieldDefinition::fast_value_kind) else {
       return Err(invalid(format!("facet field must be a fast keyword, date, or number field: {}", facet.field)));
    };
 
-   if let FieldDefinition::Keyword(_) = field {
+   if column == FastValueKind::Keyword {
       if facet.ranges.is_some() {
          return Err(invalid(format!("keyword facets take size, not ranges: {}", facet.field)));
       }
@@ -525,14 +564,14 @@ fn normalize_facet(facet: &FacetInput, schema: &IndexSchema) -> Result<Facet> {
          return Err(invalid(format!("facet size must be an integer from 1 to {MAX_FACET_ENTRIES}: {}", facet.field)));
       }
 
-      return Ok(Facet { field: field_name, kind: FacetKind::Values { size: size as usize } });
+      return Ok(Facet { field: field_name, column, kind: FacetKind::Values { size: size as usize } });
    }
 
    if facet.size.is_some() {
       return Err(invalid(format!("date and number facets take ranges, not size: {}", facet.field)));
    }
 
-   let is_date = matches!(field, FieldDefinition::Date(_));
+   let is_date = column == FastValueKind::Date;
    let inputs = facet.ranges.as_deref().unwrap_or(&[]);
 
    if inputs.len() > MAX_FACET_ENTRIES {
@@ -541,18 +580,66 @@ fn normalize_facet(facet: &FacetInput, schema: &IndexSchema) -> Result<Facet> {
 
    let ranges = inputs
       .iter()
-      .map(|range| {
-         Ok(FacetRange {
-            key: range.key.clone(),
-            gt: to_bound(&range.gt, is_date)?,
-            gte: to_bound(&range.gte, is_date)?,
-            lt: to_bound(&range.lt, is_date)?,
-            lte: to_bound(&range.lte, is_date)?,
-         })
+      .map(|range| Ok(FacetRange { key: range.key.clone(), bounds: to_bounds([&range.gt, &range.gte, &range.lt, &range.lte], is_date)? }))
+      .collect::<Result<Vec<_>>>()?;
+
+   Ok(Facet { field: field_name, column, kind: FacetKind::Numbers { ranges } })
+}
+
+const MAX_SORT_KEYS: usize = 8;
+
+fn normalize_sort(request: &SearchRequest, schema: &IndexSchema) -> Result<Vec<SortKey>> {
+   let inputs = request.sort.as_deref().unwrap_or(&[]);
+   let mut seen: HashSet<&str> = HashSet::new();
+
+   if inputs.len() > MAX_SORT_KEYS {
+      return Err(invalid(format!("a request sorts by at most {MAX_SORT_KEYS} fields")));
+   }
+
+   inputs
+      .iter()
+      .map(|input| {
+         let Some(kind) = schema.fields.get(&input.field).and_then(FieldDefinition::fast_value_kind) else {
+            return Err(invalid(format!("sort field must be a fast keyword, date, or number field: {}", input.field)));
+         };
+
+         if !seen.insert(input.field.as_str()) {
+            return Err(invalid(format!("a request sorts by each field once: {}", input.field)));
+         }
+
+         Ok(SortKey { field: input.field.clone(), kind, descending: input.order == Some(SortOrder::Desc) })
+      })
+      .collect()
+}
+
+/// Read a `searchAfter` cursor: one value per sort key (a number for a date or number, a
+/// string for a keyword, null for a missing value), then the document ID.
+fn normalize_search_after(request: &SearchRequest, sort: &[SortKey], from: usize) -> Result<Option<SearchAfter>> {
+   let Some(values) = &request.search_after else {
+      return Ok(None);
+   };
+
+   // A sorted request takes no pins, so the cursor need not check them.
+   if sort.is_empty() || from > 0 {
+      return Err(invalid("searchAfter needs a sort, and takes no from"));
+   }
+
+   let Some((serde_json::Value::String(id), keyed)) = values.split_last().filter(|(_, keyed)| keyed.len() == sort.len()) else {
+      return Err(invalid("searchAfter takes one value per sort field, then the document ID"));
+   };
+
+   let values = sort
+      .iter()
+      .zip(keyed)
+      .map(|(key, value)| match (key.kind, value) {
+         (_, serde_json::Value::Null) => Ok(None),
+         (FastValueKind::Keyword, serde_json::Value::String(text)) => Ok(Some(SortScalar::Text(text.clone()))),
+         (FastValueKind::Date | FastValueKind::Number, serde_json::Value::Number(number)) => Ok(number.as_f64().map(SortScalar::Number)),
+         _ => Err(invalid(format!("searchAfter has the wrong kind of value for {}", key.field))),
       })
       .collect::<Result<Vec<_>>>()?;
 
-   Ok(Facet { field: field_name, kind: FacetKind::Numbers { ranges } })
+   Ok(Some(SearchAfter { values, id: id.clone() }))
 }
 
 fn normalize_facets(request: &SearchRequest, schema: &IndexSchema) -> Result<Vec<Facet>> {
@@ -752,8 +839,15 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
 
    let has_vectors = request.vectors.as_ref().is_some_and(|vectors| !vectors.is_empty());
 
-   if request.tokens.is_none() && request.vector.is_none() && !has_vectors {
-      return Err(invalid("a request needs tokens, a vector, or both"));
+   let sort = normalize_sort(request, schema)?;
+   let search_after = normalize_search_after(request, &sort, from)?;
+
+   if request.tokens.is_none() && request.vector.is_none() && !has_vectors && sort.is_empty() {
+      return Err(invalid("a request needs tokens, a vector, or a sort"));
+   }
+
+   if !sort.is_empty() && request.pins.as_ref().is_some_and(|pins| !pins.is_empty()) {
+      return Err(invalid("pins place documents in score order, so a sorted request takes none"));
    }
 
    assert_fields_and_boosts(request, &fields, schema)?;
@@ -820,6 +914,8 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       vectors,
       filters,
       facets,
+      sort,
+      search_after,
       claims: request.claims.clone().unwrap_or_default(),
       phrase: resolve_phrase(request, schema),
       match_mode,

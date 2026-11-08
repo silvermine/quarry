@@ -958,7 +958,8 @@ implementation, which is all the paging guarantee needs.
 ## Final order, pins, and paging
 
 ```text
-order           full sort: in an exact match mode, exact matches first; then score
+order           full sort: a request's sort keys first (query.md#sort); then, in an
+                exact match mode, exact matches first; then score
                 descending, then the schema's tie-break fields, then id ascending (bytes)
 pins            ignore every pin whose document is not eligible(d); remove each remaining pinned
                 document from its organic position; then, in order of (requested rank, request
