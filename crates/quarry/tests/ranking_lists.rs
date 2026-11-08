@@ -618,3 +618,65 @@ async fn normalized_fusion_rescales_each_list_by_its_scores() {
    assert!(z.iter().map(|(_, score)| score).sum::<f64>().abs() < 1e-9);
    assert!(serde_json::from_value::<SearchRequest>(json!({ "index": "test", "fusion": { "method": "sum" } })).is_err());
 }
+
+#[tokio::test]
+async fn facets_count_the_candidates_by_value_and_range() {
+   let schema = json!({
+      "fields": {
+         "title": { "kind": "text", "variants": { "exact": { "weight": 1.0 } } },
+         "tag": { "kind": "keyword", "fast": true },
+         "year": { "kind": "number", "fast": true },
+         "published": { "kind": "date", "fast": true },
+      },
+   });
+   let document = |id: &str, tags: &[&str], year: Option<f64>, published: &str| {
+      let mut document = json!({ "id": id, "fields": { "title": { "exact": ["storm"] }, "tag": tags, "published": published } });
+
+      if let Some(year) = year {
+         document["fields"]["year"] = json!(year);
+      }
+      document
+   };
+   let documents = [
+      document("a", &["news", "weather"], Some(2001.0), "2001-05-01"),
+      document("b", &["news"], Some(2010.0), "2010-01-01"),
+      document("c", &[], None, "2020-01-01"),
+      json!({ "id": "d", "fields": { "title": { "exact": ["calm"] }, "tag": ["news"], "year": 1990.0, "published": "1990-01-01" } }),
+   ];
+   let engine = build_engine_with(schema, &documents).await;
+   let request = json!({
+      "index": "test",
+      "tokens": { "exact": ["storm"] },
+      "facets": [
+         { "field": "tag", "size": 1 },
+         { "field": "year", "ranges": [ { "key": "old", "lt": 2005 }, { "key": "new", "gte": 2005 } ] },
+         { "field": "published", "ranges": [ { "key": "recent", "gte": "2015-01-01" } ] },
+      ],
+   });
+   let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+   let facets = serde_json::to_value(&response.facets).unwrap();
+
+   // Document d is not a candidate, so its tag and year are not counted.
+   assert_eq!(
+      facets,
+      json!([
+         { "field": "tag", "values": [ { "value": "news", "count": 2 } ], "missing": 1 },
+         { "field": "year", "ranges": [ { "key": "old", "count": 1 }, { "key": "new", "count": 1 } ], "min": 2001.0, "max": 2010.0, "missing": 1 },
+         { "field": "published", "ranges": [ { "key": "recent", "count": 1 } ], "min": 988675200000.0, "max": 1577836800000.0, "missing": 0 },
+      ])
+   );
+
+   let rejected = [
+      json!({ "field": "title" }),
+      json!({ "field": "tag", "ranges": [] }),
+      json!({ "field": "tag", "size": 0 }),
+      json!({ "field": "year", "size": 3 }),
+      json!({ "field": "published", "ranges": [ { "key": "x", "gte": "not a date" } ] }),
+   ];
+
+   for facet in rejected {
+      let request = json!({ "index": "test", "tokens": { "exact": ["storm"] }, "facets": [ facet ] });
+
+      assert!(engine.search(serde_json::from_value(request).unwrap()).await.is_err(), "{facet}");
+   }
+}

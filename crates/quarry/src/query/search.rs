@@ -21,6 +21,7 @@ use crate::manifest::manifest::{SharedDictionaryRef, TombstoneEntry};
 use crate::manifest::segment_entry::{get_row_group_record, SegmentEntry};
 use crate::metrics::read_context::{run_with_read_stats, ReadStats};
 use crate::query::exact::{list_exact_matches, ExactCandidate};
+use crate::query::facets::{count_facets, FacetCounts};
 use crate::query::field_match::list_field_match_bonuses;
 use crate::query::keyword_match::{list_keyword_hits, KeywordHit};
 use crate::query::lexical::{plan_terms, plan_typed_terms, LexicalScore, PlannedTerm};
@@ -138,7 +139,19 @@ pub struct SearchResponse {
    /// Whether the hits came from below the similarity floors, because nothing else matched.
    #[serde(rename = "belowFloor", skip_serializing_if = "std::ops::Not::not")]
    pub below_floor: bool,
+
+   /// The request's facets counted over its candidates, in request order.
+   #[serde(skip_serializing_if = "Vec::is_empty")]
+   pub facets: Vec<FacetCounts>,
    pub reads: ReadCounts,
+}
+
+/// What one search of an epoch finds, before the response adds its read counts.
+struct ScopeResult {
+   hits: Vec<SearchHit>,
+   candidates: usize,
+   below_floor: bool,
+   facets: Vec<FacetCounts>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1001,7 +1014,7 @@ fn from_lexical(score: &LexicalScore) -> FusedItem {
    FusedItem { segment_index: score.segment_index, ordinal: score.ordinal, score: score.score, best_child_index: score.best_child_index }
 }
 
-async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &NormalizedRequest) -> Result<(Vec<SearchHit>, usize, bool)> {
+async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &NormalizedRequest) -> Result<ScopeResult> {
    let shared = view.shared_dictionary.as_ref().map(|shared_ref| {
       let prefix = get_index_prefix(&view.index);
 
@@ -1095,6 +1108,13 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
    load_sort_keys(&mut candidates[keyed..], tier_terms, &segments, &view.schema, request).await?;
 
    let candidate_count = candidates.len();
+   let facets = count_facets(
+      &request.facets,
+      candidates.iter().map(|candidate| (candidate.segment_index, candidate.ordinal)),
+      &segments,
+      &view.schema,
+   )
+   .await?;
 
    let page_end = request.from + request.k + request.pins.len();
 
@@ -1121,22 +1141,23 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
 
    let hits = build_hits(&ordered[page_start..page_stop], &segments, view, request).await?;
 
-   Ok((hits, candidate_count, is_below_floor))
+   Ok(ScopeResult { hits, candidates: candidate_count, below_floor: is_below_floor, facets })
 }
 
 /// Run one query against one epoch (docs/query.md and docs/ranking.md).
 pub async fn search_epoch(context: &SearchContext, view: &EpochView, request: NormalizedRequest) -> Result<SearchResponse> {
    let stats = Arc::new(ReadStats::new());
 
-   let (hits, candidates, below_floor) = run_with_read_stats(stats.clone(), search_in_scope(context, view, &request)).await?;
+   let found = run_with_read_stats(stats.clone(), search_in_scope(context, view, &request)).await?;
 
    Ok(SearchResponse {
       index: view.index.clone(),
       epoch: view.epoch,
       depth: request.depth,
-      hits,
-      candidates,
-      below_floor,
+      hits: found.hits,
+      candidates: found.candidates,
+      below_floor: found.below_floor,
+      facets: found.facets,
       reads: ReadCounts::from_stats(&stats),
    })
 }

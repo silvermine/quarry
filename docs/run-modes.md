@@ -278,8 +278,8 @@ call reuses, and a deployment's own queries usually want `warm`:
 | `warm` | This environment's engine. The first such call also starts the `WARM_INDEXES` copies |
 
 The answer holds the fields below, plus the result. A search's result is the
-[response](query.md#response)'s `epoch`, `reads`, `candidates`, `hits`, and `belowFloor`
-when set, without `index` or `depth`. A get's result is the [get
+[response](query.md#response)'s `epoch`, `reads`, `candidates`, `hits`, `belowFloor`, and
+`facets` when set, without `index` or `depth`. A get's result is the [get
 response](query.md#get-by-id).
 
 | Field | Meaning |

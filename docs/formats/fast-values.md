@@ -3,9 +3,10 @@
 A fast-value column holds one field's values for every document in a segment, as an array
 indexed by segment-local document ordinal. Queries use fast values wherever they need a
 document's value rather than the documents that have a value: filters (`site` is `web`,
-`publicationDate` is on or after 2020-01-01), the recency adjustment, and the schema's
-tie-break fields. Because the column is a flat array, looking up a candidate's value is
-one offset computation, and one column read serves every candidate in the segment.
+`publicationDate` is on or after 2020-01-01), [facets](../query.md#facets), the recency
+adjustment, and the schema's tie-break fields. Because the column is a flat array, looking
+up a candidate's value is one offset computation, and one column read serves every
+candidate in the segment.
 
 A field gets a fast-value column when its [schema](../schema.md) declaration sets
 `fast: true`. Fast values are document-unit only. Every field a request filters on, every

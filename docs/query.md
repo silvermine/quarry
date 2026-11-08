@@ -537,6 +537,7 @@ into a vector first ([Producers](producers.md)).
 | `excluded` | Words no result may hold, as tokens by variant ([Word rules](#word-rules)) | None |
 | `minimumShouldMatch` | `variant` and `value`: how many of that variant's query tokens a result must hold ([Word rules](#word-rules)) | `queryDefaults.minimumShouldMatch`, or none |
 | `filters` | Conditions every returned document must meet, combined with AND | None |
+| `facets` | Fast fields to count the candidates by; see [facets](#facets) | None |
 | `claims` | The caller's permission claims ([Permissions](formats/permissions.md)) | None |
 | `phrase.enabled` | Whether to run the phrase rescore | `queryDefaults.phraseEnabled`, `true` by default |
 | `phrase.window` | How many top fused candidates the phrase rescore examines | `queryDefaults.rescoreWindow` |
@@ -640,6 +641,40 @@ not hold, as filters do for other values:
 **Cost.** Each rule reads its words' postings whole, before retrieval, and a word most
 documents hold has a long list. Prefer rules on words that aren't common.
 
+### Facets
+
+A **facet** counts a query's candidates by the values of one fast field, as a search
+page's sidebar shows them ("News (12), Video (4)"). It reads the same fast-value columns
+filters use ([fast values](formats/fast-values.md)), for the candidates only, so it adds
+no posting reads:
+
+```jsonc
+"facets": [
+   { "field": "site", "size": 5 },
+   { "field": "published", "ranges": [ { "key": "lastYear", "gte": "2025-01-01" }, { "key": "older", "lt": "2025-01-01" } ] }
+]
+```
+
+   * **Keyword fields** return their `size` most common values (an integer from 1 to
+     1,000, default 10), the most common first and equal counts by value. A document
+     with several values counts once under each.
+   * **Date and number fields** return `min` and `max` among the candidates (dates in
+     milliseconds since the Unix epoch) and one count per range in `ranges`, in request
+     order. A range takes a `key` and any of `gt`, `gte`, `lt`, and `lte`, as a range
+     filter does. Ranges may overlap, and a value outside every range counts in none.
+   * Every facet reports `missing`, the candidates with no value for the field.
+   * A request takes at most 20 facets, and a facet at most 1,000 ranges. A facet field
+     must be declared `fast`; keyword facets take no `ranges`, and date and number facets
+     take no `size`.
+
+**What is counted.** A facet counts the response's `candidates`: every eligible document a
+retrieval list contributed, after filters, word rules, and permissions, before paging and
+pins. They are the documents the query ranks, not every document holding a query word: a
+lexical list keeps its best `depth` documents, so on a broad query the counts describe the
+best matches rather than the whole index. A caller that wants counts over more matches
+raises `depth`, which costs what a deeper query costs. **Planned, not built:** counting
+every match, which needs every posting of the query's words read whole.
+
 ### Depth
 
 The **depth** of a query is how many documents each retrieval list keeps. The lexical
@@ -692,6 +727,7 @@ The values above are illustrative.
 | `hits[].stored` | The schema's `stored` fields from the document store |
 | `candidates` | Distinct eligible documents across both retrieval lists before paging |
 | `belowFloor` | Present and `true` when `fusion.belowFloor` is `nearest` and the hits came from below the similarity floors |
+| `facets` | Present when the request names facets: one entry per facet, in request order, with its `field`, `values` (`value` and `count`) for a keyword or `ranges` (`key` and `count`), `min`, and `max` for a date or number, and `missing` ([Facets](#facets)) |
 | `reads` | Storage requests and bytes for this query. `localRequests` and `localBytes` count the reads a [local replica](#the-local-replica) answered, which `requests` and `bytes` leave out. **Planned, not built:** `reads.cacheHits`, and a [query record](observability.md#query-records) with the per-round breakdown |
 | `timingsMs` | **Planned, not built:** wall time in total and per phase. The response has no timings today; the Lambda query host adds its own [`ms` and `cpuMs`](run-modes.md#the-query-host) |
 

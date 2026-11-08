@@ -303,8 +303,10 @@ async fn run_search(engine: &Engine, request: Value) -> Result<Map<String, Value
       out.insert(key.to_string(), full.remove(key).unwrap_or(Value::Null));
    }
 
-   if let Some(below_floor) = full.remove("belowFloor") {
-      out.insert("belowFloor".to_string(), below_floor);
+   for key in ["belowFloor", "facets"] {
+      if let Some(value) = full.remove(key) {
+         out.insert(key.to_string(), value);
+      }
    }
    Ok(out)
 }

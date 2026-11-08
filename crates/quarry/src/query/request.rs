@@ -47,6 +47,32 @@ pub struct FilterInput {
    pub lte: Option<FilterBound>,
 }
 
+/// A facet as a request names it: a fast field, and for a keyword how many values to
+/// return, or for a date or number the ranges to count.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FacetInput {
+   pub field: String,
+   #[serde(default)]
+   pub size: Option<f64>,
+   #[serde(default)]
+   pub ranges: Option<Vec<FacetRangeInput>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FacetRangeInput {
+   pub key: String,
+   #[serde(default)]
+   pub gt: Option<FilterBound>,
+   #[serde(default)]
+   pub gte: Option<FilterBound>,
+   #[serde(default)]
+   pub lt: Option<FilterBound>,
+   #[serde(default)]
+   pub lte: Option<FilterBound>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PhraseInput {
@@ -152,6 +178,8 @@ pub struct SearchRequest {
    #[serde(default)]
    pub filters: Option<Vec<FilterInput>>,
    #[serde(default)]
+   pub facets: Option<Vec<FacetInput>>,
+   #[serde(default)]
    pub claims: Option<Vec<Claim>>,
    #[serde(default)]
    pub phrase: Option<PhraseInput>,
@@ -192,6 +220,41 @@ pub enum Filter {
    AnyOf { field: String, values: Vec<String> },
    NoneOf { field: String, values: Vec<String> },
    Range { field: String, gt: Option<f64>, gte: Option<f64>, lt: Option<f64>, lte: Option<f64> },
+}
+
+/// A facet to count over a request's candidates (docs/query.md#facets).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Facet {
+   pub field: String,
+   pub kind: FacetKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FacetKind {
+   /// A keyword field's most common values, at most `size` of them.
+   Values { size: usize },
+
+   /// A date or number field's lowest and highest values and its count in each range.
+   Numbers { ranges: Vec<FacetRange> },
+}
+
+/// A named range of a date or number facet, with the bounds a range filter takes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FacetRange {
+   pub key: String,
+   pub gt: Option<f64>,
+   pub gte: Option<f64>,
+   pub lt: Option<f64>,
+   pub lte: Option<f64>,
+}
+
+impl FacetRange {
+   pub fn contains(&self, value: f64) -> bool {
+      self.gt.is_none_or(|bound| value > bound)
+         && self.gte.is_none_or(|bound| value >= bound)
+         && self.lt.is_none_or(|bound| value < bound)
+         && self.lte.is_none_or(|bound| value <= bound)
+   }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -257,6 +320,7 @@ pub struct NormalizedRequest {
    pub vector: Option<QueryVector>,
    pub vectors: Vec<SimilarityVector>,
    pub filters: Vec<Filter>,
+   pub facets: Vec<Facet>,
    pub claims: Vec<Claim>,
    pub phrase: PhraseOptions,
 
@@ -434,6 +498,71 @@ fn normalize_filter(filter: &FilterInput, schema: &IndexSchema) -> Result<Filter
       lt: to_bound(&filter.lt, is_date)?,
       lte: to_bound(&filter.lte, is_date)?,
    })
+}
+
+/// The most facets one request may count, and the most values or ranges one facet may
+/// return, so a request's facet work stays bounded.
+const MAX_FACETS: usize = 20;
+const MAX_FACET_ENTRIES: usize = 1000;
+const DEFAULT_FACET_SIZE: usize = 10;
+
+fn normalize_facet(facet: &FacetInput, schema: &IndexSchema) -> Result<Facet> {
+   let field = schema.fields.get(&facet.field).filter(|field| field.is_fast());
+   let field_name = facet.field.clone();
+
+   let Some(field) = field else {
+      return Err(invalid(format!("facet field must be a fast keyword, date, or number field: {}", facet.field)));
+   };
+
+   if let FieldDefinition::Keyword(_) = field {
+      if facet.ranges.is_some() {
+         return Err(invalid(format!("keyword facets take size, not ranges: {}", facet.field)));
+      }
+
+      let size = facet.size.unwrap_or(DEFAULT_FACET_SIZE as f64);
+
+      if size.fract() != 0.0 || !(1.0..=MAX_FACET_ENTRIES as f64).contains(&size) {
+         return Err(invalid(format!("facet size must be an integer from 1 to {MAX_FACET_ENTRIES}: {}", facet.field)));
+      }
+
+      return Ok(Facet { field: field_name, kind: FacetKind::Values { size: size as usize } });
+   }
+
+   if facet.size.is_some() {
+      return Err(invalid(format!("date and number facets take ranges, not size: {}", facet.field)));
+   }
+
+   let is_date = matches!(field, FieldDefinition::Date(_));
+   let inputs = facet.ranges.as_deref().unwrap_or(&[]);
+
+   if inputs.len() > MAX_FACET_ENTRIES {
+      return Err(invalid(format!("a facet takes at most {MAX_FACET_ENTRIES} ranges: {}", facet.field)));
+   }
+
+   let ranges = inputs
+      .iter()
+      .map(|range| {
+         Ok(FacetRange {
+            key: range.key.clone(),
+            gt: to_bound(&range.gt, is_date)?,
+            gte: to_bound(&range.gte, is_date)?,
+            lt: to_bound(&range.lt, is_date)?,
+            lte: to_bound(&range.lte, is_date)?,
+         })
+      })
+      .collect::<Result<Vec<_>>>()?;
+
+   Ok(Facet { field: field_name, kind: FacetKind::Numbers { ranges } })
+}
+
+fn normalize_facets(request: &SearchRequest, schema: &IndexSchema) -> Result<Vec<Facet>> {
+   let inputs = request.facets.as_deref().unwrap_or(&[]);
+
+   if inputs.len() > MAX_FACETS {
+      return Err(invalid(format!("a request takes at most {MAX_FACETS} facets")));
+   }
+
+   inputs.iter().map(|facet| normalize_facet(facet, schema)).collect()
 }
 
 fn assert_fields_and_boosts(request: &SearchRequest, fields: &[String], schema: &IndexSchema) -> Result<()> {
@@ -645,6 +774,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
    }
 
    let filters = request.filters.iter().flatten().map(|filter| normalize_filter(filter, schema)).collect::<Result<Vec<_>>>()?;
+   let facets = normalize_facets(request, schema)?;
    let defaults = &schema.query_defaults;
 
    for entry in request.field_match.iter().flatten() {
@@ -689,6 +819,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       vector,
       vectors,
       filters,
+      facets,
       claims: request.claims.clone().unwrap_or_default(),
       phrase: resolve_phrase(request, schema),
       match_mode,
