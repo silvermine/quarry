@@ -157,6 +157,7 @@ match `[a-z][a-z0-9_]*`; names beginning with an underscore are reserved for the
 | `pairsOf` | text variant | Makes this a [pair variant](ranking.md#pair-terms) whose tokens the builder derives from the named variant of the same field |
 | `commonShare` | pair variant | A token is a common word when it appears in more than this share of a segment's units; greater than 0 and less than 1; default 0.05 |
 | `maxCommonWords` | pair variant | The most common words a segment keeps, the most frequent first; an integer from 1 to 4,096; default 256 |
+| `bm25` | text variant | This variant's own `k1` (at least 0) and `b` (from 0 to 1), each falling back to the index-wide [`bm25`](#other-top-level-keys) value when left out. A short field such as a title often wants a different `b` than long passages do |
 | `fast` | `keyword`, `date`, `number` | `true` to write a fast-value column; required for any field used in request `filters`, `tieBreak`, or recency |
 | `indexed` | `keyword` | `true` to write postings under `{field}.kw`, which [`keywordMatch`](ranking.md#keyword-matching) reads. **Planned, not built:** using them to drive a filter's candidates. A filter still needs `fast` |
 | `dims` | `vector` | Dimension count of the embeddings; a multiple of 32 |
@@ -196,7 +197,7 @@ bonus ([ranking](ranking.md#why-the-result-is-exact)). Skipping applies only whe
 | Key | Meaning |
 | --- | --- |
 | `stored` | Names of the values kept in the [document store](formats/document-store.md) for display; they come from each operation's `stored` object and need not be declared fields |
-| `bm25` | `k1` (default 1.2) and `b` (default 0.5), folded into impacts at build time. The `b` default normalizes length more lightly than the textbook 0.75, so a long passage that holds the query is not pushed below short fields that merely mention its words |
+| `bm25` | `k1` (default 1.2) and `b` (default 0.5), folded into impacts at build time; a text variant may override either ([field options](#field-options)). The `b` default normalizes length more lightly than the textbook 0.75, so a long passage that holds the query is not pushed below short fields that merely mention its words |
 | `collapse` | `key` (`document`, the unit children fold into), `aggregate` (`max`: a document's child score is its best child's), and `breadthBonus` (`perExtraChild` and `cap`: a multiplier of 1 + min(`cap`, `perExtraChild` × (matching children − 1)) on the best child's score; zeros disable it; a `cap` above 0 loosens pruning, since bounds grow by 1 + `cap`) |
 | `tieBreak` | `date` or `number` fields declared `fast: true`, each with `order` `asc` or `desc`, that order documents with equal scores before the final tie-break on document `id` |
 | `adjustments.recency` | A score multiplier of max(`floor`, 0.5 ^ (age / `halfLifeDays`)), with age in days from the document's date `field` to the epoch's `createdAt`, applied to documents matching `appliesTo`, a condition (`field` and `anyOf`) on a keyword field |
@@ -227,9 +228,9 @@ validated against the same limits ([query execution](query.md#request)):
 ## Which changes require a rebuild
 
 Weights are query-time defaults: the builder never multiplies them into impacts, so a
-request can use any weight or boost without a rebuild. Changing `bm25`, a field's kind,
-unit, or variants, or `rescoreDims` changes stored bytes and requires a rebuild, as does
-any other build-time parameter listed above.
+request can use any weight or boost without a rebuild. Changing `bm25` (index-wide or a
+variant's), a field's kind, unit, or variants, or `rescoreDims` changes stored bytes and
+requires a rebuild, as does any other build-time parameter listed above.
 
 The schema itself is replaced only by a replace transaction (`Producer::begin_replace`
 with the new schema), which replaces every document of the index and which the builder

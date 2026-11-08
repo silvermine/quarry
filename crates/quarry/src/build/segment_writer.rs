@@ -43,7 +43,7 @@ use crate::manifest::segment_entry::{
 
 pub use crate::formats::document_store::{Tokens, SOURCE_PREFIX};
 use crate::schema::canonical_json::{write_js_string, JsJson};
-use crate::schema::index_schema::{list_pair_variants, AttributeKind, FieldDefinition, IndexSchema, Unit};
+use crate::schema::index_schema::{list_pair_variants, AttributeKind, Bm25, FieldDefinition, IndexSchema, Unit};
 
 /// Posting and position files are closed once they pass this size.
 pub const TARGET_FILE_BYTES: usize = 8 * 1024 * 1024;
@@ -201,6 +201,7 @@ struct FinishedPostings {
 struct TextVariantInfo {
    field_variant: String,
    lengths: Vec<u32>,
+   bm25: Bm25,
 }
 
 /// Collects a segment's token occurrences into terms. A segment holds millions of
@@ -691,7 +692,11 @@ fn collect_terms(
          Ok(())
       })?;
 
-      variants.push(TextVariantInfo { field_variant: collector.variant_names[plan.variant as usize].clone(), lengths });
+      variants.push(TextVariantInfo {
+         field_variant: collector.variant_names[plan.variant as usize].clone(),
+         lengths,
+         bm25: schema.get_bm25(plan.field_name, plan.variant_name),
+      });
    }
 
    for &(field_name, variant) in &keywords {
@@ -922,7 +927,6 @@ async fn prepare_scoring(context: &LexicalContext<'_>, keys: &[(u64, u32)]) -> R
    let averages = get_average_lengths(variants, options);
    let variant_by_name: std::collections::HashMap<&str, usize> =
       variants.iter().enumerate().map(|(index, variant)| (variant.field_variant.as_str(), index)).collect();
-   let bm25 = &options.schema.bm25;
    let external: Vec<u64> = match options.corpus {
       Some(corpus) => {
          let terms: Vec<CorpusTerm<'_>> = keys
@@ -953,9 +957,9 @@ async fn prepare_scoring(context: &LexicalContext<'_>, keys: &[(u64, u32)]) -> R
       let frequency = if options.is_corpus_total { units.max(external_units) } else { units + external_units };
       let idf = get_idf(unit_count, frequency);
       let variant = variant_by_name.get(collector.field_variant(term)).copied().unwrap_or(usize::MAX);
-      let (lengths, average_length): (&[u32], f64) = match variants.get(variant) {
-         Some(info) => (&info.lengths, averages[variant]),
-         None => (&[], 1.0),
+      let (lengths, average_length, bm25): (&[u32], f64, &Bm25) = match variants.get(variant) {
+         Some(info) => (&info.lengths, averages[variant], &info.bm25),
+         None => (&[], 1.0, &options.schema.bm25),
       };
 
       collector.for_each_frequency(term, |ordinal, frequency| {
@@ -999,7 +1003,6 @@ async fn write_lexical_files(context: &LexicalContext<'_>, files: &mut Files) ->
    keys.sort_unstable_by_key(|&(key, _)| key);
 
    let (scoring, max_score) = prepare_scoring(context, &keys).await?;
-   let bm25 = &context.options.schema.bm25;
    let averages = get_average_lengths(context.variants, context.options);
    let impact_scale = get_impact_scale(max_score);
    let mut output = LexicalOutput {
@@ -1021,10 +1024,10 @@ async fn write_lexical_files(context: &LexicalContext<'_>, files: &mut Files) ->
       postings.extend(finished.ordinals.iter().zip(&finished.frequencies).map(|(&ordinal, &frequency)| {
          let impact = match scoring[index] {
             Some(TermScoring { idf, variant }) => {
-               let lengths = &context.variants[variant].lengths;
-               let length = lengths.get(ordinal as usize).map_or(f64::NAN, |&length| f64::from(length));
+               let info = &context.variants[variant];
+               let length = info.lengths.get(ordinal as usize).map_or(f64::NAN, |&length| f64::from(length));
 
-               quantize_impact(get_bm25_score(idf, f64::from(frequency), length, averages[variant], bm25), impact_scale)
+               quantize_impact(get_bm25_score(idf, f64::from(frequency), length, averages[variant], &info.bm25), impact_scale)
             }
             None => 1,
          };

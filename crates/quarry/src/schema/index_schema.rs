@@ -51,6 +51,20 @@ pub struct Variant {
    /// For a pair variant: the most common words a segment keeps.
    #[serde(default = "default_max_common_words")]
    pub max_common_words: u32,
+
+   /// BM25 parameters for this variant, each falling back to the index-wide value.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub bm25: Option<VariantBm25>,
+}
+
+/// A variant's own BM25 parameters; one left out is the index-wide value.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VariantBm25 {
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub k1: Option<f64>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub b: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -562,6 +576,13 @@ impl IndexSchema {
    pub fn as_text(&self, name: &str) -> Option<&TextField> {
       self.fields.get(name).and_then(FieldDefinition::as_text)
    }
+
+   /// Get the BM25 parameters a field variant scores with: its own, else the index's.
+   pub fn get_bm25(&self, field: &str, variant: &str) -> Bm25 {
+      let own = self.as_text(field).and_then(|text| text.variants.get(variant)).and_then(|config| config.bm25.as_ref());
+
+      Bm25 { k1: own.and_then(|own| own.k1).unwrap_or(self.bm25.k1), b: own.and_then(|own| own.b).unwrap_or(self.bm25.b) }
+   }
 }
 
 /// Rewrites every integral double as an integer, as a JavaScript reader sees `5.0` and `5`
@@ -653,8 +674,7 @@ fn check_structure(schema: &IndexSchema, problems: &mut Vec<String>) {
    let bm25 = &schema.bm25;
    let bonus = &schema.collapse.breadth_bonus;
 
-   check_range(problems, "bm25.k1", bm25.k1 >= 0.0, "must be at least 0");
-   check_range(problems, "bm25.b", (0.0..=1.0).contains(&bm25.b), "must be from 0 to 1");
+   check_bm25(problems, "bm25", bm25);
    check_range(problems, "collapse.key", schema.collapse.key == "document", "must be document");
    check_range(problems, "collapse.aggregate", schema.collapse.aggregate == "max", "must be max");
    check_range(problems, "collapse.breadthBonus.perExtraChild", bonus.per_extra_child >= 0.0, "must be at least 0");
@@ -689,6 +709,22 @@ fn check_structure(schema: &IndexSchema, problems: &mut Vec<String>) {
       "must be an integer from 1 to 1000",
    );
    check_range(problems, "queryDefaults.maxExpansions", defaults.max_expansions <= 64, "must be an integer from 0 to 64");
+}
+
+fn check_bm25(problems: &mut Vec<String>, path: &str, bm25: &Bm25) {
+   check_range(problems, &format!("{path}.k1"), bm25.k1 >= 0.0, "must be at least 0");
+   check_range(problems, &format!("{path}.b"), (0.0..=1.0).contains(&bm25.b), "must be from 0 to 1");
+}
+
+/// Check the parameters each variant with its own BM25 scores with.
+fn check_variant_bm25(schema: &IndexSchema, name: &str, text: &TextField, problems: &mut Vec<String>) {
+   for (variant, config) in &text.variants {
+      if config.bm25.is_none() {
+         continue;
+      }
+
+      check_bm25(problems, &format!("fields.{name}.variants.{variant}.bm25"), &schema.get_bm25(name, variant));
+   }
 }
 
 fn check_pair_variants(name: &str, variants: &IndexMap<String, Variant>, problems: &mut Vec<String>) {
@@ -733,6 +769,7 @@ fn check_field_names(schema: &IndexSchema, problems: &mut Vec<String>) {
             .for_each(|variant| problems.push(format!("invalid variant name: {name}.{variant}")));
 
          check_pair_variants(name, &text.variants, problems);
+         check_variant_bm25(schema, name, text, problems);
       }
 
       if let FieldDefinition::Vector(vector) = field {
@@ -1156,6 +1193,23 @@ mod tests {
             "maxExpansions"
          ]
       );
+   }
+
+   #[test]
+   fn takes_each_bm25_parameter_from_the_variant_or_the_index() {
+      let schema = |own: serde_json::Value| {
+         parse_index_schema(serde_json::json!({
+             "bm25": { "k1": 1.5 },
+             "fields": { "title": { "kind": "text", "variants": { "loose": { "weight": 1, "bm25": own }, "plain": { "weight": 1 } } } },
+         }))
+      };
+      let parsed = schema(serde_json::json!({ "b": 0.9 })).unwrap();
+
+      assert_eq!((parsed.get_bm25("title", "loose").k1, parsed.get_bm25("title", "loose").b), (1.5, 0.9));
+      assert_eq!((parsed.get_bm25("title", "plain").k1, parsed.get_bm25("title", "plain").b), (1.5, 0.5));
+      assert!(schema(serde_json::json!({ "b": 1.5 })).is_err());
+      assert!(schema(serde_json::json!({ "k1": -1 })).is_err());
+      assert!(schema(serde_json::json!({ "c": 1 })).is_err());
    }
 
    #[test]

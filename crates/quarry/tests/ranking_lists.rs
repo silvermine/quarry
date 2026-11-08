@@ -1,6 +1,7 @@
 //! End-to-end checks of how a request's filters and retrieval lists shape results, on a
 //! small index built in memory.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -137,6 +138,32 @@ async fn similarity_vectors_add_a_bonus_above_each_floor() {
    // Title similarity 1 earns 1; content similarity 1 earns 0.5; about 0.71 on both earns
    // about 0.27 + 0.14; 0.5 on both is below the floors and is not a candidate.
    assert_eq!(ids, vec!["title-match", "content-match", "both-weak"]);
+}
+
+#[tokio::test]
+async fn a_variant_scores_with_its_own_bm25_parameters() {
+   let documents = [
+      json!({ "id": "short", "fields": { "title": { "short": ["storm"] } } }),
+      json!({ "id": "long", "fields": { "title": { "short": ["storm", "over", "the", "quiet", "harbor"] } } }),
+      json!({ "id": "other", "fields": { "title": { "short": ["calm"] } } }),
+   ];
+   let scores = |b: f64| {
+      let documents = &documents;
+
+      async move {
+         let schema = json!({ "fields": { "title": { "kind": "text", "variants": { "short": { "weight": 1.0, "bm25": { "b": b } } } } } });
+         let engine = build_engine_with(schema, documents).await;
+         let request = json!({ "index": "test", "tokens": { "short": ["storm"] }, "phrase": { "enabled": false } });
+         let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+
+         response.hits.iter().map(|hit| (hit.id.clone(), hit.lexical.as_ref().unwrap().score)).collect::<HashMap<_, _>>()
+      }
+   };
+   let flat = scores(0.0).await;
+   let normalized = scores(1.0).await;
+
+   assert_eq!(flat["short"], flat["long"]);
+   assert!(normalized["short"] > normalized["long"]);
 }
 
 #[tokio::test]
