@@ -606,6 +606,25 @@ serves many indexes with different corpora: BM25 totals vary with query length a
 statistics, and vector similarities with the embedding model, but ranks mean the same
 thing everywhere.
 
+**Normalized scores.** Ranks also discard how far apart two documents are: a list's
+second document earns nearly as much as its first however much weaker its match is. With
+`fusion.method` set to `minMax` or `zScore`, each list credits a document by its score
+instead, rescaled over the documents that list contributes to fusion:
+
+```text
+minMax          credit(d) = (score(d) − lowest) / (highest − lowest)
+zScore          credit(d) = (score(d) − mean) / standard deviation
+fused(d)        = Σ over lists holding d of weight × credit(d)
+```
+
+A list whose scores are all equal gives every document a `minMax` credit of 1 and a
+`zScore` credit of 0. A list that does not hold *d* still contributes 0, so under
+`zScore` a document below a list's mean scores lower than one the list never found. The
+scale of a fused score then depends on the method, which matters for anything added to it,
+such as [similarity bonuses](#similarity-scoring) and [field matching](#field-matching).
+[Exact words first](#exact-words-first) always credits its word list by rank, since that
+list's order is not a score.
+
 **Best child.** A document's best child is the child behind its better-ranked list entry:
 its lexical best child ([Document and child scores](#document-and-child-scores)) if its
 lexical rank is better, its vector best child if its vector rank is better, and the

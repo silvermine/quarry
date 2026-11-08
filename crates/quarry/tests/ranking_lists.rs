@@ -590,3 +590,31 @@ async fn rules_name_real_variants() {
       assert!(engine.search(serde_json::from_value(body).unwrap()).await.is_err());
    }
 }
+
+#[tokio::test]
+async fn normalized_fusion_rescales_each_list_by_its_scores() {
+   let engine = build_engine(&[
+      make_document("short", "storm", &[], &[0], &[0]),
+      make_document("middle", "storm over harbor", &[], &[1], &[1]),
+      make_document("long", "storm over the quiet harbor tonight", &[], &[2], &[2]),
+      make_document("other", "calm", &[], &[3], &[3]),
+   ])
+   .await;
+   let scores = |method: &str| {
+      let request = json!({
+         "index": "test", "tokens": { "exact": [ "storm" ] }, "phrase": { "enabled": false }, "fusion": { "method": method },
+      });
+      let parsed: SearchRequest = serde_json::from_value(request).unwrap();
+
+      async { engine.search(parsed).await.unwrap().hits.iter().map(|hit| (hit.id.clone(), hit.score)).collect::<Vec<_>>() }
+   };
+
+   let min_max = scores("minMax").await;
+   let z = scores("zScore").await;
+
+   assert_eq!(min_max.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["short", "middle", "long"]);
+   assert_eq!((min_max[0].1, min_max[2].1), (1.0, 0.0));
+   assert!(min_max[1].1 > 0.0 && min_max[1].1 < 1.0);
+   assert!(z.iter().map(|(_, score)| score).sum::<f64>().abs() < 1e-9);
+   assert!(serde_json::from_value::<SearchRequest>(json!({ "index": "test", "fusion": { "method": "sum" } })).is_err());
+}

@@ -14,7 +14,9 @@ use crate::producer::format::decode_lenient_base64;
 use crate::schema::index_schema::{
    check_field_match, check_minimum_should_match, check_unknown_word, has_text_variant, list_exact_variants, FieldDefinition, IndexSchema,
 };
-pub use crate::schema::index_schema::{BelowFloor, CommonWords, FieldMatch, MatchMode, MinimumShouldMatch, PhraseMode, UnknownWord};
+pub use crate::schema::index_schema::{
+   BelowFloor, CommonWords, FieldMatch, FusionMethod, MatchMode, MinimumShouldMatch, PhraseMode, UnknownWord,
+};
 
 const MAX_RESULTS: usize = 1000;
 const DEFAULT_MIN_DEPTH: usize = 100;
@@ -75,6 +77,8 @@ pub struct FusionInput {
    pub unknown_word: Option<UnknownWord>,
    #[serde(default)]
    pub below_floor: Option<BelowFloor>,
+   #[serde(default)]
+   pub method: Option<FusionMethod>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -231,6 +235,7 @@ pub struct FusionOptions {
    pub vector_weight: f64,
    pub unknown_word: Option<UnknownWord>,
    pub below_floor: BelowFloor,
+   pub method: FusionMethod,
 }
 
 /// Which words a document must or must not hold.
@@ -577,6 +582,7 @@ fn resolve_fusion(request: &SearchRequest, schema: &IndexSchema) -> FusionOption
       vector_weight: fusion.vector_weight.unwrap_or(schema.query_defaults.vector_weight),
       unknown_word: fusion.unknown_word.or_else(|| schema.query_defaults.unknown_word.clone()),
       below_floor: fusion.below_floor.unwrap_or(schema.query_defaults.below_floor),
+      method: fusion.method.unwrap_or(schema.query_defaults.fusion_method),
    }
 }
 

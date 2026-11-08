@@ -312,6 +312,25 @@ pub enum CommonWords {
    Pairs,
 }
 
+/// How fusion turns each ranked list's scores into a share of a document's fused score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FusionMethod {
+   /// Credit by rank alone: weight / (rrfK + rank).
+   #[default]
+   Rrf,
+
+   /// The list's score rescaled to 0 through 1 between its lowest and highest.
+   MinMax,
+
+   /// The list's score in standard deviations from its mean.
+   ZScore,
+}
+
+fn is_default_fusion_method(value: &FusionMethod) -> bool {
+   *value == FusionMethod::default()
+}
+
 /// What a query does when no document reaches a similarity floor and no word matched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -435,6 +454,8 @@ pub struct QueryDefaults {
    pub depth: Option<usize>,
    #[serde(default, skip_serializing_if = "is_default_below_floor")]
    pub below_floor: BelowFloor,
+   #[serde(default, skip_serializing_if = "is_default_fusion_method")]
+   pub fusion_method: FusionMethod,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub unknown_word: Option<UnknownWord>,
    #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -465,6 +486,7 @@ impl Default for QueryDefaults {
          synonyms_enabled: true,
          depth: None,
          below_floor: BelowFloor::default(),
+         fusion_method: FusionMethod::default(),
          unknown_word: None,
          field_match: Vec::new(),
          minimum_should_match: None,

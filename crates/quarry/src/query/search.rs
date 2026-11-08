@@ -16,7 +16,7 @@ use crate::formats::document_store::Tokens;
 use crate::formats::document_store::{get_id_hash, DocumentRow};
 use crate::formats::fast_values::FastValueKind;
 use crate::formats::roaring::TombstoneSet;
-use crate::js_math::js_max;
+use crate::js_math::{js_max, js_min};
 use crate::manifest::manifest::{SharedDictionaryRef, TombstoneEntry};
 use crate::manifest::segment_entry::{get_row_group_record, SegmentEntry};
 use crate::metrics::read_context::{run_with_read_stats, ReadStats};
@@ -36,7 +36,7 @@ use crate::query::segment_state::SegmentState;
 use crate::query::shared_dictionary::SharedDictionary;
 use crate::query::vector::{search_segment_vectors, VectorScore};
 use crate::query::word_rules::apply_word_rules;
-use crate::schema::index_schema::{FieldDefinition, IndexSchema, SortOrder};
+use crate::schema::index_schema::{FieldDefinition, FusionMethod, IndexSchema, SortOrder};
 use crate::synonyms::expand::{SynonymIndex, SynonymTerm};
 use crate::synonyms::synonym_set::{get_synonym_set_key, parse_synonym_set};
 
@@ -374,13 +374,16 @@ fn find_or_add_candidate<'a>(
    &mut candidates[position]
 }
 
-/// Fuse ranked lists with reciprocal rank fusion. A document's best child comes from its
-/// best-ranked list, the earlier list on equal ranks.
-fn fuse(lists: &[FusedList], view: &EpochView, rrf_k: f64) -> Vec<Candidate> {
+/// Fuse ranked lists, each document gaining its weighted credit from every list that holds
+/// it (docs/ranking.md#fusion). A document's best child comes from its best-ranked list,
+/// the earlier list on equal ranks.
+fn fuse(lists: &[FusedList], view: &EpochView, rrf_k: f64, method: FusionMethod) -> Vec<Candidate> {
    let mut candidates: Vec<Candidate> = Vec::new();
    let mut by_key: HashMap<u64, usize> = HashMap::new();
 
    for list in lists {
+      let scale = ListScale::new(&list.items, method);
+
       for (index, item) in list.items.iter().enumerate() {
          let key = get_key(&view.segments, item.segment_index, item.ordinal);
 
@@ -388,12 +391,58 @@ fn fuse(lists: &[FusedList], view: &EpochView, rrf_k: f64) -> Vec<Candidate> {
          let rank = index + 1;
 
          candidate.set_list(list.name, ListRank { rank, score: item.score });
-         candidate.score += list.weight / (rrf_k + rank as f64);
+         candidate.score += scale.credit(list.weight, rank, item.score, rrf_k);
          candidate.offer_best_child(rank, item.best_child_index);
       }
    }
 
    candidates
+}
+
+/// How one list turns a document into credit: by rank, or by its score shifted by `offset`
+/// and divided by `spread`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ListScale {
+   Rank,
+   Score { offset: f64, spread: f64 },
+}
+
+impl ListScale {
+   /// A list whose scores are all equal has no spread, so min-max gives each document full
+   /// credit and z-score gives none, as having no spread from the mean means.
+   fn new(items: &[FusedItem], method: FusionMethod) -> ListScale {
+      match method {
+         FusionMethod::Rrf => ListScale::Rank,
+         FusionMethod::MinMax => {
+            let (lowest, highest) = items.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lowest, highest), item| {
+               (js_min(lowest, item.score), js_max(highest, item.score))
+            });
+
+            match highest > lowest {
+               true => ListScale::Score { offset: lowest, spread: highest - lowest },
+               false => ListScale::Score { offset: lowest - 1.0, spread: 1.0 },
+            }
+         }
+         FusionMethod::ZScore => {
+            let count = items.len() as f64;
+            let mean = items.iter().map(|item| item.score).sum::<f64>() / count;
+            let variance = items.iter().map(|item| (item.score - mean).powi(2)).sum::<f64>() / count;
+
+            match variance > 0.0 {
+               true => ListScale::Score { offset: mean, spread: variance.sqrt() },
+               false => ListScale::Score { offset: mean, spread: f64::INFINITY },
+            }
+         }
+      }
+   }
+
+   /// The credit a document at `rank` with `score` earns from a list of `weight`.
+   fn credit(self, weight: f64, rank: usize, score: f64, rrf_k: f64) -> f64 {
+      match self {
+         ListScale::Rank => weight / (rrf_k + rank as f64),
+         ListScale::Score { offset, spread } => weight * ((score - offset) / spread),
+      }
+   }
 }
 
 async fn list_exact_tiers(candidates: &[Candidate], terms: &[PlannedTerm], request: &NormalizedRequest) -> Result<Option<Vec<u32>>> {
@@ -871,7 +920,7 @@ async fn rank_words_first(
       FusedList { name: FusedListName::Exact, weight: 1.0, items: to_fused_items(&exact.scores, from_lexical) },
    ];
 
-   let mut words = fuse(&lists, view, request.fusion.rrf_k);
+   let mut words = fuse(&lists, view, request.fusion.rrf_k, FusionMethod::Rrf);
 
    load_sort_keys(&mut words, Some(&exact.terms), segments, &view.schema, request).await?;
 
@@ -1026,7 +1075,7 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
          },
       ];
 
-      fuse(&lists, view, request.fusion.rrf_k)
+      fuse(&lists, view, request.fusion.rrf_k, request.fusion.method)
    };
 
    // Exact words first has its word list's sort keys already, and no tiers beyond it.
@@ -1112,5 +1161,25 @@ mod tests {
          serde_json::to_string(&hit).unwrap(),
          r#"{"rank":1,"id":"d1","score":0.5,"lexical":{"rank":2,"score":1.25},"bestChild":{"key":"c1"},"stored":{"title":"T","a":1}}"#
       );
+   }
+
+   #[test]
+   fn scales_a_list_by_rank_range_or_spread() {
+      let items = |scores: &[f64]| -> Vec<FusedItem> {
+         scores.iter().map(|&score| FusedItem { segment_index: 0, ordinal: 0, score, best_child_index: None }).collect()
+      };
+      let credit = |scale: ListScale, score: f64| scale.credit(1.0, 1, score, 60.0);
+
+      assert_eq!(ListScale::new(&items(&[9.0, 3.0]), FusionMethod::Rrf), ListScale::Rank);
+
+      let min_max = ListScale::new(&items(&[9.0, 6.0, 3.0]), FusionMethod::MinMax);
+
+      assert_eq!([credit(min_max, 9.0), credit(min_max, 6.0), credit(min_max, 3.0)], [1.0, 0.5, 0.0]);
+
+      let z = ListScale::new(&items(&[3.0, 1.0]), FusionMethod::ZScore);
+
+      assert_eq!([credit(z, 3.0), credit(z, 1.0)], [1.0, -1.0]);
+      assert_eq!(credit(ListScale::new(&items(&[2.0, 2.0]), FusionMethod::MinMax), 2.0), 1.0);
+      assert_eq!(credit(ListScale::new(&items(&[2.0, 2.0]), FusionMethod::ZScore), 2.0), 0.0);
    }
 }
