@@ -29,7 +29,7 @@ use crate::build::delta::{
 };
 use crate::build::log::{get_index_prefix, list_all};
 use crate::build::merge::{add_shared_dictionary, read_live_documents};
-use crate::build::quarantine::REASON_BUILD_FAILURE;
+use crate::build::quarantine::{REASON_BUILD_FAILURE, REASON_EMPTYING_REPLACE};
 use crate::build::segment_writer::{is_term_key_collision, write_segment, PairWords, SegmentDocument, SegmentWriteOptions, SourceRef};
 use crate::errors::{QuarryError, Result};
 use crate::ids::ksuid::generate_ksuid;
@@ -919,6 +919,7 @@ impl<'a> RebuildJob<'a> {
       let mut deletes: IndexMap<String, u64> = IndexMap::new();
       let mut plan = RebuildPlan { deleted_at: self.ctx.clock.now(), ..RebuildPlan::default() };
       let mut part_upserts = 0u64;
+      let mut part_filtered = 0u64;
 
       for (unit, scan) in scans.into_iter().enumerate() {
          let is_survivor_scan = unit >= self.ranges;
@@ -926,6 +927,10 @@ impl<'a> RebuildJob<'a> {
          plan.stale += scan.filtered;
          plan.operations += scan.filtered;
          plan.dropped.extend(scan.dropped);
+
+         if !is_survivor_scan {
+            part_filtered += scan.filtered;
+         }
 
          for (id, version, is_upsert, part, index, units) in scan.operations {
             if !is_survivor_scan {
@@ -961,6 +966,12 @@ impl<'a> RebuildJob<'a> {
          .filter(|(id, winner)| remembered.find(id).is_none_or(|deleted| winner.0 > deleted.version))
          .map(|(_, (_, part, index, units))| (part, index, units))
          .collect();
+
+      // Versions on the wrong scale, such as source versions below a remembered replace
+      // version, make every upsert stale; building that would silently empty the index.
+      if part_upserts + part_filtered > 0 && kept.is_empty() {
+         return RebuildPlan { rejection: Some(self.reject(REASON_EMPTYING_REPLACE).into()), ..RebuildPlan::default() };
+      }
 
       kept.sort_unstable();
 

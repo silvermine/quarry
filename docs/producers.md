@@ -310,6 +310,13 @@ under the new schema. **Planned, not built:** also listing it in the replace's
 [status](#status). A replace that keeps the same schema, such as one after an analysis
 upgrade, needs no resubmission.
 
+A replace that carries upserts but would leave the index empty, because every one of them
+is stale, is rejected rather than built. That happens when its versions are on the wrong
+scale, such as source versions below the version of a replace the builder still
+remembers, and building it would silently remove every document. The index keeps its
+documents, and the [quarantine report](#quarantine) says why. A replace with no upserts
+still empties the index, since that is what it asks for.
+
 ## Storage format
 
 The library writes each transaction as parts plus one commit record, and each synonym set

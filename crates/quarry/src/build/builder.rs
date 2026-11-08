@@ -1808,6 +1808,38 @@ mod tests {
    }
 
    #[tokio::test]
+   async fn rejects_a_replace_whose_upserts_are_all_stale() {
+      let harness = Harness::new();
+      let replace_at = |replace_version: u64, version: u64| {
+         let harness = &harness;
+
+         async move {
+            let schema = parse_index_schema(schema_json()).unwrap();
+            let mut transaction = harness.producer.begin_replace("news", Some(schema), Some(replace_version)).await.unwrap();
+
+            transaction.upsert(&document("a", "c-1"), Some(version)).unwrap();
+            transaction.upsert(&document("b", "c-1"), Some(version)).unwrap();
+            transaction.commit().await.unwrap()
+         }
+      };
+
+      replace_at(20, 20).await;
+      harness.build("build-a").await;
+      harness.clock.advance(1_000);
+
+      // Documents below the remembered replace version are all stale.
+      let emptying = replace_at(30, 10).await;
+      let records = harness.build("build-a").await;
+
+      assert_eq!(records[0].changes.quarantined, 1);
+      assert_eq!(live_documents(&harness.newest().await), 2.0);
+
+      let Status::Rejected { report } = harness.status(&emptying).await else { panic!("expected a rejection") };
+
+      assert_eq!(report.reason, crate::build::quarantine::REASON_EMPTYING_REPLACE);
+   }
+
+   #[tokio::test]
    async fn rejects_future_dated_commit_records_by_storage_time() {
       let harness = Harness::new();
 
