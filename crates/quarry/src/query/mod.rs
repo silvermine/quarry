@@ -2,6 +2,7 @@ pub mod exact;
 pub mod facets;
 pub mod field_match;
 pub mod get;
+pub mod highlight;
 pub mod idf;
 pub mod keyword_match;
 pub mod lexical;

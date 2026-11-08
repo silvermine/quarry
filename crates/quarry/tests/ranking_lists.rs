@@ -798,3 +798,36 @@ async fn a_browse_breaks_ties_by_the_schema_tie_breaks() {
    // a and c share tag x; c's later year puts it first, though a's ID sorts first.
    assert_eq!(ids, vec!["c"]);
 }
+
+#[tokio::test]
+async fn highlights_read_a_child_field_in_the_best_child_only() {
+   let schema = json!({
+      "fields": {
+         "title": { "kind": "text", "variants": { "exact": { "weight": 1.0, "positions": true } } },
+         "body": { "kind": "text", "unit": "child", "variants": { "exact": { "weight": 1.0, "positions": true } } },
+      },
+   });
+   let documents = [json!({
+      "id": "a",
+      "fields": { "title": { "exact": [ "quiet", "harbor" ] } },
+      "children": [
+         { "key": "p0", "fields": { "body": { "exact": [ "harbor", "lights" ] } } },
+         { "key": "p1", "fields": { "body": { "exact": [ "the", "storm", "over", "the", "storm", "harbor" ] } } },
+      ],
+   })];
+   let engine = build_engine_with(schema, &documents).await;
+   let request = json!({ "index": "test", "tokens": { "exact": [ "storm", "harbor" ] }, "highlight": { "fields": [ "body", "title" ] } });
+   let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+
+   assert_eq!(
+      serde_json::to_value(&response.hits[0].highlights).unwrap(),
+      json!([
+         { "field": "body", "variant": "exact", "child": 1, "positions": [1, 4, 5] },
+         { "field": "title", "variant": "exact", "positions": [1] },
+      ])
+   );
+
+   let bad = json!({ "index": "test", "tokens": { "exact": [ "storm" ] }, "highlight": { "fields": [ "nope" ] } });
+
+   assert!(engine.search(serde_json::from_value(bad).unwrap()).await.is_err());
+}

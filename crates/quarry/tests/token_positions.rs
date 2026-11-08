@@ -391,3 +391,19 @@ async fn a_common_word_with_nothing_to_pair_with_keeps_its_score() {
 
    assert_eq!(ids, vec!["a", "b", "c", "d"]);
 }
+
+#[tokio::test]
+async fn highlights_list_where_each_query_word_occurs() {
+   let engine = build_engine(vec![make_document("a", json!([["ran", "run"], "fast", "x", "run", "fast"]))]).await;
+   let request = json!({ "index": "test", "tokens": { "forms": [ "run", "fast" ] }, "highlight": {} });
+   let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+   let highlights = serde_json::to_value(&response.hits[0].highlights).unwrap();
+
+   // A position holding any form of a word counts once, and pair variants keep no positions.
+   assert_eq!(highlights, json!([ { "field": "title", "variant": "forms", "positions": [0, 1, 3, 4] } ]));
+
+   let without = json!({ "index": "test", "tokens": { "forms": [ "run" ] } });
+   let response = engine.search(serde_json::from_value(without).unwrap()).await.unwrap();
+
+   assert!(response.hits[0].highlights.is_none());
+}

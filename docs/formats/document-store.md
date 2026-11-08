@@ -30,11 +30,12 @@ Decompressed groups stay in the in-process cache as parsed objects, so repeat qu
 nothing.
 
 The store deliberately holds only what the schema lists as `stored`, which is normally a
-bounded excerpt rather than full document text. Highlighting is the caller's job: the
-caller analyzed the query, so it has the query tokens and can mark matches in the stored
-excerpt. Anything that needs a document's full text belongs to the systems the content
-came from. Keeping postings hot and display data lazy is a large part of why a warm
-instance's working set stays small.
+bounded excerpt rather than full document text. Rendering highlights is the caller's job:
+the caller analyzed the text, so it can map the token positions a query's
+[highlights](../query.md#highlights) report back to its own text and mark them. Anything
+that needs a document's full text belongs to the systems the content came from. Keeping
+postings hot and display data lazy is a large part of why a warm instance's working set
+stays small.
 
 ## Row groups
 

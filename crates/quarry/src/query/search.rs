@@ -23,11 +23,13 @@ use crate::metrics::read_context::{run_with_read_stats, ReadStats};
 use crate::query::exact::{list_exact_matches, ExactCandidate};
 use crate::query::facets::{count_facets, FacetCounts};
 use crate::query::field_match::list_field_match_bonuses;
+use crate::query::highlight::{list_highlights, Highlight};
 use crate::query::keyword_match::{list_keyword_hits, KeywordHit};
 use crate::query::lexical::{plan_terms, plan_typed_terms, LexicalScore, PlannedTerm};
 use crate::query::maxscore::{retrieve_lexical, LexicalContext};
 use crate::query::phrase::{
-   get_phrase_bonus, get_proximity_bonus, list_phrase_pairs, list_phrase_tokens, prefetch_phrase_positions, PhraseCandidate,
+   get_phrase_bonus, get_proximity_bonus, join_synonym_tokens, list_phrase_pairs, list_phrase_tokens, prefetch_phrase_positions,
+   PhraseCandidate,
 };
 use crate::query::request::{
    to_exact_request, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, PhraseMode, QueryVector, SimilarityVector, SortKey,
@@ -92,6 +94,10 @@ pub struct SearchHit {
    /// `searchAfter` that continues after this hit.
    #[serde(skip_serializing_if = "Option::is_none")]
    pub sort: Option<Vec<serde_json::Value>>,
+
+   /// Where the hit holds the query's words, when the request asks for highlights.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub highlights: Option<Vec<Highlight>>,
 }
 
 /// A hit's stored fields, in schema order, serialized as one JSON object.
@@ -897,6 +903,7 @@ async fn build_hits(
          best_child,
          stored: StoredFields(stored),
          sort,
+         highlights: None,
       })
    }))
    .await
@@ -1157,7 +1164,21 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
    let page_start = request.from.min(ordered.len());
    let page_stop = (request.from + request.k).min(ordered.len());
 
-   let hits = build_hits(&ordered[page_start..page_stop], &segments, view, request).await?;
+   let page = &ordered[page_start..page_stop];
+   let mut hits = build_hits(page, &segments, view, request).await?;
+
+   if let Some(fields) = &request.highlight {
+      let tokens = join_synonym_tokens(request, &synonym_terms);
+      let tokens = &tokens;
+      let found = try_join_all(page.iter().map(|candidate| {
+         list_highlights(&segments[candidate.segment_index], candidate.ordinal, candidate.best_child_index, fields, tokens, &view.schema)
+      }))
+      .await?;
+
+      for (hit, highlights) in hits.iter_mut().zip(found) {
+         hit.highlights = Some(highlights);
+      }
+   }
 
    Ok(ScopeResult { hits, candidates: candidate_count, below_floor: is_below_floor, facets })
 }
@@ -1325,6 +1346,7 @@ mod tests {
          best_child: Some(serde_json::json!({ "key": "c1" })),
          stored: StoredFields(vec![("title".to_string(), serde_json::json!("T")), ("a".to_string(), serde_json::json!(1))]),
          sort: None,
+         highlights: None,
       };
 
       assert_eq!(

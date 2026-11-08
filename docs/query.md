@@ -540,6 +540,7 @@ into a vector first ([Producers](producers.md)).
 | `facets` | Fast fields to count the candidates by; see [facets](#facets) | None |
 | `sort` | Fast fields to order results by, each `field` with an `order` of `asc` (the default) or `desc`; see [sort](#sort) | Score order |
 | `searchAfter` | A sorted page's cursor: the `sort` of the last hit of the previous page ([Sort](#sort)) | None |
+| `highlight` | `{}`, or `{ "fields": [...] }` naming text fields: report where each returned hit holds the query's words ([Highlights](#highlights)) | No highlights; with `{}`, the searched `fields` |
 | `claims` | The caller's permission claims ([Permissions](formats/permissions.md)) | None |
 | `phrase.enabled` | Whether to run the phrase rescore | `queryDefaults.phraseEnabled`, `true` by default |
 | `phrase.window` | How many top fused candidates the phrase rescore examines | `queryDefaults.rescoreWindow` |
@@ -718,6 +719,35 @@ A cursor needs no server state, because the order is total and the caller pins t
 no pins. The response's `candidates` and facets describe the whole result on every page,
 not only what follows the cursor.
 
+### Highlights
+
+A search page marks the query's words in each result. The engine stores no text to mark,
+but it knows where each word occurs: positions, the same ones [phrase
+rescoring](ranking.md#phrase-rescore) reads. With `highlight`, each returned hit carries
+`highlights`, one entry per field variant that holds a query word:
+
+```json
+"highlights": [
+   { "field": "body", "variant": "exact", "child": 3, "positions": [ 12, 13, 40 ] },
+   { "field": "title", "variant": "exact", "positions": [ 0 ] }
+]
+```
+
+   * **Positions** are the indexes of the producer's token positions for that field's
+     value, ascending and each listed once. The producer analyzed the text, so the caller
+     maps each position back to the span of text it came from and marks it.
+   * **Words** are the request's tokens for the variant, with any one-word synonym that
+     expanded them ([Synonyms](synonyms.md)). A position holding any alternative of a
+     word counts.
+   * **Variants** count only when they keep `positions` and the request sends tokens for
+     them. A pair variant keeps none.
+   * **Child-unit fields** report the hit's best child only, as `child`, its index within
+     the document, the same child `bestChild` names. A hit with no best child reports no
+     child-unit field.
+   * **Cost.** Highlights read positions for the returned page only, and phrase
+     rescoring has often read them already. A field with no positions, or a hit holding
+     no query word in a field, has no entry.
+
 ### Depth
 
 The **depth** of a query is how many documents each retrieval list keeps. The lexical
@@ -768,6 +798,7 @@ The values above are illustrative.
 | `hits[].lexical`, `hits[].vector` | The document's rank and score in each retrieval list; omitted for a list the document is not in |
 | `hits[].bestChild` | The child that best matched (`key` and `anchor` from the document store), for deep-linking; omitted when the match was on the document itself |
 | `hits[].stored` | The schema's `stored` fields from the document store |
+| `hits[].highlights` | Present when the request asks for [highlights](#highlights): each field variant's `field`, `variant`, `positions`, and for a child-unit field `child` |
 | `hits[].sort` | Present when the request sorts: the hit's sort values, then its ID, which a [`searchAfter`](#sort) takes to continue after it |
 | `candidates` | Distinct eligible documents across both retrieval lists before paging |
 | `belowFloor` | Present and `true` when `fusion.belowFloor` is `nearest` and the hits came from below the similarity floors |

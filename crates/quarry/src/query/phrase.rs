@@ -46,7 +46,7 @@ pub struct PhrasePair {
 
 /// A half-open range of unit ordinals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OrdinalRange {
+pub(crate) struct OrdinalRange {
    start: u32,
    end: u32,
 }
@@ -79,7 +79,7 @@ const MAX_ALL_PAIRS_TOKENS: usize = 8;
 /// share one read.
 const PREFETCH_GAP_BYTES: u64 = 4096;
 
-fn get_candidate_range(candidate: &PhraseCandidate, is_child: bool) -> OrdinalRange {
+pub(crate) fn get_candidate_range(candidate: &PhraseCandidate, is_child: bool) -> OrdinalRange {
    if !is_child {
       return OrdinalRange { start: candidate.ordinal, end: candidate.ordinal + 1 };
    }
@@ -93,7 +93,7 @@ fn get_candidate_range(candidate: &PhraseCandidate, is_child: bool) -> OrdinalRa
 }
 
 /// The text field `name` when it has positions for `variant`.
-fn get_positioned_field<'a>(schema: &'a IndexSchema, name: &str, variant: &str) -> Option<&'a TextField> {
+pub(crate) fn get_positioned_field<'a>(schema: &'a IndexSchema, name: &str, variant: &str) -> Option<&'a TextField> {
    schema
       .fields
       .get(name)
@@ -101,10 +101,20 @@ fn get_positioned_field<'a>(schema: &'a IndexSchema, name: &str, variant: &str) 
       .filter(|field| field.variants.get(variant).is_some_and(|config| config.positions))
 }
 
+/// The request's tokens for phrase rescoring: with one-word synonyms joined when phrase
+/// rescoring is on.
+pub fn list_phrase_tokens<'a>(request: &'a NormalizedRequest, synonym_terms: &HashMap<String, Vec<SynonymTerm>>) -> Cow<'a, Tokens> {
+   if request.phrase.enabled {
+      return join_synonym_tokens(request, synonym_terms);
+   }
+
+   Cow::Borrowed(&request.tokens)
+}
+
 /// Add each one-word synonym to the positions of the word it stands for, so a phrase can
 /// match through it. A synonym of several words has no one position to join.
-pub fn list_phrase_tokens<'a>(request: &'a NormalizedRequest, synonym_terms: &HashMap<String, Vec<SynonymTerm>>) -> Cow<'a, Tokens> {
-   if synonym_terms.is_empty() || !request.phrase.enabled {
+pub fn join_synonym_tokens<'a>(request: &'a NormalizedRequest, synonym_terms: &HashMap<String, Vec<SynonymTerm>>) -> Cow<'a, Tokens> {
+   if synonym_terms.is_empty() {
       return Cow::Borrowed(&request.tokens);
    }
 
@@ -602,6 +612,20 @@ async fn list_word_entries(segment: &SegmentState, field_variant: &str, tokens: 
    let entries = try_join_all(tokens.iter().map(|token| segment.reader.find_term(get_term_key(field_variant, token, 0)))).await?;
 
    Ok(entries.into_iter().flatten().collect())
+}
+
+/// List where any of a word's alternatives occurs in a field variant, in the units of a
+/// range, unsorted.
+pub(crate) async fn list_word_positions(
+   segment: &SegmentState,
+   field_variant: &str,
+   tokens: &[String],
+   range: OrdinalRange,
+) -> Result<Vec<u32>> {
+   let entries = list_word_entries(segment, field_variant, tokens).await?;
+   let positions = read_word_positions(segment, &entries, range).await?;
+
+   Ok(positions.values().flat_map(|unit| unit.as_slice().iter().copied()).collect())
 }
 
 /// Read a word's positions in a unit range, across its alternatives.

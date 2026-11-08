@@ -61,6 +61,13 @@ pub struct FacetInput {
    pub ranges: Option<Vec<FacetRangeInput>>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HighlightInput {
+   #[serde(default)]
+   pub fields: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SortInput {
@@ -193,6 +200,8 @@ pub struct SearchRequest {
    pub sort: Option<Vec<SortInput>>,
    #[serde(default)]
    pub search_after: Option<Vec<serde_json::Value>>,
+   #[serde(default)]
+   pub highlight: Option<HighlightInput>,
    #[serde(default)]
    pub claims: Option<Vec<Claim>>,
    #[serde(default)]
@@ -360,6 +369,9 @@ pub struct NormalizedRequest {
    pub facets: Vec<Facet>,
    pub sort: Vec<SortKey>,
    pub search_after: Option<SearchAfter>,
+
+   /// The text fields to report highlight positions in, when the request asks for them.
+   pub highlight: Option<Vec<String>>,
    pub claims: Vec<Claim>,
    pub phrase: PhraseOptions,
 
@@ -840,6 +852,11 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
    let has_vectors = request.vectors.as_ref().is_some_and(|vectors| !vectors.is_empty());
 
    let sort = normalize_sort(request, schema)?;
+   let highlight = request.highlight.as_ref().map(|input| input.fields.clone().unwrap_or_else(|| fields.clone()));
+
+   if let Some(name) = highlight.iter().flatten().find(|name| schema.as_text(name).is_none()) {
+      return Err(invalid(format!("highlight fields must be text fields: {name}")));
+   }
    let search_after = normalize_search_after(request, &sort, from)?;
 
    if request.tokens.is_none() && request.vector.is_none() && !has_vectors && sort.is_empty() {
@@ -916,6 +933,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       facets,
       sort,
       search_after,
+      highlight,
       claims: request.claims.clone().unwrap_or_default(),
       phrase: resolve_phrase(request, schema),
       match_mode,
