@@ -376,16 +376,27 @@ impl SegmentReader {
       .await
    }
 
+   /// The byte range of a block's position group within its term's position region: from
+   /// the block's group offset to the next block's, or to the region's end.
+   pub fn get_position_group_range(entry: &DictionaryEntry, head: &BlockedListHead, block: usize) -> (u64, u64) {
+      let end = match head.skips.get(block + 1) {
+         Some(next) => next.position_group_offset as u64,
+         None => entry.position_length as u64,
+      };
+
+      (head.skips[block].position_group_offset as u64, end)
+   }
+
    /// Read the position groups of several blocks of one blocked list, merging groups
    /// that are adjacent or close into single ranged reads. Each group is cached as
-   /// `read_position_group` caches it, so later per-block reads hit the cache.
-   pub async fn prefetch_position_groups(
+   /// `read_position_group` caches it. Returns each block's group, by block index.
+   pub async fn read_position_groups(
       &self,
       entry: &DictionaryEntry,
       head: &BlockedListHead,
       blocks: &[usize],
       max_gap_bytes: u64,
-   ) -> Result<()> {
+   ) -> Result<HashMap<usize, Arc<Vec<Vec<u32>>>>> {
       struct GroupRun {
          start: u64,
          end: u64,
@@ -393,21 +404,14 @@ impl SegmentReader {
       }
 
       let file = self.get_position_key(entry);
+      let mut result = HashMap::with_capacity(blocks.len());
       let mut runs: Vec<GroupRun> = Vec::new();
 
-      let get_group = |block: usize| -> (u64, u64) {
-         let end = match head.skips.get(block + 1) {
-            Some(next) => next.position_group_offset as u64,
-            None => entry.position_length as u64,
-         };
-
-         (head.skips[block].position_group_offset as u64, end)
-      };
-
       for &block in blocks {
-         let (start, end) = get_group(block);
+         let (start, end) = SegmentReader::get_position_group_range(entry, head, block);
 
-         if self.cache.get(&format!("{}#{}", file, entry.position_offset as u64 + start)).is_some() {
+         if let Some(cached) = get_cached::<Vec<Vec<u32>>>(&self.cache, &format!("{}#{}", file, entry.position_offset as u64 + start)) {
+            result.insert(block, cached);
             continue;
          }
 
@@ -420,27 +424,30 @@ impl SegmentReader {
          }
       }
 
-      try_join_all(runs.iter().map(|run| {
+      let decoded = try_join_all(runs.iter().map(|run| {
          let file = &file;
 
          async move {
             let bytes = self.store.get(file, to_range(entry.position_offset as u64 + run.start, run.end - run.start)).await?;
+            let mut groups = Vec::with_capacity(run.blocks.len());
 
             for &block in &run.blocks {
-               let (start, end) = get_group(block);
+               let (start, end) = SegmentReader::get_position_group_range(entry, head, block);
                let group_bytes = &bytes[(start - run.start) as usize..(end - run.start) as usize];
-               let positions = decode_position_group(group_bytes, head.skips[block].count as usize)?;
+               let positions = Arc::new(decode_position_group(group_bytes, head.skips[block].count as usize)?);
                let size = get_positions_size(&positions);
 
-               self.cache.set(&format!("{}#{}", file, entry.position_offset as u64 + start), Arc::new(positions) as CachedObject, size);
+               self.cache.set(&format!("{}#{}", file, entry.position_offset as u64 + start), positions.clone() as CachedObject, size);
+               groups.push((block, positions));
             }
 
-            Ok::<_, QuarryError>(())
+            Ok::<_, QuarryError>(groups)
          }
       }))
       .await?;
 
-      Ok(())
+      result.extend(decoded.into_iter().flatten());
+      Ok(result)
    }
 
    pub async fn get_fast_column(&self, field: &str, kind: FastValueKind) -> Result<Option<Arc<FastValueColumn>>> {
@@ -1011,7 +1018,7 @@ mod tests {
 
                   if found.has_positions {
                      step!(format!("{}:prefetch", label), {
-                        reader.prefetch_position_groups(&found, &head, &wanted, 4096).await.unwrap();
+                        reader.read_position_groups(&found, &head, &wanted, 4096).await.unwrap();
                         Value::Null
                      });
                      step!(format!("{}:positions", label), {

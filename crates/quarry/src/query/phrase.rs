@@ -2,7 +2,7 @@
 //! candidates in the phrase window (docs/ranking.md#phrase-rescore).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use futures::future::{try_join, try_join_all};
@@ -62,14 +62,6 @@ impl UnitPositions {
    fn as_slice(&self) -> &[u32] {
       &self.group[self.index]
    }
-}
-
-/// A term's positions by unit ordinal.
-type PositionsByUnit = BTreeMap<u32, UnitPositions>;
-
-struct TokenRead {
-   entry: DictionaryEntry,
-   positions: PositionsByUnit,
 }
 
 /// In proximity mode, queries with more distinct tokens pair only nearby ones.
@@ -204,73 +196,6 @@ fn list_blocks_in_range(head: &BlockedListHead, start: u32, end: u32) -> Vec<usi
    blocks
 }
 
-/// One term list a window's phrase bonuses read, with every unit range they read in it.
-struct WantedList {
-   entry: DictionaryEntry,
-   ranges: Vec<OrdinalRange>,
-}
-
-/// List, per segment, every term list and unit range a window's phrase bonuses read.
-/// Terms are looked up once per segment, not once per candidate.
-async fn list_phrase_reads(
-   candidates: &[PhraseCandidate],
-   pairs: &[PhrasePair],
-   schema: &IndexSchema,
-   request: &NormalizedRequest,
-) -> Result<Vec<(Arc<SegmentState>, Vec<WantedList>)>> {
-   let mut by_segment: Vec<(Arc<SegmentState>, Vec<&PhraseCandidate>)> = Vec::new();
-   let mut lookups: Vec<(String, bool, &str)> = Vec::new();
-
-   for candidate in candidates {
-      match by_segment.iter_mut().find(|(segment, _)| Arc::ptr_eq(segment, &candidate.segment)) {
-         Some((_, members)) => members.push(candidate),
-         None => by_segment.push((candidate.segment.clone(), vec![candidate])),
-      }
-   }
-
-   for pair in pairs {
-      for name in &request.fields {
-         let Some(field) = get_positioned_field(schema, name, &pair.variant) else {
-            continue;
-         };
-
-         for token in pair.first.iter().chain(&pair.second) {
-            lookups.push((format!("{}.{}", name, pair.variant), field.unit == Unit::Child, token));
-         }
-      }
-   }
-
-   let lookups = &lookups;
-
-   try_join_all(by_segment.into_iter().map(|(segment, members)| async move {
-      let entries =
-         try_join_all(lookups.iter().map(|(field_variant, _, token)| segment.reader.find_term(get_term_key(field_variant, token, 0))))
-            .await?;
-
-      // Lookups decode a fresh entry each time, so lists are keyed by where they live.
-      let mut wanted: Vec<WantedList> = Vec::new();
-      let mut by_location: HashMap<(u16, u32), usize> = HashMap::new();
-
-      for ((_, is_child, _), entry) in lookups.iter().zip(entries) {
-         let Some(entry) = entry else {
-            continue;
-         };
-
-         let index = *by_location.entry((entry.posting_file, entry.posting_offset)).or_insert_with(|| {
-            wanted.push(WantedList { entry, ranges: Vec::new() });
-            wanted.len() - 1
-         });
-
-         for member in &members {
-            wanted[index].ranges.push(get_candidate_range(member, *is_child));
-         }
-      }
-
-      Ok::<_, QuarryError>((segment, wanted))
-   }))
-   .await
-}
-
 /// List proximity pairs: every pair of distinct words, or, for long queries, the pairs of
 /// distinct words at most three apart in the query, so cost stays linear in query length.
 fn list_proximity_pairs(variant: &str, tokens: &[TokenPosition]) -> Vec<PhrasePair> {
@@ -328,29 +253,193 @@ fn get_pair_cost(first: &[u32], second: &[u32]) -> f64 {
    best
 }
 
-fn get_best_unit_cost(first: &PositionsByUnit, second: &PositionsByUnit) -> f64 {
-   let mut best = f64::INFINITY;
+#[derive(Clone, Copy)]
+struct PairScore {
+   weight: f64,
+   proximity: f64,
+   is_in_order: bool,
+}
 
-   for (unit, positions) in first {
-      if let Some(other) = second.get(unit) {
-         best = js_min(best, get_pair_cost(positions.as_slice(), other.as_slice()));
+/// List the dictionary entries of a word's alternatives that the field holds.
+async fn list_word_entries(segment: &SegmentState, field_variant: &str, tokens: &[String]) -> Result<Vec<DictionaryEntry>> {
+   let entries = try_join_all(tokens.iter().map(|token| segment.reader.find_term(get_term_key(field_variant, token, 0)))).await?;
+
+   Ok(entries.into_iter().flatten().collect())
+}
+
+/// List where any of a word's alternatives occurs in a field variant, in the units of a
+/// range, unsorted.
+pub(crate) async fn list_word_positions(
+   segment: &SegmentState,
+   field_variant: &str,
+   tokens: &[String],
+   range: OrdinalRange,
+) -> Result<Vec<u32>> {
+   let entries = list_word_entries(segment, field_variant, tokens).await?;
+   let ranges = [range];
+   let lists = try_join_all(entries.iter().map(|entry| read_term_units(segment, entry, &ranges))).await?;
+
+   Ok(lists.iter().flatten().flat_map(|(_, positions)| positions.as_slice().iter().copied()).collect())
+}
+
+/// A term's or word's positions in a window's units, by ascending unit ordinal.
+type UnitList = Vec<(u32, UnitPositions)>;
+
+type UnitSlice = [(u32, UnitPositions)];
+
+/// One word of a pair in one positioned field: whether that field indexes children, and
+/// the window's terms (field variant and token) for each of the word's alternatives.
+struct WindowWord {
+   is_child: bool,
+   terms: Vec<usize>,
+}
+
+/// A pair's two words in one positioned field, as indexes into the window's words.
+#[derive(Clone, Copy)]
+struct PairField {
+   first: usize,
+   second: usize,
+}
+
+/// What a window's bonuses read: each distinct term and word once, and for each pair, its
+/// words in each positioned field in request order.
+struct WindowPlan<'a> {
+   terms: Vec<(String, &'a str)>,
+   words: Vec<WindowWord>,
+   pair_fields: Vec<Vec<PairField>>,
+   query_adjacent: usize,
+}
+
+/// A word's positions in one segment, and the document frequency of its most common
+/// alternative there, which is what the word's weight rests on.
+struct SegmentWord {
+   document_frequency: u32,
+   units: Arc<UnitList>,
+}
+
+#[derive(Default)]
+struct PlanBuilder<'a> {
+   terms: Vec<(String, &'a str)>,
+   term_index: HashMap<(String, &'a str), usize>,
+   words: Vec<WindowWord>,
+   word_index: HashMap<(String, &'a [String]), usize>,
+}
+
+impl<'a> PlanBuilder<'a> {
+   fn add_word(&mut self, field_variant: &str, is_child: bool, tokens: &'a [String]) -> usize {
+      if let Some(&index) = self.word_index.get(&(field_variant.to_string(), tokens)) {
+         return index;
       }
+
+      let terms = tokens
+         .iter()
+         .map(|token| {
+            *self.term_index.entry((field_variant.to_string(), token.as_str())).or_insert_with(|| {
+               self.terms.push((field_variant.to_string(), token.as_str()));
+               self.terms.len() - 1
+            })
+         })
+         .collect();
+
+      self.words.push(WindowWord { is_child, terms });
+      self.word_index.insert((field_variant.to_string(), tokens), self.words.len() - 1);
+      self.words.len() - 1
+   }
+}
+
+fn plan_window<'a>(pairs: &'a [PhrasePair], schema: &IndexSchema, request: &NormalizedRequest) -> WindowPlan<'a> {
+   let mut builder = PlanBuilder::default();
+   let mut pair_fields = Vec::with_capacity(pairs.len());
+
+   for pair in pairs {
+      let mut fields = Vec::new();
+
+      for name in &request.fields {
+         let Some(field) = get_positioned_field(schema, name, &pair.variant) else {
+            continue;
+         };
+
+         let field_variant = format!("{}.{}", name, pair.variant);
+         let is_child = field.unit == Unit::Child;
+         let first = builder.add_word(&field_variant, is_child, &pair.first);
+         let second = builder.add_word(&field_variant, is_child, &pair.second);
+
+         fields.push(PairField { first, second });
+      }
+      pair_fields.push(fields);
    }
 
-   best
+   WindowPlan {
+      terms: builder.terms,
+      words: builder.words,
+      pair_fields,
+      query_adjacent: pairs.iter().filter(|pair| pair.is_query_adjacent).count(),
+   }
 }
 
-fn get_token_key(field_variant: &str, token: &str) -> String {
-   format!("{field_variant}\u{0}{token}")
+/// Keep the units of a posting run that fall in one of `ranges`, which are disjoint and
+/// ascending, as the run's ordinals are.
+fn list_units_in_ranges(ordinals: &[u32], group: &Arc<Vec<Vec<u32>>>, ranges: &[OrdinalRange], units: &mut UnitList) {
+   let Some(&first) = ordinals.first() else {
+      return;
+   };
+
+   let mut next = ranges.partition_point(|range| range.end <= first);
+
+   for (index, &ordinal) in ordinals.iter().enumerate() {
+      while next < ranges.len() && ranges[next].end <= ordinal {
+         next += 1;
+      }
+
+      if ranges.get(next).is_some_and(|range| range.start <= ordinal) {
+         units.push((ordinal, UnitPositions { group: group.clone(), index }));
+      }
+   }
 }
 
-/// Merge the positions of a word's alternatives, unit by unit: sorted, and with a position
-/// that holds several of them listed once.
-fn merge_positions(reads: &[&PositionsByUnit]) -> PositionsByUnit {
+/// Read a term's positions in a set of units, reading each posting block and position
+/// group they need once, however many units share it. `ranges` are disjoint and ascending.
+async fn read_term_units(segment: &SegmentState, entry: &DictionaryEntry, ranges: &[OrdinalRange]) -> Result<UnitList> {
+   let reader = &segment.reader;
+   let mut units = UnitList::new();
+
+   if ranges.is_empty() {
+      return Ok(units);
+   }
+
+   if entry.document_frequency as usize <= POSTINGS_PER_BLOCK {
+      let postings = reader.read_posting_list(entry).await?;
+      let group = reader.read_position_group(entry, 0, entry.position_length as u64, postings.len()).await?;
+
+      list_units_in_ranges(postings.ordinals(), &group, ranges, &mut units);
+      return Ok(units);
+   }
+
+   let head = reader.read_list_head(entry).await?;
+   let mut blocks: Vec<usize> = ranges.iter().flat_map(|range| list_blocks_in_range(&head, range.start, range.end)).collect();
+
+   blocks.dedup();
+
+   let (postings, groups) = try_join(
+      reader.read_blocks(entry, &head, &blocks, PREFETCH_GAP_BYTES),
+      reader.read_position_groups(entry, &head, &blocks, PREFETCH_GAP_BYTES),
+   )
+   .await?;
+
+   for block in &blocks {
+      list_units_in_ranges(postings[block].ordinals(), &groups[block], ranges, &mut units);
+   }
+
+   Ok(units)
+}
+
+/// Merge the unit lists of a word's alternatives: sorted, and with a position that holds
+/// several of them listed once.
+fn merge_units(lists: &[&UnitList]) -> UnitList {
    let mut units: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
 
-   for read in reads {
-      for (unit, positions) in read.iter() {
+   for list in lists {
+      for (unit, positions) in list.iter() {
          units.entry(*unit).or_default().extend_from_slice(positions.as_slice());
       }
    }
@@ -370,319 +459,258 @@ fn merge_positions(reads: &[&PositionsByUnit]) -> PositionsByUnit {
    ordinals.into_iter().enumerate().map(|(index, unit)| (unit, UnitPositions { group: group.clone(), index })).collect()
 }
 
-/// A word's positions in one field variant, and the document frequency of its most common
-/// alternative there, which is what the word's weight rests on.
-struct WordRead<'a> {
-   positions: Cow<'a, PositionsByUnit>,
-   document_frequency: u32,
+/// List the candidates' unit ranges, for document or child units: ascending, without
+/// empty ones.
+fn list_candidate_ranges(members: &[&PhraseCandidate], is_child: bool) -> Vec<OrdinalRange> {
+   let mut ranges: Vec<OrdinalRange> =
+      members.iter().map(|member| get_candidate_range(member, is_child)).filter(|range| range.start < range.end).collect();
+
+   ranges.sort_unstable_by_key(|range| range.start);
+   ranges
 }
 
-/// Gather a word from its alternatives' reads, or `None` when the field holds none of them.
-fn get_word_read<'a>(tokens: &[String], field_variant: &str, reads: &HashMap<&str, &'a TokenRead>) -> Option<WordRead<'a>> {
-   let held: Vec<&TokenRead> = tokens.iter().filter_map(|token| reads.get(get_token_key(field_variant, token).as_str()).copied()).collect();
-   let document_frequency = held.iter().map(|read| read.entry.document_frequency).max()?;
-   let positions = match held.as_slice() {
-      [only] => Cow::Borrowed(&only.positions),
-      _ => Cow::Owned(merge_positions(&held.iter().map(|read| &read.positions).collect::<Vec<_>>())),
-   };
+/// Read every word of a plan in one segment, for the units of the segment's window
+/// candidates: `None` marks a word none of whose alternatives the segment's field holds.
+async fn read_segment_words(
+   segment: &SegmentState,
+   plan: &WindowPlan<'_>,
+   members: &[&PhraseCandidate],
+) -> Result<Vec<Option<SegmentWord>>> {
+   let child_terms: Vec<bool> = {
+      let mut is_child = vec![false; plan.terms.len()];
 
-   Some(WordRead { positions, document_frequency })
-}
-
-#[derive(Clone, Copy)]
-struct PairScore {
-   weight: f64,
-   proximity: f64,
-   is_in_order: bool,
-}
-
-/// Compute a candidate's proximity bonus (proximity mode): each pair of query tokens
-/// scores 1/(1 + cost) for its cheapest co-occurrence in either order, below
-/// `phrase.maxGap`, weighted by the pair's summed IDF; `phrase.inOrderShare` of the bonus
-/// instead rewards query neighbors that appear as exact in-order neighbors.
-///
-/// Returns the bonus to add to the fused score.
-pub async fn get_proximity_bonus(
-   candidate: &PhraseCandidate,
-   pairs: &[PhrasePair],
-   schema: &IndexSchema,
-   request: &NormalizedRequest,
-) -> Result<f64> {
-   let segment = &candidate.segment;
-   let doc_count = segment.reader.entry.doc_count;
-   let child_count = if doc_count > 0 { segment.get_child_range(doc_count - 1).end } else { 0 };
-
-   // Pairs share tokens, so each token's entry and positions are read once per
-   // candidate. A token's range depends only on its field, so its key names it.
-   let mut wanted: Vec<(String, String, &str, OrdinalRange)> = Vec::new();
-   let mut seen: HashSet<String> = HashSet::new();
-
-   for pair in pairs {
-      for name in &request.fields {
-         let Some(field) = get_positioned_field(schema, name, &pair.variant) else {
-            continue;
-         };
-
-         let field_variant = format!("{}.{}", name, pair.variant);
-         let range = get_candidate_range(candidate, field.unit == Unit::Child);
-
-         if range.start == range.end {
-            continue;
-         }
-
-         for token in pair.first.iter().chain(&pair.second) {
-            let key = get_token_key(&field_variant, token);
-
-            if seen.insert(key.clone()) {
-               wanted.push((key, field_variant.clone(), token, range));
-            }
+      for word in plan.words.iter().filter(|word| word.is_child) {
+         for &term in &word.terms {
+            is_child[term] = true;
          }
       }
-   }
+      is_child
+   };
+   let has_children = child_terms.iter().any(|&is_child| is_child);
+   let document_ranges = list_candidate_ranges(members, false);
+   let child_ranges = if has_children { list_candidate_ranges(members, true) } else { Vec::new() };
+   let (document_ranges, child_ranges) = (&document_ranges, &child_ranges);
 
-   let reads = try_join_all(wanted.iter().map(|(_, field_variant, token, range)| async move {
+   let reads = try_join_all(plan.terms.iter().zip(&child_terms).map(|((field_variant, token), &is_child)| async move {
       let Some(entry) = segment.reader.find_term(get_term_key(field_variant, token, 0)).await? else {
          return Ok::<_, QuarryError>(None);
       };
 
-      let positions = read_positions_in_range(segment, &entry, range.start, range.end).await?;
+      let units = read_term_units(segment, &entry, if is_child { child_ranges } else { document_ranges }).await?;
 
-      Ok(Some(TokenRead { entry, positions }))
+      Ok(Some((entry.document_frequency, Arc::new(units))))
    }))
    .await?;
 
-   let reads: HashMap<&str, &TokenRead> =
-      wanted.iter().zip(&reads).filter_map(|((key, _, _, _), read)| read.as_ref().map(|read| (key.as_str(), read))).collect();
-
-   let scored: Vec<PairScore> = pairs
+   Ok(plan
+      .words
       .iter()
-      .map(|pair| {
+      .map(|word| {
+         let held: Vec<&(u32, Arc<UnitList>)> = word.terms.iter().filter_map(|&term| reads[term].as_ref()).collect();
+         let document_frequency = held.iter().map(|(frequency, _)| *frequency).max()?;
+         let units = match held.as_slice() {
+            [(_, only)] => only.clone(),
+            _ => Arc::new(merge_units(&held.iter().map(|(_, units)| units.as_ref()).collect::<Vec<_>>())),
+         };
+
+         Some(SegmentWord { document_frequency, units })
+      })
+      .collect())
+}
+
+/// The units of a list that fall in a range.
+fn list_units_in(units: &UnitList, range: OrdinalRange) -> &UnitSlice {
+   let start = units.partition_point(|(unit, _)| *unit < range.start);
+   let end = units.partition_point(|(unit, _)| *unit < range.end);
+
+   &units[start..end]
+}
+
+/// The positions of each unit both lists hold, in ascending unit order.
+fn list_shared_units<'a>(first: &'a UnitSlice, second: &'a UnitSlice) -> impl Iterator<Item = (&'a [u32], &'a [u32])> {
+   let mut next = 0;
+
+   first.iter().filter_map(move |(unit, positions)| {
+      while next < second.len() && second[next].0 < *unit {
+         next += 1;
+      }
+
+      second.get(next).filter(|(other, _)| other == unit).map(|(_, other)| (positions.as_slice(), other.as_slice()))
+   })
+}
+
+fn get_best_unit_cost(first: &UnitSlice, second: &UnitSlice) -> f64 {
+   list_shared_units(first, second).fold(f64::INFINITY, |best, (positions, other)| js_min(best, get_pair_cost(positions, other)))
+}
+
+fn has_adjacent_positions(first: &UnitSlice, second: &UnitSlice) -> bool {
+   // Positions within a unit ascend, so membership is a binary search.
+   list_shared_units(first, second)
+      .any(|(positions, following)| positions.iter().any(|&position| following.binary_search(&(position + 1)).is_ok()))
+}
+
+/// One segment's words and, in proximity mode, the weight of each pair in each field,
+/// which rest only on the segment's document frequencies and unit counts.
+struct SegmentScorer {
+   words: Vec<Option<SegmentWord>>,
+   weights: Vec<Vec<f64>>,
+}
+
+impl SegmentScorer {
+   fn new(segment: &SegmentState, plan: &WindowPlan<'_>, words: Vec<Option<SegmentWord>>, mode: PhraseMode) -> SegmentScorer {
+      let doc_count = segment.reader.entry.doc_count;
+      let child_count = if doc_count > 0 { segment.get_child_range(doc_count - 1).end } else { 0 };
+      let get_weight = |field: &PairField| {
+         let units = if plan.words[field.first].is_child { child_count } else { doc_count } as f64;
+
+         match (&words[field.first], &words[field.second]) {
+            (Some(first), Some(second)) => {
+               get_idf(first.document_frequency as f64, units) + get_idf(second.document_frequency as f64, units)
+            }
+            _ => 0.0,
+         }
+      };
+      let weights = match mode {
+         PhraseMode::Proximity => plan.pair_fields.iter().map(|fields| fields.iter().map(get_weight).collect()).collect(),
+         PhraseMode::Adjacent => Vec::new(),
+      };
+
+      SegmentScorer { words, weights }
+   }
+
+   /// Each word's units in a candidate's range, or `None` when the range is empty or the
+   /// segment's field holds the word in none of its forms.
+   fn list_word_units<'a>(&'a self, candidate: &PhraseCandidate, plan: &WindowPlan<'_>) -> Vec<Option<&'a UnitSlice>> {
+      let document_range = get_candidate_range(candidate, false);
+      let child_range = get_candidate_range(candidate, true);
+
+      plan
+         .words
+         .iter()
+         .zip(&self.words)
+         .map(|(word, held)| {
+            let range = if word.is_child { child_range } else { document_range };
+
+            held.as_ref().filter(|_| range.start < range.end).map(|held| list_units_in(&held.units, range))
+         })
+         .collect()
+   }
+
+   /// A candidate's proximity bonus (proximity mode): each pair of query tokens scores
+   /// 1/(1 + cost) for its cheapest co-occurrence in either order, below `phrase.maxGap`,
+   /// weighted by the pair's summed IDF; `phrase.inOrderShare` of the bonus instead
+   /// rewards query neighbors that appear as exact in-order neighbors.
+   fn get_proximity_bonus(
+      &self,
+      candidate: &PhraseCandidate,
+      plan: &WindowPlan<'_>,
+      pairs: &[PhrasePair],
+      request: &NormalizedRequest,
+   ) -> f64 {
+      let units = self.list_word_units(candidate, plan);
+      let mut total_weight = 0.0;
+      let mut proximity = 0.0;
+      let mut in_order = 0;
+
+      for ((fields, weights), pair) in plan.pair_fields.iter().zip(&self.weights).zip(pairs) {
          let mut best = PairScore { weight: 0.0, proximity: 0.0, is_in_order: false };
 
-         for name in &request.fields {
-            let Some(field) = get_positioned_field(schema, name, &pair.variant) else {
+         for (field, &weight) in fields.iter().zip(weights) {
+            let (Some(first), Some(second)) = (units[field.first], units[field.second]) else {
                continue;
             };
 
-            let field_variant = format!("{}.{}", name, pair.variant);
-            let range = get_candidate_range(candidate, field.unit == Unit::Child);
-            let units = if field.unit == Unit::Child { child_count } else { doc_count } as f64;
-
-            if range.start == range.end {
-               continue;
-            }
-
-            let first_read = get_word_read(&pair.first, &field_variant, &reads);
-            let second_read = get_word_read(&pair.second, &field_variant, &reads);
-
-            let (Some(first_read), Some(second_read)) = (first_read, second_read) else {
-               continue;
-            };
-
-            let first = first_read.positions.as_ref();
-            let second = second_read.positions.as_ref();
             let cost = get_best_unit_cost(first, second);
-            let weight = get_idf(first_read.document_frequency as f64, units) + get_idf(second_read.document_frequency as f64, units);
-            let proximity = if cost < request.phrase.max_gap { 1.0 / (1.0 + cost) } else { 0.0 };
+            let pair_proximity = if cost < request.phrase.max_gap { 1.0 / (1.0 + cost) } else { 0.0 };
 
-            if weight * proximity > best.weight * best.proximity {
-               best = PairScore { weight, proximity, is_in_order: cost == 0.0 && has_adjacent_positions(first, second) };
+            if weight * pair_proximity > best.weight * best.proximity {
+               best = PairScore { weight, proximity: pair_proximity, is_in_order: cost == 0.0 && has_adjacent_positions(first, second) };
             }
 
             best.weight = js_max(best.weight, weight);
          }
 
-         best
-      })
-      .collect();
+         total_weight += best.weight;
+         proximity += best.weight * best.proximity;
+         in_order += usize::from(pair.is_query_adjacent && best.is_in_order);
+      }
 
-   let total_weight = scored.iter().fold(0.0, |sum, score| sum + score.weight);
-   let proximity = scored.iter().fold(0.0, |sum, score| sum + (score.weight * score.proximity));
-   let query_adjacent = pairs.iter().filter(|pair| pair.is_query_adjacent).count();
-   let in_order = scored.iter().zip(pairs).filter(|(score, pair)| pair.is_query_adjacent && score.is_in_order).count();
-   let proximity_share = if total_weight > 0.0 { proximity / total_weight } else { 0.0 };
-   let order_share = if query_adjacent > 0 { in_order as f64 / query_adjacent as f64 } else { 0.0 };
+      let proximity_share = if total_weight > 0.0 { proximity / total_weight } else { 0.0 };
+      let order_share = if plan.query_adjacent > 0 { in_order as f64 / plan.query_adjacent as f64 } else { 0.0 };
 
-   Ok(request.phrase.weight * (((1.0 - request.phrase.in_order_share) * proximity_share) + (request.phrase.in_order_share * order_share)))
+      request.phrase.weight * (((1.0 - request.phrase.in_order_share) * proximity_share) + (request.phrase.in_order_share * order_share))
+   }
+
+   /// A candidate's phrase bonus (adjacent mode): (phraseWeight x matchedPairs) /
+   /// totalPairs, where a pair matches when, in any searched positions-enabled field, the
+   /// first word is followed immediately by the second within one value or one child.
+   fn get_phrase_bonus(&self, candidate: &PhraseCandidate, plan: &WindowPlan<'_>, request: &NormalizedRequest) -> f64 {
+      let units = self.list_word_units(candidate, plan);
+      let matched = plan
+         .pair_fields
+         .iter()
+         .filter(|fields| {
+            fields.iter().any(|field| match (units[field.first], units[field.second]) {
+               (Some(first), Some(second)) => has_adjacent_positions(first, second),
+               _ => false,
+            })
+         })
+         .count();
+
+      (request.phrase.weight * matched as f64) / plan.pair_fields.len() as f64
+   }
 }
 
-/// Read, in as few requests as possible, every posting block and position group a
-/// window's phrase bonuses will read, so the per-candidate reads all hit the cache.
-pub async fn prefetch_phrase_positions(
+/// A segment and its window candidates, each with its index in the window.
+type SegmentMembers<'a> = (&'a Arc<SegmentState>, Vec<(usize, &'a PhraseCandidate)>);
+
+/// Compute the phrase bonus of every candidate in a window (docs/ranking.md#phrase-rescore),
+/// in candidate order. Each segment's terms are looked up once, and each posting block
+/// and position group the window needs is read once, however many candidates share it.
+pub async fn list_phrase_bonuses(
    candidates: &[PhraseCandidate],
    pairs: &[PhrasePair],
    schema: &IndexSchema,
    request: &NormalizedRequest,
-) -> Result<()> {
-   let wanted = list_phrase_reads(candidates, pairs, schema, request).await?;
+) -> Result<Vec<f64>> {
+   let plan = plan_window(pairs, schema, request);
+   let mut by_segment: Vec<SegmentMembers> = Vec::new();
 
-   let reads = wanted.iter().flat_map(|(segment, lists)| {
-      let blocked = lists.iter().filter(|list| list.entry.document_frequency as usize > POSTINGS_PER_BLOCK);
-
-      blocked.map(move |WantedList { entry, ranges }| async move {
-         let head = segment.reader.read_list_head(entry).await?;
-
-         let mut blocks = BTreeSet::new();
-
-         for range in ranges {
-            blocks.extend(list_blocks_in_range(&head, range.start, range.end));
-         }
-
-         let sorted: Vec<usize> = blocks.into_iter().collect();
-
-         try_join(
-            segment.reader.read_blocks(entry, &head, &sorted, PREFETCH_GAP_BYTES),
-            segment.reader.prefetch_position_groups(entry, &head, &sorted, PREFETCH_GAP_BYTES),
-         )
-         .await?;
-
-         Ok::<_, QuarryError>(())
-      })
-   });
-
-   try_join_all(reads).await?;
-   Ok(())
-}
-
-/// Read a term's positions for the units (a document, or a document's children) in an
-/// ordinal range, fetching only the posting blocks and position groups that can hold them.
-async fn read_positions_in_range(segment: &SegmentState, entry: &DictionaryEntry, start: u32, end: u32) -> Result<PositionsByUnit> {
-   let reader = &segment.reader;
-
-   let mut result = PositionsByUnit::new();
-
-   if entry.document_frequency as usize <= POSTINGS_PER_BLOCK {
-      let postings = reader.read_posting_list(entry).await?;
-      let groups = reader.read_position_group(entry, 0, entry.position_length as u64, postings.len()).await?;
-
-      for (index, &ordinal) in postings.ordinals().iter().enumerate() {
-         if start <= ordinal && ordinal < end {
-            result.insert(ordinal, UnitPositions { group: groups.clone(), index });
-         }
+   for (index, candidate) in candidates.iter().enumerate() {
+      match by_segment.iter_mut().find(|(segment, _)| Arc::ptr_eq(segment, &candidate.segment)) {
+         Some((_, members)) => members.push((index, candidate)),
+         None => by_segment.push((&candidate.segment, vec![(index, candidate)])),
       }
-
-      return Ok(result);
    }
 
-   let head = reader.read_list_head(entry).await?;
-   let blocks = list_blocks_in_range(&head, start, end);
-   let head = &head;
+   let plan = &plan;
+   let scored = try_join_all(by_segment.iter().map(|(segment, members)| async move {
+      let member_candidates: Vec<&PhraseCandidate> = members.iter().map(|(_, candidate)| *candidate).collect();
+      let words = read_segment_words(segment, plan, &member_candidates).await?;
+      let scorer = SegmentScorer::new(segment, plan, words, request.phrase.mode);
+      let bonuses: Vec<(usize, f64)> = members
+         .iter()
+         .map(|&(index, candidate)| {
+            let bonus = match request.phrase.mode {
+               PhraseMode::Proximity => scorer.get_proximity_bonus(candidate, plan, pairs, request),
+               PhraseMode::Adjacent => scorer.get_phrase_bonus(candidate, plan, request),
+            };
 
-   let reads = try_join_all(blocks.into_iter().map(|block_index| async move {
-      let skip = &head.skips[block_index];
-      let group_end = match head.skips.get(block_index + 1) {
-         Some(next) => next.position_group_offset as u64,
-         None => entry.position_length as u64,
-      };
+            (index, bonus)
+         })
+         .collect();
 
-      try_join(
-         reader.read_block(entry, head, block_index),
-         reader.read_position_group(entry, skip.position_group_offset as u64, group_end, skip.count as usize),
-      )
-      .await
+      Ok::<_, QuarryError>(bonuses)
    }))
    .await?;
 
-   for (block, groups) in reads {
-      for (index, &ordinal) in block.ordinals().iter().enumerate() {
-         if start <= ordinal && ordinal < end {
-            result.insert(ordinal, UnitPositions { group: groups.clone(), index });
-         }
-      }
+   let mut bonuses = vec![0.0; candidates.len()];
+
+   for (index, bonus) in scored.into_iter().flatten() {
+      bonuses[index] = bonus;
    }
 
-   Ok(result)
-}
-
-fn has_adjacent_positions(first: &PositionsByUnit, second: &PositionsByUnit) -> bool {
-   first.iter().any(|(unit, positions)| {
-      let Some(following) = second.get(unit) else {
-         return false;
-      };
-
-      // Positions within a unit ascend, so membership is a binary search.
-      let following = following.as_slice();
-
-      positions.as_slice().iter().any(|&position| following.binary_search(&(position + 1)).is_ok())
-   })
-}
-
-/// List the dictionary entries of a word's alternatives that the field holds.
-async fn list_word_entries(segment: &SegmentState, field_variant: &str, tokens: &[String]) -> Result<Vec<DictionaryEntry>> {
-   let entries = try_join_all(tokens.iter().map(|token| segment.reader.find_term(get_term_key(field_variant, token, 0)))).await?;
-
-   Ok(entries.into_iter().flatten().collect())
-}
-
-/// List where any of a word's alternatives occurs in a field variant, in the units of a
-/// range, unsorted.
-pub(crate) async fn list_word_positions(
-   segment: &SegmentState,
-   field_variant: &str,
-   tokens: &[String],
-   range: OrdinalRange,
-) -> Result<Vec<u32>> {
-   let entries = list_word_entries(segment, field_variant, tokens).await?;
-   let positions = read_word_positions(segment, &entries, range).await?;
-
-   Ok(positions.values().flat_map(|unit| unit.as_slice().iter().copied()).collect())
-}
-
-/// Read a word's positions in a unit range, across its alternatives.
-async fn read_word_positions(segment: &SegmentState, entries: &[DictionaryEntry], range: OrdinalRange) -> Result<PositionsByUnit> {
-   let mut reads = try_join_all(entries.iter().map(|entry| read_positions_in_range(segment, entry, range.start, range.end))).await?;
-
-   if reads.len() == 1 {
-      return Ok(reads.remove(0));
-   }
-
-   Ok(merge_positions(&reads.iter().collect::<Vec<_>>()))
-}
-
-/// Compute a candidate's phrase bonus: (phraseWeight x matchedPairs) / totalPairs, where a
-/// pair matches when, in any searched positions-enabled field, the first word is
-/// followed immediately by the second within one value or one child
-/// (docs/ranking.md#phrase-rescore).
-pub async fn get_phrase_bonus(
-   candidate: &PhraseCandidate,
-   pairs: &[PhrasePair],
-   schema: &IndexSchema,
-   request: &NormalizedRequest,
-) -> Result<f64> {
-   let segment = &candidate.segment;
-
-   let matches = try_join_all(pairs.iter().map(|pair| async move {
-      for name in &request.fields {
-         let Some(field) = get_positioned_field(schema, name, &pair.variant) else {
-            continue;
-         };
-
-         let field_variant = format!("{}.{}", name, pair.variant);
-         let range = get_candidate_range(candidate, field.unit == Unit::Child);
-
-         let (first_entries, second_entries) =
-            try_join(list_word_entries(segment, &field_variant, &pair.first), list_word_entries(segment, &field_variant, &pair.second))
-               .await?;
-
-         if first_entries.is_empty() || second_entries.is_empty() || range.start == range.end {
-            continue;
-         }
-
-         let (first, second) =
-            try_join(read_word_positions(segment, &first_entries, range), read_word_positions(segment, &second_entries, range)).await?;
-
-         if has_adjacent_positions(&first, &second) {
-            return Ok::<_, QuarryError>(true);
-         }
-      }
-
-      Ok(false)
-   }))
-   .await?;
-
-   let matched = matches.iter().filter(|is_match| **is_match).count();
-
-   Ok((request.phrase.weight * matched as f64) / pairs.len() as f64)
+   Ok(bonuses)
 }
 
 #[cfg(test)]
@@ -718,12 +746,25 @@ mod tests {
    #[test]
    fn merged_positions_are_sorted_and_list_a_shared_position_once() {
       let unit = |positions: Vec<u32>| UnitPositions { group: Arc::new(vec![positions]), index: 0 };
-      let first: PositionsByUnit = BTreeMap::from([(1, unit(vec![2, 5])), (4, unit(vec![0]))]);
-      let second: PositionsByUnit = BTreeMap::from([(1, unit(vec![2, 3]))]);
-      let merged = merge_positions(&[&first, &second]);
+      let first: UnitList = vec![(1, unit(vec![2, 5])), (4, unit(vec![0]))];
+      let second: UnitList = vec![(1, unit(vec![2, 3]))];
+      let merged = merge_units(&[&first, &second]);
+      let listed: Vec<(u32, &[u32])> = merged.iter().map(|(unit, positions)| (*unit, positions.as_slice())).collect();
 
-      assert_eq!(merged[&1].as_slice(), [2, 3, 5]);
-      assert_eq!(merged[&4].as_slice(), [0]);
+      assert_eq!(listed, [(1, &[2, 3, 5][..]), (4, &[0][..])]);
+   }
+
+   #[test]
+   fn units_in_ranges_keep_only_the_window_units() {
+      let group = Arc::new(vec![vec![0], vec![1], vec![2], vec![3], vec![4]]);
+      let ranges = [OrdinalRange { start: 2, end: 4 }, OrdinalRange { start: 9, end: 10 }];
+      let mut units = UnitList::new();
+
+      list_units_in_ranges(&[1, 2, 3, 9, 12], &group, &ranges, &mut units);
+
+      let listed: Vec<(u32, &[u32])> = units.iter().map(|(unit, positions)| (*unit, positions.as_slice())).collect();
+
+      assert_eq!(listed, [(2, &[1][..]), (3, &[2][..]), (9, &[3][..])]);
    }
 
    #[test]

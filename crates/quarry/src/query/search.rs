@@ -28,13 +28,9 @@ use crate::query::highlight::{list_highlights, Highlight};
 use crate::query::keyword_match::{list_keyword_hits, KeywordHit};
 use crate::query::lexical::{plan_terms, plan_typed_terms, LexicalScore, PlannedTerm};
 use crate::query::maxscore::{retrieve_lexical, LexicalContext};
-use crate::query::phrase::{
-   get_phrase_bonus, get_proximity_bonus, join_synonym_tokens, list_phrase_pairs, list_phrase_tokens, prefetch_phrase_positions,
-   PhraseCandidate,
-};
+use crate::query::phrase::{join_synonym_tokens, list_phrase_bonuses, list_phrase_pairs, list_phrase_tokens, PhraseCandidate};
 use crate::query::request::{
-   to_exact_request, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, PhraseMode, QueryVector, SimilarityVector, SortKey,
-   UnknownWord,
+   to_exact_request, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, QueryVector, SimilarityVector, SortKey, UnknownWord,
 };
 use crate::query::segment_reader::{load_tombstones, CachedObject, SegmentReader, TieredStore};
 use crate::query::segment_state::SegmentState;
@@ -716,18 +712,7 @@ async fn apply_phrase(
       .map(|hit| PhraseCandidate { segment: segments[hit.segment_index].clone(), ordinal: hit.ordinal, child_index: hit.best_child_index })
       .collect();
 
-   prefetch_phrase_positions(&phrase_candidates, &pairs, &view.schema, request).await?;
-
-   let schema = &view.schema;
-   let pairs = &pairs;
-
-   let bonuses = try_join_all(phrase_candidates.iter().map(|candidate| async move {
-      match request.phrase.mode {
-         PhraseMode::Proximity => get_proximity_bonus(candidate, pairs, schema, request).await,
-         PhraseMode::Adjacent => get_phrase_bonus(candidate, pairs, schema, request).await,
-      }
-   }))
-   .await?;
+   let bonuses = list_phrase_bonuses(&phrase_candidates, &pairs, &view.schema, request).await?;
 
    for (candidate, bonus) in ordered[..window].iter_mut().zip(bonuses) {
       candidate.score += bonus;

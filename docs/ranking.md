@@ -915,14 +915,17 @@ the skip table the posting blocks that can hold the candidate (the whole list fo
 unblocked one) and fetches their position groups in round 3. For a document-unit field
 that is the one block whose ordinal range contains the document's ordinal. For a
 child-unit field it is the block that holds the best child's ordinal, or, for a document
-with no best child, every block whose ordinal range intersects the document's child
-range, firstChild[*d*] to firstChild[*d* + 1] − 1, because the document's children can
-span several blocks. A group lists positions for every posting in the block in posting
-order, so locating the candidate's entries needs that block's postings; if round 1 or 2
-did not fetch the block, round 3 fetches it with the group, since the skip table gives
-both offsets. The engine gathers those blocks for the whole window first, then reads each
-list's blocks and groups in as few ranged reads as their offsets allow, so round 3 costs a
-few reads per term rather than one per candidate.
+with no best child, every block whose ordinal range intersects the document's child range,
+firstChild[*d*] to firstChild[*d* + 1] − 1, because the document's children can span
+several blocks. A group lists positions for every posting in the block in posting order,
+so locating the candidate's entries needs that block's postings; if round 1 or 2 did not
+fetch the block, round 3 fetches it with the group, since the skip table gives both
+offsets. The engine works per segment, not per candidate. It looks up each query term once
+in each segment, gathers the blocks that every candidate of that segment needs, and reads
+each list's blocks and groups once, in as few ranged reads as their offsets allow. It then
+scores every candidate from that one read. So round 3 costs a few reads per term rather
+than one per candidate, and its compute grows with the positions the window holds rather
+than with the number of candidates times the number of terms.
 
 ## Recency
 
