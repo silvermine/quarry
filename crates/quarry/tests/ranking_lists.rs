@@ -356,6 +356,8 @@ async fn a_schema_rejects_bad_ranking_defaults() {
    for (path, value) in [
       ("depth", json!(0)),
       ("vectorDepth", json!(0)),
+      ("vectorOversample", json!(0.5)),
+      ("vectorRowsPerDocument", json!(0)),
       ("phraseMaxGap", json!(0.0)),
       ("phraseInOrderShare", json!(2.0)),
       ("lexicalWeight", json!(-1.0)),
@@ -389,6 +391,35 @@ async fn a_vector_list_keeps_only_its_own_depth() {
    assert_eq!(search(json!(1)).await.unwrap().candidates, 1);
    assert!(search(json!(0)).await.is_err());
    assert!(search(json!(4)).await.is_err());
+}
+
+fn get_chunk_schema() -> Value {
+   json!({ "fields": { "chunkVector": { "kind": "vector", "unit": "child", "dims": DIMS } } })
+}
+
+fn make_chunk(key: &str, axes: &[usize]) -> Value {
+   json!({ "key": key, "vectors": { "chunkVector": encode(&get_axis_vector(axes)) } })
+}
+
+#[tokio::test]
+async fn one_document_cannot_fill_the_vector_oversample() {
+   let documents = [
+      json!({ "id": "many", "children": [ make_chunk("p0", &[0]), make_chunk("p1", &[0]), make_chunk("p2", &[0]) ] }),
+      json!({ "id": "one", "children": [ make_chunk("p0", &[0, 1]) ] }),
+   ];
+   let engine = build_engine_with(get_chunk_schema(), &documents).await;
+   let search = |rows_per_document: usize| {
+      let vector = json!({ "field": "chunkVector", "f32": encode(&get_axis_vector(&[0])) });
+      let body = json!({ "index": "test", "vector": vector, "k": 1, "depth": 2, "vectorOversample": 1, "vectorRowsPerDocument": rows_per_document });
+
+      engine.search(serde_json::from_value(body).unwrap())
+   };
+
+   // The oversample is 2 rows. Unlimited, both go to "many"; limited to one row each,
+   // "one" gets the second.
+   assert_eq!(search(3).await.unwrap().candidates, 1);
+   assert_eq!(search(1).await.unwrap().candidates, 2);
+   assert!(search(0).await.is_err());
 }
 
 #[tokio::test]

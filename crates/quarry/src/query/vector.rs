@@ -13,12 +13,12 @@ use crate::query::segment_state::SegmentState;
 // Every request costs a worker processor time, and every byte shares its one network
 // link, so each read merges across the gap that balances the two for what it reads
 // (docs/query.md#the-cold-path).
-const OVERSAMPLE_FACTOR: f64 = 8.0;
 const PROBE_FACTOR: f64 = 6.0;
 const RESCORE_GAP_BYTES: usize = 32768;
 const PROBE_GAP_BYTES: usize = 65536;
 const ROW_MAP_GAP_BYTES: usize = 8192;
 const ROW_OWNER_BYTES: usize = 8;
+const INELIGIBLE: u16 = u16::MAX;
 
 /// A document's vector score, with its best child.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,11 +55,12 @@ struct RowSelection<'a> {
    signature: &'a [u8],
    width: usize,
    limit: usize,
+   rows_per_document: usize,
 }
 
 /// Pick the `limit` eligible rows nearest the query signature by Hamming distance, ties to
-/// the lower row. Distances are small integers, so a histogram finds the cutoff distance
-/// in one pass and a second pass collects rows in ascending row order, with no sort.
+/// the lower row, keeping at most `rows_per_document` rows of any one document, so a few
+/// documents with many near rows cannot fill the selection by themselves.
 ///
 /// Each probed range's owners are read straight from its row map bytes, which gives the
 /// same owners as laying them out at their row numbers without a buffer the size of the
@@ -67,9 +68,9 @@ struct RowSelection<'a> {
 ///
 /// Returns the selected rows, ascending.
 fn select_nearest_rows(selection: &RowSelection<'_>, mut is_eligible: impl FnMut(u32) -> bool) -> Vec<SelectedRow> {
-   let RowSelection { ranges, scanned, owners, signature, width, limit } = *selection;
+   let RowSelection { ranges, scanned, owners, signature, width, limit, rows_per_document } = *selection;
    let total: usize = ranges.iter().map(|range| range.count).sum();
-   let mut histogram = vec![0u32; (width * 8) + 1];
+   let mut histogram = vec![0usize; (width * 8) + 1];
    let mut distances: Vec<u16> = Vec::with_capacity(total);
 
    for (index, range) in ranges.iter().enumerate() {
@@ -78,7 +79,7 @@ fn select_nearest_rows(selection: &RowSelection<'_>, mut is_eligible: impl FnMut
 
       for (i, row) in rows.chunks_exact(width).enumerate() {
          if !is_eligible(u32_at(range_owners, i * ROW_OWNER_BYTES)) {
-            distances.push(0xffff);
+            distances.push(INELIGIBLE);
             continue;
          }
 
@@ -89,44 +90,121 @@ fn select_nearest_rows(selection: &RowSelection<'_>, mut is_eligible: impl FnMut
       }
    }
 
+   let range_starts: Vec<usize> = ranges.iter().scan(0, |start, range| Some(std::mem::replace(start, *start + range.count))).collect();
+   let owner_at = |position: usize| -> (usize, usize) {
+      let index = range_starts.partition_point(|&start| start <= position) - 1;
+
+      (index, (position - range_starts[index]) * ROW_OWNER_BYTES)
+   };
+   let document_at = |position: usize| {
+      let (index, at) = owner_at(position);
+
+      u32_at(owners[index], at)
+   };
+   let mut positions = list_nearest_positions(&distances, &histogram, limit);
+
+   if is_over_limit(&positions, rows_per_document, document_at) {
+      positions = list_nearest_positions_per_document(&distances, &histogram, limit, rows_per_document, document_at);
+   }
+
+   positions
+      .into_iter()
+      .map(|position| {
+         let (index, at) = owner_at(position);
+
+         SelectedRow {
+            row: ranges[index].start + (at / ROW_OWNER_BYTES),
+            document: u32_at(owners[index], at),
+            child: u32_at(owners[index], at + 4),
+         }
+      })
+      .collect()
+}
+
+/// The positions of the `limit` nearest eligible rows, ties to the lower position, in
+/// ascending order. Distances are small integers, so the histogram finds the cutoff
+/// distance and one pass collects the rows, with no sort.
+fn list_nearest_positions(distances: &[u16], histogram: &[usize], limit: usize) -> Vec<usize> {
    let mut cutoff = 0usize;
    let mut below = 0usize;
 
-   while cutoff < histogram.len() && below + (histogram[cutoff] as usize) < limit {
-      below += histogram[cutoff] as usize;
+   while cutoff < histogram.len() && below + histogram[cutoff] < limit {
+      below += histogram[cutoff];
       cutoff += 1;
    }
 
-   let mut selected: Vec<SelectedRow> = Vec::with_capacity(limit);
+   let mut positions: Vec<usize> = Vec::with_capacity(limit);
    let mut at_cutoff = limit - below;
-   let mut position = 0usize;
 
-   for (index, range) in ranges.iter().enumerate() {
-      let range_owners = owners[index];
+   for (position, &distance) in distances.iter().enumerate() {
+      let distance = distance as usize;
+      let is_taken = distance < cutoff || (distance == cutoff && at_cutoff > 0);
 
-      for i in 0..range.count {
-         let distance = distances[position] as usize;
-
-         position += 1;
-
-         let take = if distance < cutoff {
-            true
-         } else if distance == cutoff && at_cutoff > 0 {
+      if is_taken {
+         if distance == cutoff {
             at_cutoff -= 1;
-            true
-         } else {
-            false
-         };
-
-         if take {
-            let at = i * ROW_OWNER_BYTES;
-
-            selected.push(SelectedRow { row: range.start + i, document: u32_at(range_owners, at), child: u32_at(range_owners, at + 4) });
          }
+
+         positions.push(position);
       }
    }
 
-   selected
+   positions
+}
+
+fn is_over_limit(positions: &[usize], rows_per_document: usize, document_at: impl Fn(usize) -> u32) -> bool {
+   if positions.len() <= rows_per_document {
+      return false;
+   }
+
+   let mut counts: HashMap<u32, usize> = HashMap::with_capacity(positions.len());
+
+   positions.iter().any(|&position| {
+      let count = counts.entry(document_at(position)).or_insert(0);
+
+      *count += 1;
+      *count > rows_per_document
+   })
+}
+
+/// As `list_nearest_positions`, but skipping each row past its document's first
+/// `rows_per_document`. Rows are visited by distance, then position, through a counting
+/// sort, so this runs only when the limit changes the result.
+fn list_nearest_positions_per_document(
+   distances: &[u16],
+   histogram: &[usize],
+   limit: usize,
+   rows_per_document: usize,
+   document_at: impl Fn(usize) -> u32,
+) -> Vec<usize> {
+   let mut starts: Vec<usize> = histogram.iter().scan(0, |start, &count| Some(std::mem::replace(start, *start + count))).collect();
+   let mut by_distance = vec![0usize; histogram.iter().sum()];
+
+   for (position, &distance) in distances.iter().enumerate() {
+      if distance != INELIGIBLE {
+         by_distance[starts[distance as usize]] = position;
+         starts[distance as usize] += 1;
+      }
+   }
+
+   let mut counts: HashMap<u32, usize> = HashMap::with_capacity(limit);
+   let mut positions: Vec<usize> = Vec::with_capacity(limit);
+
+   for position in by_distance {
+      if positions.len() == limit {
+         break;
+      }
+
+      let count = counts.entry(document_at(position)).or_insert(0);
+
+      if *count < rows_per_document {
+         *count += 1;
+         positions.push(position);
+      }
+   }
+
+   positions.sort_unstable();
+   positions
 }
 
 fn rank_partitions(signature: &[u8], centroids: &[u8], offsets: &[u32], width: usize) -> Vec<usize> {
@@ -183,9 +261,9 @@ async fn choose_probe_ranges(
 /// many rows to probe. The epoch's budgets are shared by its segments in proportion to
 /// their rows, so a query's work stays that of one segment however many segments a base
 /// is split into.
-fn get_budgets(rows: f64, depth: f64, vector_scan_target: f64, epoch_rows: f64) -> (usize, usize) {
+fn get_budgets(rows: f64, depth: f64, factor: f64, vector_scan_target: f64, epoch_rows: f64) -> (usize, usize) {
    let share = if epoch_rows > 0.0 { rows / epoch_rows } else { 1.0 };
-   let oversample = rows.min(depth.max((OVERSAMPLE_FACTOR * depth * share).ceil()));
+   let oversample = rows.min(depth.max((factor * depth * share).ceil()));
    let target = (PROBE_FACTOR * oversample).max((vector_scan_target * share).ceil());
 
    (oversample as usize, target as usize)
@@ -254,8 +332,13 @@ pub async fn search_segment_vectors(
    let width = record.dims as usize / 8;
    let i8_dims = record.i8_dims as usize;
    let signature = get_signature(&query.values);
-   let (oversample, target) =
-      get_budgets(record.rows as f64, request.vector_depth as f64, request.vector_scan_target as f64, epoch_rows as f64);
+   let (oversample, target) = get_budgets(
+      record.rows as f64,
+      request.vector_depth as f64,
+      request.vector_oversample,
+      request.vector_scan_target as f64,
+      epoch_rows as f64,
+   );
 
    let ranges = choose_probe_ranges(segment, record, &signature, target).await?;
 
@@ -268,7 +351,15 @@ pub async fn search_segment_vectors(
 
    let scanned: Vec<&[u8]> = scanned.iter().map(|bytes| &bytes[..]).collect();
    let owners: Vec<&[u8]> = owner_bytes.iter().map(|bytes| &bytes[..]).collect();
-   let selection = RowSelection { ranges: &ranges, scanned: &scanned, owners: &owners, signature: &signature, width, limit: oversample };
+   let selection = RowSelection {
+      ranges: &ranges,
+      scanned: &scanned,
+      owners: &owners,
+      signature: &signature,
+      width,
+      limit: oversample,
+      rows_per_document: request.vector_rows_per_document,
+   };
    let selected = select_nearest_rows(&selection, |ordinal| segment.is_eligible(ordinal));
 
    let int8_query = quantize_int8(&query.values, i8_dims);
@@ -284,30 +375,78 @@ mod tests {
    use super::*;
    use crate::formats::header::HEADER_SIZE;
    use crate::formats::vectors::parse_partition_directory;
+   use crate::schema::index_schema::QueryDefaults;
 
-   fn select_all(limit: usize, signatures: &[u8], owners: &[u8], width: usize, signature: &[u8]) -> Vec<usize> {
+   fn select_capped(
+      limit: usize,
+      rows_per_document: usize,
+      signatures: &[u8],
+      owners: &[u8],
+      width: usize,
+      signature: &[u8],
+   ) -> Vec<usize> {
       let count = owners.len() / ROW_OWNER_BYTES;
       let ranges = [ProbeRange { start: 0, count }];
-      let selection = RowSelection { ranges: &ranges, scanned: &[signatures], owners: &[owners], signature, width, limit };
+      let selection =
+         RowSelection { ranges: &ranges, scanned: &[signatures], owners: &[owners], signature, width, limit, rows_per_document };
 
       select_nearest_rows(&selection, |ordinal| ordinal != 1).into_iter().map(|row| row.row).collect()
+   }
+
+   fn select_all(limit: usize, signatures: &[u8], owners: &[u8], width: usize, signature: &[u8]) -> Vec<usize> {
+      select_capped(limit, usize::MAX, signatures, owners, width, signature)
+   }
+
+   fn list_owners(ordinals: &[u32]) -> Vec<u8> {
+      ordinals.iter().flat_map(|ordinal| [ordinal.to_le_bytes(), NO_CHILD.to_le_bytes()].concat()).collect()
    }
 
    #[test]
    fn selects_nearest_eligible_rows_with_ties_to_the_lower_row() {
       // Rows at distances 3, 0 (ineligible), 1, 1, 0 from an all-zero query.
       let signatures = [7u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-      let mut owners = Vec::new();
-
-      for ordinal in [0u32, 1, 2, 3, 4] {
-         owners.extend_from_slice(&ordinal.to_le_bytes());
-         owners.extend_from_slice(&NO_CHILD.to_le_bytes());
-      }
+      let owners = list_owners(&[0, 1, 2, 3, 4]);
 
       assert_eq!(select_all(2, &signatures, &owners, 4, &[0; 4]), vec![2, 4]);
       assert_eq!(select_all(3, &signatures, &owners, 4, &[0; 4]), vec![2, 3, 4]);
       assert_eq!(select_all(9, &signatures, &owners, 4, &[0; 4]), vec![0, 2, 3, 4]);
       assert_eq!(select_all(0, &signatures, &owners, 4, &[0; 4]), Vec::<usize>::new());
+   }
+
+   #[test]
+   fn keeps_at_most_the_allowed_rows_of_one_document() {
+      // Document 0 owns the four nearest rows (distances 0, 0, 1, 1); documents 2 and 3 own
+      // farther ones (distances 2 and 3).
+      let signatures = [0u8, 0, 1, 1, 3, 7];
+      let owners = list_owners(&[0, 0, 0, 0, 2, 3]);
+
+      assert_eq!(select_capped(3, usize::MAX, &signatures, &owners, 1, &[0]), vec![0, 1, 2]);
+      assert_eq!(select_capped(3, 2, &signatures, &owners, 1, &[0]), vec![0, 1, 4]);
+      assert_eq!(select_capped(3, 1, &signatures, &owners, 1, &[0]), vec![0, 4, 5]);
+      assert_eq!(select_capped(9, 1, &signatures, &owners, 1, &[0]), vec![0, 4, 5]);
+   }
+
+   #[test]
+   fn both_selection_paths_agree_when_the_limit_does_not_bind() {
+      let mut seed = 7u64;
+      let mut next = || {
+         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+         (seed >> 33) as usize
+      };
+
+      for _ in 0..50 {
+         let distances: Vec<u16> = (0..500).map(|_| if next() % 9 == 0 { INELIGIBLE } else { (next() % 17) as u16 }).collect();
+         let mut histogram = vec![0usize; 17];
+
+         distances.iter().filter(|&&distance| distance != INELIGIBLE).for_each(|&distance| histogram[distance as usize] += 1);
+
+         let limit = next() % 600;
+
+         assert_eq!(
+            list_nearest_positions(&distances, &histogram, limit),
+            list_nearest_positions_per_document(&distances, &histogram, limit, usize::MAX, |position| position as u32),
+         );
+      }
    }
 
    #[test]
@@ -374,14 +513,21 @@ mod tests {
          for (qi, result) in segment["results"].as_array().unwrap().iter().enumerate() {
             let depth = result["depth"].as_f64().unwrap();
             let signature = get_signature(&queries[qi]);
-            let (oversample, target) = get_budgets(rows as f64, depth, 48000.0, epoch_rows);
+            let (oversample, target) = get_budgets(rows as f64, depth, QueryDefaults::default().vector_oversample, 48000.0, epoch_rows);
             let ranges = get_probe_ranges(Some(&directory), rows, &signature, width, target);
             let scanned: Vec<&[u8]> =
                ranges.iter().map(|r| &binary[HEADER_SIZE + r.start * width..HEADER_SIZE + (r.start + r.count) * width]).collect();
             let owners: Vec<&[u8]> =
                ranges.iter().map(|r| &rowmap[HEADER_SIZE + r.start * 8..HEADER_SIZE + (r.start + r.count) * 8]).collect();
-            let selection =
-               RowSelection { ranges: &ranges, scanned: &scanned, owners: &owners, signature: &signature, width, limit: oversample };
+            let selection = RowSelection {
+               ranges: &ranges,
+               scanned: &scanned,
+               owners: &owners,
+               signature: &signature,
+               width,
+               limit: oversample,
+               rows_per_document: usize::MAX,
+            };
             let selected = select_nearest_rows(&selection, |ordinal| ordinal % 7 != 3);
             let int8_query = quantize_int8(&queries[qi], i8_dims);
             let scores =

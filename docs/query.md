@@ -560,6 +560,8 @@ into a vector first ([Producers](producers.md)).
 | `fusion.unknownWord` | What to do when a query word is rare: `variant`, the variant whose tokens are counted; `maxUnits`, the unit count below which a word is unknown; `lexicalWeight`, the word lists' weight then; and optionally `vectorWeight`, the `vector` list's weight then ([Ranking](ranking.md#unknown-words)) | `queryDefaults.unknownWord`, or none |
 | `fusion.belowFloor` | `drop` returns nothing when no word matched and no document reaches a similarity floor; `nearest` returns the nearest documents despite their floors ([Ranking](ranking.md#similarity-scoring)) | `queryDefaults.belowFloor`, `drop` by default |
 | `vectorScanTarget` | The minimum number of vector rows to scan, the recall and latency dial | `queryDefaults.vectorScanTarget` |
+| `vectorOversample` | How many vector rows the binary stage keeps for rescoring, as a multiple of the vector list's depth ([Ranking](ranking.md#vector-retrieval)) | `queryDefaults.vectorOversample`, 8 by default |
+| `vectorRowsPerDocument` | The most rows of one document that the binary stage keeps for rescoring ([Ranking](ranking.md#vector-retrieval)) | `queryDefaults.vectorRowsPerDocument`, 4 by default |
 | `fieldMatch` | Bonuses for documents whose whole field closely matches the query, each with `field`, `variant`, `weight`, and `minSimilarity` ([Ranking](ranking.md#field-matching)) | `queryDefaults.fieldMatch`, or none |
 | `keywordMatch` | Bonuses for documents holding an exact keyword value, each with `field`, `anyOf`, and `weight` ([Ranking](ranking.md#keyword-matching)) | None |
 | `pins` | Curated documents to place at fixed ranks: `id` and 1-based `rank` | None |
@@ -587,8 +589,9 @@ engine never clamps or ignores an out-of-range value.
    * **Ranges.** Every boost is finite and greater than 0. `fusion.rrfK`,
      `fusion.lexicalWeight`, `fusion.vectorWeight`, and `phrase.weight` are finite and at
      least 0. `phrase.window` is an integer from 1 to 10,000. `phrase.mode` is `adjacent`
-     or `proximity`. `vectorScanTarget` is an integer of at least 0. Every component of
-     the query vector is finite (not NaN or ±∞).
+     or `proximity`. `vectorScanTarget` is an integer of at least 0, `vectorOversample` is
+     at least 1, and `vectorRowsPerDocument` is an integer of at least 1. Every component
+     of the query vector is finite (not NaN or ±∞).
    * **Similarity vectors.** Each field appears at most once. A vector needs a `weight`
      and a `floor`, from the request or from its field's `similarity` in the schema.
      `weight` and `unknownWordWeight` are at least 0, and `floor` is from 0 to below 1. A
@@ -781,16 +784,16 @@ rescoring](ranking.md#phrase-rescore) reads. With `highlight`, each returned hit
 ### Depth
 
 The **depth** of a query is how many documents each retrieval list keeps. The lexical
-skipping threshold is measured at that depth, the vector oversample is up to 8 × the
-vector list's depth rows, and only the first `depth` documents of each list are fused
-([Ranking](ranking.md)). A request may set `depth`; by default it is max(100, `from` +
-`k`). The vector list keeps `depth` documents too, unless the request or the schema sets a
-smaller `vectorDepth`. Then a deep word list, for a large rescore window, runs beside a
-shallow vector list. A smaller vector depth rescores fewer vector rows, but the binary
-scan still covers at least `vectorScanTarget` rows, so a caller that wants a cheaper scan
-also lowers that. A `queryDefaults.vectorDepth` is raised to `from` + `k` and lowered to
-`depth` when the request's paging needs it. The response echoes both depths the query
-used.
+skipping threshold is measured at that depth, the vector oversample is up to
+`vectorOversample` × the vector list's depth rows, and only the first `depth` documents of
+each list are fused ([Ranking](ranking.md)). A request may set `depth`; by default it is
+max(100, `from` + `k`). The vector list keeps `depth` documents too, unless the request or
+the schema sets a smaller `vectorDepth`. Then a deep word list, for a large rescore
+window, runs beside a shallow vector list. A smaller vector depth rescores fewer vector
+rows, but the binary scan still covers at least `vectorScanTarget` rows, so a caller that
+wants a cheaper scan also lowers that. A `queryDefaults.vectorDepth` is raised to `from` +
+`k` and lowered to `depth` when the request's paging needs it. The response echoes both
+depths the query used.
 
 Results are stable across pages only for the same epoch, the same knobs, and the same
 depths. With the default, page 2 of a query is computed from the same candidate lists as
@@ -893,10 +896,11 @@ with nothing to fetch costs nothing.
 
 The request's depth sets how much rounds 1 and 2 fetch: θ is the depth-th best score, so a
 deeper query prunes fewer blocks, and the vector oversample, and with it the int8 rows
-fetched in round 2, is up to 8 × the vector list's depth rows. Skipping is decided per
-segment: a segment with more than 4,000 terms in the plan does none, so every one of its
-posting lists is read whole in round 1 and round 2 fetches none of its blocks, while the
-query's other segments still skip ([Ranking](ranking.md#rounds-1-and-2)).
+fetched in round 2, is up to `vectorOversample` × the vector list's depth rows. Skipping
+is decided per segment: a segment with more than 4,000 terms in the plan does none, so
+every one of its posting lists is read whole in round 1 and round 2 fetches none of its
+blocks, while the query's other segments still skip
+([Ranking](ranking.md#rounds-1-and-2)).
 
 The final order breaks its last ties by document ID
 ([Ranking](ranking.md#final-order-pins-and-paging)), which comes from the document store.

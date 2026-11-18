@@ -492,13 +492,14 @@ tune it without rebuilding.
 
 ```text
 share      = this segment's rows / the epoch's rows for the field
-oversample = min(rows, max(depth, ⌈8 × depth × share⌉))
+oversample = min(rows, max(depth, ⌈vectorOversample × depth × share⌉))
 rank partitions by Hamming(query signature, centroid) ascending, ties to the lower partition
 probe partitions in that order until their row counts sum to
    max(6 × oversample, ⌈vectorScanTarget × share⌉)
    (a field with no partition directory is scanned flat: every row)
 scan probed rows, skipping every row whose document (by row map) is not eligible(d);
-   keep the oversample rows nearest by Hamming distance, ties to the lower row
+   keep the oversample rows nearest by Hamming distance, ties to the lower row, and at
+   most vectorRowsPerDocument rows of any one document
 rescore those rows: dot(int8 row, int8 query) / 127²
 fold each row into the document collector by row map (max per document; best child kept)
 reads: read the probed rows' row map entries with their signatures, in the same round, never
@@ -514,6 +515,13 @@ reads: read the probed rows' row map entries with their signatures, in the same 
      visibility data fetched in round 1, which arrives with the probed signature ranges.
      The probe set still counts every row of each partition, so it depends only on the
      epoch and the request.
+   * **One document cannot fill the oversample.** The oversample counts rows, and a long
+     document can have many rows near the query. So the selection keeps at most
+     `vectorRowsPerDocument` rows (4 by default) of each document, and a row past that
+     limit leaves its place to the next nearest row. Without the limit, a few documents
+     could fill the oversample, and the vector list would hold fewer than its depth of
+     documents. The limit is more than one row because the nearest row by Hamming distance
+     is not always the document's best row after the int8 rescore.
    * **The query signature** has bit *i* set when component *i* of the query vector is ≥
      0, the same rule the builder uses. **The int8 query** is the leading `rescoreDims`
      components (the manifest stores the value as `i8Dims`), each multiplied by 127, then
@@ -521,12 +529,14 @@ reads: read the probed rows' row map entries with their signatures, in the same 
      clamped to −127…127, in that order, exactly as the builder quantizes rows
      ([int8 rescore matrix](formats/vectors.md#int8-rescore-matrix-bsvq)). A query vector
      with a non-finite component (NaN or ±∞) is rejected.
-   * **The default scan target** is 48,000 rows (`queryDefaults.vectorScanTarget`). For
-     arithmetic: at the default depth of 100, the oversample is 800 rows and 6 × 800 =
-     4,800, so the scan target governs; at a depth of 1,000, the oversample is
-     8,000 rows and 6 × 8,000 = 48,000, equal to the default target. Scanning 48,000
-     signatures of a 1,024-dimension field reads 48,000 × 128 = 6,144,000 bytes, and
-     rescoring 800 rows of 256 int8 dimensions reads 204,800 bytes.
+   * **The defaults** are a scan target of 48,000 rows (`queryDefaults.vectorScanTarget`)
+     and an oversample factor of 8 (`queryDefaults.vectorOversample`). For arithmetic: at
+     the default depth of 100, the oversample is 800 rows and 6 × 800 = 4,800, so the scan
+     target governs; at a depth of 1,000, the oversample is 8,000 rows and 6 × 8,000 =
+     48,000, equal to the default target. Scanning 48,000 signatures of a 1,024-dimension
+     field reads 48,000 × 128 = 6,144,000 bytes, and rescoring 800 rows of 256 int8
+     dimensions reads 204,800 bytes. A larger oversample factor rescores more rows and,
+     through the probe target, can scan more.
    * **Segments share the budgets.** Each segment has its own vector files, so the
      algorithm above runs once per segment, with that segment's `rows` and partitions,
      and all segments' rescored rows fold into one collector. The oversample and the scan

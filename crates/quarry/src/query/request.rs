@@ -227,6 +227,10 @@ pub struct SearchRequest {
    #[serde(default)]
    pub vector_scan_target: Option<f64>,
    #[serde(default)]
+   pub vector_oversample: Option<f64>,
+   #[serde(default)]
+   pub vector_rows_per_document: Option<f64>,
+   #[serde(default)]
    pub field_match: Option<Vec<FieldMatch>>,
    #[serde(default)]
    pub keyword_match: Option<Vec<KeywordMatch>>,
@@ -402,6 +406,8 @@ pub struct NormalizedRequest {
    pub synonyms: SynonymOptions,
    pub fusion: FusionOptions,
    pub vector_scan_target: usize,
+   pub vector_oversample: f64,
+   pub vector_rows_per_document: usize,
    pub field_match: Vec<FieldMatch>,
    pub keyword_match: Vec<KeywordMatch>,
    pub word_rules: WordRules,
@@ -458,6 +464,8 @@ fn assert_request_values(request: &SearchRequest) -> Result<()> {
 
    optional_int("epoch", request.epoch, 1.0, unbounded)?;
    optional_int("vectorScanTarget", request.vector_scan_target, 0.0, unbounded)?;
+   check_range("vectorOversample", request.vector_oversample, 1.0, unbounded)?;
+   optional_int("vectorRowsPerDocument", request.vector_rows_per_document, 1.0, unbounded)?;
    optional_int("k", request.k, 1.0, unbounded)?;
    optional_int("from", request.from, 0.0, unbounded)?;
    optional_int("depth", request.depth, 1.0, MAX_DEPTH as f64)?;
@@ -984,6 +992,8 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       synonyms: resolve_synonyms(request, schema, match_mode),
       fusion: resolve_fusion(request, schema),
       vector_scan_target: request.vector_scan_target.map_or(defaults.vector_scan_target, |value| value as usize),
+      vector_oversample: request.vector_oversample.unwrap_or(defaults.vector_oversample),
+      vector_rows_per_document: request.vector_rows_per_document.map_or(defaults.vector_rows_per_document, |value| value as usize),
       field_match,
       keyword_match,
       word_rules,
