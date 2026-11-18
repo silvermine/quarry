@@ -577,7 +577,7 @@ engine never clamps or ignores an out-of-range value.
 
    * `k` is an integer of at least 1, `from` an integer of at least 0, and `from + k` may
      not exceed 1,000.
-   * `depth` is an integer of at least `from + k` and at most 1,000. `vectorDepth` is an
+   * `depth` is an integer of at least `from + k` and at most 10,000. `vectorDepth` is an
      integer of at least `from + k` and at most `depth`.
    * A request needs `tokens`, `vector`, `vectors`, or a combination, or a `sort`. With
      only one list, the other is empty and fusion ranks by that list alone.
@@ -586,7 +586,7 @@ engine never clamps or ignores an out-of-range value.
      `filters` must be declared `fast: true`.
    * **Ranges.** Every boost is finite and greater than 0. `fusion.rrfK`,
      `fusion.lexicalWeight`, `fusion.vectorWeight`, and `phrase.weight` are finite and at
-     least 0. `phrase.window` is an integer from 1 to 1,000. `phrase.mode` is `adjacent`
+     least 0. `phrase.window` is an integer from 1 to 10,000. `phrase.mode` is `adjacent`
      or `proximity`. `vectorScanTarget` is an integer of at least 0. Every component of
      the query vector is finite (not NaN or ±∞).
    * **Similarity vectors.** Each field appears at most once. A vector needs a `weight`

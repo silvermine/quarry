@@ -17,6 +17,14 @@ use crate::formats::lexical::term_key::{is_valid_field_name, is_valid_variant_na
 use crate::formats::permissions::MAX_ATTRIBUTES;
 use crate::schema::canonical_json::get_canonical_hash_of;
 
+/// The most documents a retrieval list keeps, and the largest phrase rescore window. A
+/// deep word list feeds a large rescore window; the window's cost grows with the
+/// positions it holds.
+pub const MAX_DEPTH: usize = 10_000;
+
+/// The most results a query reaches: `from + k`.
+pub const MAX_RESULTS: usize = 1000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum Unit {
@@ -727,8 +735,18 @@ fn check_structure(schema: &IndexSchema, problems: &mut Vec<String>) {
 
    let defaults = &schema.query_defaults;
 
-   check_range(problems, "queryDefaults.k", (1..=1000).contains(&defaults.k), "must be an integer from 1 to 1000");
-   check_range(problems, "queryDefaults.rescoreWindow", (1..=1000).contains(&defaults.rescore_window), "must be an integer from 1 to 1000");
+   check_range(
+      problems,
+      "queryDefaults.k",
+      (1..=MAX_RESULTS).contains(&defaults.k),
+      &format!("must be an integer from 1 to {MAX_RESULTS}"),
+   );
+   check_range(
+      problems,
+      "queryDefaults.rescoreWindow",
+      (1..=MAX_DEPTH).contains(&defaults.rescore_window),
+      &format!("must be an integer from 1 to {MAX_DEPTH}"),
+   );
    check_range(problems, "queryDefaults.rrfK", defaults.rrf_k >= 0.0, "must be at least 0");
    check_range(problems, "queryDefaults.vectorScanTarget", defaults.vector_scan_target > 0, "must be positive");
    check_range(problems, "queryDefaults.phraseWeight", defaults.phrase_weight >= 0.0, "must be at least 0");
@@ -739,7 +757,12 @@ fn check_structure(schema: &IndexSchema, problems: &mut Vec<String>) {
    check_range(problems, "queryDefaults.phraseMaxGap", defaults.phrase_max_gap > 0.0, "must be greater than 0");
    check_range(problems, "queryDefaults.phraseInOrderShare", (0.0..=1.0).contains(&defaults.phrase_in_order_share), "must be from 0 to 1");
    for (path, depth) in [("queryDefaults.depth", defaults.depth), ("queryDefaults.vectorDepth", defaults.vector_depth)] {
-      check_range(problems, path, depth.is_none_or(|depth| (1..=1000).contains(&depth)), "must be an integer from 1 to 1000");
+      check_range(
+         problems,
+         path,
+         depth.is_none_or(|depth| (1..=MAX_DEPTH).contains(&depth)),
+         &format!("must be an integer from 1 to {MAX_DEPTH}"),
+      );
    }
    check_range(problems, "queryDefaults.maxExpansions", defaults.max_expansions <= 64, "must be an integer from 0 to 64");
 }

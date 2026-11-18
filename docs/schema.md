@@ -221,10 +221,10 @@ validated against the same limits ([query execution](query.md#request)):
      field is a `keyword` field. Requests apply the same rule to `filters`: every filtered
      field must be `fast: true`.
    * `halfLifeDays` is finite and greater than 0, and `floor` is from 0 to 1.
-   * In `queryDefaults`, `k` is an integer from 1 to 1,000, `rescoreWindow` an integer
-     from 1 to 1,000, `depth` and `vectorDepth` integers from 1 to 1,000, `rrfK` and
-     `phraseWeight` finite and at least 0, and `vectorScanTarget` an integer of at least 1
-     (a request may still ask for 0).
+   * In `queryDefaults`, `k`, `rescoreWindow`, `depth`, and `vectorDepth` take the bounds
+     of the request values they default ([Request](query.md#request)), `rrfK` and
+     `phraseWeight` are finite and at least 0, and `vectorScanTarget` is an integer of at
+     least 1 (a request may still ask for 0).
 
 ## Which changes require a rebuild
 

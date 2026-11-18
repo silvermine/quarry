@@ -10,7 +10,7 @@ use quarry::engine::{Engine, EngineOptions};
 use quarry::producer::format::encode_vector_value as encode;
 use quarry::producer::producer::Producer;
 use quarry::query::request::SearchRequest;
-use quarry::schema::index_schema::parse_index_schema;
+use quarry::schema::index_schema::{parse_index_schema, MAX_DEPTH};
 use quarry::storage::blob_store::BlobStore;
 use quarry::testing::memory_blob_store::MemoryBlobStore;
 
@@ -389,6 +389,20 @@ async fn a_vector_list_keeps_only_its_own_depth() {
    assert_eq!(search(json!(1)).await.unwrap().candidates, 1);
    assert!(search(json!(0)).await.is_err());
    assert!(search(json!(4)).await.is_err());
+}
+
+#[tokio::test]
+async fn a_deep_window_is_allowed_up_to_the_depth_limit() {
+   let engine = build_engine(&[make_document("a", "harbor", &[], &[0], &[0])]).await;
+   let search = |depth: usize, window: usize| {
+      let body = json!({ "index": "test", "tokens": { "exact": [ "harbor" ] }, "depth": depth, "phrase": { "window": window } });
+
+      engine.search(serde_json::from_value(body).unwrap())
+   };
+
+   assert_eq!(search(MAX_DEPTH, MAX_DEPTH).await.unwrap().depth, MAX_DEPTH);
+   assert!(search(MAX_DEPTH + 1, 100).await.is_err());
+   assert!(search(100, MAX_DEPTH + 1).await.is_err());
 }
 
 #[tokio::test]

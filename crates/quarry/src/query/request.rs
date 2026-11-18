@@ -15,12 +15,12 @@ use crate::producer::format::decode_lenient_base64;
 use crate::query::sort::SortScalar;
 use crate::schema::index_schema::{
    check_field_match, check_minimum_should_match, check_unknown_word, has_text_variant, list_exact_variants, FieldDefinition, IndexSchema,
+   MAX_DEPTH, MAX_RESULTS,
 };
 pub use crate::schema::index_schema::{
    BelowFloor, CommonWords, FieldMatch, FusionMethod, MatchMode, MinimumShouldMatch, PhraseMode, SortOrder, UnknownWord,
 };
 
-const MAX_RESULTS: usize = 1000;
 const DEFAULT_MIN_DEPTH: usize = 100;
 
 /// A filter bound: a number, or for date fields an ISO 8601 date or time.
@@ -460,7 +460,7 @@ fn assert_request_values(request: &SearchRequest) -> Result<()> {
    optional_int("vectorScanTarget", request.vector_scan_target, 0.0, unbounded)?;
    optional_int("k", request.k, 1.0, unbounded)?;
    optional_int("from", request.from, 0.0, unbounded)?;
-   optional_int("depth", request.depth, 1.0, MAX_RESULTS as f64)?;
+   optional_int("depth", request.depth, 1.0, MAX_DEPTH as f64)?;
    optional_int("vectorDepth", request.vector_depth, 1.0, unbounded)?;
    check_range("commonWordsShare", request.common_words_share, 0.0, 1.0)?;
 
@@ -468,7 +468,7 @@ fn assert_request_values(request: &SearchRequest) -> Result<()> {
    let fusion = request.fusion.clone().unwrap_or_default();
    let synonyms = request.synonyms.clone().unwrap_or_default();
 
-   optional_int("phrase.window", phrase.window, 1.0, MAX_RESULTS as f64)?;
+   optional_int("phrase.window", phrase.window, 1.0, MAX_DEPTH as f64)?;
    check_range("phrase.weight", phrase.weight, 0.0, unbounded)?;
    check_range("phrase.inOrderShare", phrase.in_order_share, 0.0, 1.0)?;
 
@@ -763,7 +763,7 @@ fn resolve_paging(request: &SearchRequest, schema: &IndexSchema) -> Result<(usiz
       .max(if request.depth.is_some() { 0 } else { reach });
 
    if reach > MAX_RESULTS || depth < reach {
-      return Err(invalid("from + k may not exceed 1,000, and depth must be at least from + k"));
+      return Err(invalid(format!("from + k may not exceed {MAX_RESULTS}, and depth must be at least from + k")));
    }
 
    // A default bends to the request's paging, as a default depth does; a value the

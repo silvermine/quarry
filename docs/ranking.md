@@ -65,7 +65,7 @@ content of chosen types, and curated pins at fixed ranks.
 
 | Term | Meaning |
 | --- | --- |
-| Depth | The request's `depth`: by default max(100, `from` + `k`); at least `from` + `k` and at most 1,000 ([Request](query.md#request)). Each retrieval list keeps its best `depth` documents, except a vector list that `vectorDepth` lowers ([Query](query.md#depth)) |
+| Depth | The request's `depth`: by default max(100, `from` + `k`), within the bounds of [Request](query.md#request). Each retrieval list keeps its best `depth` documents, except a vector list that `vectorDepth` lowers ([Query](query.md#depth)) |
 | Unit | What a field indexes: a document (document-unit field) or a child (child-unit field), per the schema's `unit` |
 | Term | One posting list being read: one (segment, field variant, token). The same token in two segments is two terms, because each segment has its own dictionary, postings, and `impactScale` |
 | Weight | For field variant `f.v`: `boosts[f.v]` if the request gives one, otherwise the schema's weight for that variant |
@@ -523,7 +523,7 @@ reads: read the probed rows' row map entries with their signatures, in the same 
      with a non-finite component (NaN or ±∞) is rejected.
    * **The default scan target** is 48,000 rows (`queryDefaults.vectorScanTarget`). For
      arithmetic: at the default depth of 100, the oversample is 800 rows and 6 × 800 =
-     4,800, so the scan target governs; at the maximum depth of 1,000, the oversample is
+     4,800, so the scan target governs; at a depth of 1,000, the oversample is
      8,000 rows and 6 × 8,000 = 48,000, equal to the default target. Scanning 48,000
      signatures of a 1,024-dimension field reads 48,000 × 128 = 6,144,000 bytes, and
      rescoring 800 rows of 256 int8 dimensions reads 204,800 bytes.
@@ -832,11 +832,11 @@ phrase          for each d in the top `window` by fused score (only these can ga
 ```
 
    * The window defaults to `queryDefaults.rescoreWindow` (100) and the weight to
-     `queryDefaults.phraseWeight` (0.032). A window is from 1 to 1,000, and a weight is
-     never negative. The weight is the largest bonus either mode can add. The default
-     weight is about twice one first-place rank's fused value (1/61), enough for a
-     document that holds the query's words together to pass several that merely contain
-     them. Deployments tune it against judged relevance data.
+     `queryDefaults.phraseWeight` (0.032). Both are bounded as [Request](query.md#request)
+     says. The weight is the largest bonus either mode can add. The default weight is
+     about twice one first-place rank's fused value (1/61), enough for a document that
+     holds the query's words together to pass several that merely contain them.
+     Deployments tune it against judged relevance data.
    * Only the request's searched fields count: a field outside `fields` never earns a
      phrase bonus, even when it has positions.
    * Phrase rescore runs only when `phrase.enabled` is true and the mode yields at least
@@ -1060,7 +1060,7 @@ the same `f64` arithmetic and the same `pow` as the engine under test.
       most vector rows near the query, ineligible.
    3. **Generate random requests**: token counts from 1 to many, repeated tokens, filters,
       claims, pins (including equal ranks), `from` and `k` across the full range up to
-      `from + k` = 1,000, `depth` from `from + k` to 1,000 as well as omitted, both
+      `from + k` = 1,000, `depth` across its whole range as well as omitted, both
       phrase modes, and with and without a vector.
    4. **Compare.** For every request, the engine's lexical list must equal the reference's
       exactly: document IDs, order, scores bit for bit (given the fixed summation order
