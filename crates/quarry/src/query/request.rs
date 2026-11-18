@@ -244,6 +244,8 @@ pub struct SearchRequest {
    pub from: Option<f64>,
    #[serde(default)]
    pub depth: Option<f64>,
+   #[serde(default)]
+   pub vector_depth: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -407,6 +409,10 @@ pub struct NormalizedRequest {
    pub k: usize,
    pub from: usize,
    pub depth: usize,
+
+   /// How many documents the vector list keeps: at most `depth`, so a deep word list can
+   /// run beside a shallow vector list.
+   pub vector_depth: usize,
 }
 
 fn invalid(message: impl Into<String>) -> QuarryError {
@@ -455,6 +461,7 @@ fn assert_request_values(request: &SearchRequest) -> Result<()> {
    optional_int("k", request.k, 1.0, unbounded)?;
    optional_int("from", request.from, 0.0, unbounded)?;
    optional_int("depth", request.depth, 1.0, MAX_RESULTS as f64)?;
+   optional_int("vectorDepth", request.vector_depth, 1.0, unbounded)?;
    check_range("commonWordsShare", request.common_words_share, 0.0, 1.0)?;
 
    let phrase = request.phrase.clone().unwrap_or_default();
@@ -744,7 +751,7 @@ fn resolve_similarity_vectors(request: &SearchRequest, schema: &IndexSchema) -> 
       .collect()
 }
 
-fn resolve_paging(request: &SearchRequest, schema: &IndexSchema) -> Result<(usize, usize, usize)> {
+fn resolve_paging(request: &SearchRequest, schema: &IndexSchema) -> Result<(usize, usize, usize, usize)> {
    let k = request.k.map_or(schema.query_defaults.k, |value| value as usize);
    let from = request.from.map_or(0, |value| value as usize);
    let reach = from.saturating_add(k);
@@ -759,7 +766,15 @@ fn resolve_paging(request: &SearchRequest, schema: &IndexSchema) -> Result<(usiz
       return Err(invalid("from + k may not exceed 1,000, and depth must be at least from + k"));
    }
 
-   Ok((k, from, depth))
+   // A default bends to the request's paging, as a default depth does; a value the
+   // request sends is checked instead.
+   let vector_depth = match request.vector_depth.map(|value| value as usize) {
+      Some(value) if value < reach || value > depth => return Err(invalid("vectorDepth must be at least from + k and at most depth")),
+      Some(value) => value,
+      None => schema.query_defaults.vector_depth.map_or(depth, |value| value.clamp(reach, depth)),
+   };
+
+   Ok((k, from, depth, vector_depth))
 }
 
 fn list_exact_tokens(tokens: &Tokens, schema: &IndexSchema) -> Tokens {
@@ -858,7 +873,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
    text_fields.sort();
 
    let fields = request.fields.clone().unwrap_or(text_fields);
-   let (k, from, depth) = resolve_paging(request, schema)?;
+   let (k, from, depth, vector_depth) = resolve_paging(request, schema)?;
 
    let has_vectors = request.vectors.as_ref().is_some_and(|vectors| !vectors.is_empty());
 
@@ -976,6 +991,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       k,
       from,
       depth,
+      vector_depth,
    };
 
    // Exact mode searches only the searcher's own spelling, so it ignores a vector rather

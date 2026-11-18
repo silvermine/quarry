@@ -177,7 +177,8 @@ scoring.
       filter, and visible under the exact permission predicate. It folds child entries
       into their parent documents, so the results are always distinct documents. The
       lexical and vector lists are each cut to the request's depth (by default the larger
-      of 100 and the end of the requested page) and merged with reciprocal rank fusion.
+      of 100 and the end of the requested page; the vector list can keep fewer) and
+      merged with reciprocal rank fusion.
    6. **Round three, only for queries of two or more tokens with phrase rescore on.** It
       reads position data for the top candidates in the rescore window and boosts
       documents whose query tokens appear adjacently in order or, in proximity mode, close

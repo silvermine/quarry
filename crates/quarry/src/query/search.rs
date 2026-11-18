@@ -148,6 +148,8 @@ pub struct SearchResponse {
    pub index: String,
    pub epoch: u64,
    pub depth: usize,
+   #[serde(rename = "vectorDepth")]
+   pub vector_depth: usize,
    pub hits: Vec<SearchHit>,
    pub candidates: usize,
 
@@ -369,7 +371,7 @@ async fn get_vector_list(
    let mut scores: Vec<VectorScore> = per_segment.into_iter().flatten().collect();
 
    scores.sort_by(|a, b| by_score_then_ordinal(&view.segments, a, b));
-   scores.truncate(request.depth);
+   scores.truncate(request.vector_depth);
    Ok(scores)
 }
 
@@ -1365,6 +1367,7 @@ pub async fn search_epoch(context: &SearchContext, view: &EpochView, request: No
       index: view.index.clone(),
       epoch: view.epoch,
       depth: request.depth,
+      vector_depth: request.vector_depth,
       hits: found.hits,
       candidates: found.candidates,
       below_floor: found.below_floor,

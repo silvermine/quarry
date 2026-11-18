@@ -254,7 +254,8 @@ pub async fn search_segment_vectors(
    let width = record.dims as usize / 8;
    let i8_dims = record.i8_dims as usize;
    let signature = get_signature(&query.values);
-   let (oversample, target) = get_budgets(record.rows as f64, request.depth as f64, request.vector_scan_target as f64, epoch_rows as f64);
+   let (oversample, target) =
+      get_budgets(record.rows as f64, request.vector_depth as f64, request.vector_scan_target as f64, epoch_rows as f64);
 
    let ranges = choose_probe_ranges(segment, record, &signature, target).await?;
 

@@ -65,7 +65,7 @@ content of chosen types, and curated pins at fixed ranks.
 
 | Term | Meaning |
 | --- | --- |
-| Depth | The request's `depth`: by default max(100, `from` + `k`); at least `from` + `k` and at most 1,000 ([Request](query.md#request)). Each retrieval list keeps its best `depth` documents |
+| Depth | The request's `depth`: by default max(100, `from` + `k`); at least `from` + `k` and at most 1,000 ([Request](query.md#request)). Each retrieval list keeps its best `depth` documents, except a vector list that `vectorDepth` lowers ([Query](query.md#depth)) |
 | Unit | What a field indexes: a document (document-unit field) or a child (child-unit field), per the schema's `unit` |
 | Term | One posting list being read: one (segment, field variant, token). The same token in two segments is two terms, because each segment has its own dictionary, postings, and `impactScale` |
 | Weight | For field variant `f.v`: `boosts[f.v]` if the request gives one, otherwise the schema's weight for that variant |

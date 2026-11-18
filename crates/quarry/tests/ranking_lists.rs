@@ -355,6 +355,7 @@ async fn query_defaults_and_vector_similarity_come_from_the_schema() {
 async fn a_schema_rejects_bad_ranking_defaults() {
    for (path, value) in [
       ("depth", json!(0)),
+      ("vectorDepth", json!(0)),
       ("phraseMaxGap", json!(0.0)),
       ("phraseInOrderShare", json!(2.0)),
       ("lexicalWeight", json!(-1.0)),
@@ -365,6 +366,29 @@ async fn a_schema_rejects_bad_ranking_defaults() {
       schema["queryDefaults"] = json!({ path: value });
       assert!(parse_index_schema(schema).is_err(), "{path}");
    }
+}
+
+#[tokio::test]
+async fn a_vector_list_keeps_only_its_own_depth() {
+   let engine = build_engine(&[
+      make_document("a", "harbor", &[], &[0], &[0]),
+      make_document("b", "harbor", &[], &[1], &[1]),
+      make_document("c", "harbor", &[], &[2], &[2]),
+   ])
+   .await;
+   let vector = make_similarity("titleVector", &[0, 1], 1.0, 0.0);
+   let search = |vector_depth: Value| {
+      let body = json!({ "index": "test", "vectors": [ vector ], "k": 1, "depth": 3, "vectorDepth": vector_depth });
+
+      engine.search(serde_json::from_value(body).unwrap())
+   };
+
+   let full = search(json!(3)).await.unwrap();
+
+   assert_eq!((full.candidates, full.vector_depth), (3, 3));
+   assert_eq!(search(json!(1)).await.unwrap().candidates, 1);
+   assert!(search(json!(0)).await.is_err());
+   assert!(search(json!(4)).await.is_err());
 }
 
 #[tokio::test]

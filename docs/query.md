@@ -566,6 +566,7 @@ into a vector first ([Producers](producers.md)).
 | `k` | Hits to return | `queryDefaults.k` |
 | `from` | Hits to skip, for paging | 0 |
 | `depth` | How many documents each retrieval list keeps; see [depth](#depth) | `queryDefaults.depth`, or at least `from` + `k`, or max(100, `from` + `k`) when neither is set |
+| `vectorDepth` | How many documents the vector list keeps, when it should keep fewer than `depth`; see [depth](#depth) | `queryDefaults.vectorDepth`, or `depth` |
 
 Every omitted knob takes its value from the schema's `queryDefaults`
 ([Schema](schema.md)). The stock defaults are `k` 10, `rescoreWindow` 100, `rrfK` 60,
@@ -576,7 +577,8 @@ engine never clamps or ignores an out-of-range value.
 
    * `k` is an integer of at least 1, `from` an integer of at least 0, and `from + k` may
      not exceed 1,000.
-   * `depth` is an integer of at least `from + k` and at most 1,000.
+   * `depth` is an integer of at least `from + k` and at most 1,000. `vectorDepth` is an
+     integer of at least `from + k` and at most `depth`.
    * A request needs `tokens`, `vector`, `vectors`, or a combination, or a `sort`. With
      only one list, the other is empty and fusion ranks by that list alone.
    * Every field in `fields`, `boosts`, `vector`, and `filters` must exist in the schema
@@ -779,17 +781,24 @@ rescoring](ranking.md#phrase-rescore) reads. With `highlight`, each returned hit
 ### Depth
 
 The **depth** of a query is how many documents each retrieval list keeps. The lexical
-skipping threshold is measured at that depth, the vector oversample is up to 8 × `depth`
-rows, and only the first `depth` documents of each list are fused ([Ranking](ranking.md)).
-A request may set `depth`; by default it is max(100, `from` + `k`). The response echoes
-the depth the query used.
+skipping threshold is measured at that depth, the vector oversample is up to 8 × the
+vector list's depth rows, and only the first `depth` documents of each list are fused
+([Ranking](ranking.md)). A request may set `depth`; by default it is max(100, `from` +
+`k`). The vector list keeps `depth` documents too, unless the request or the schema sets a
+smaller `vectorDepth`. Then a deep word list, for a large rescore window, runs beside a
+shallow vector list. A smaller vector depth rescores fewer vector rows, but the binary
+scan still covers at least `vectorScanTarget` rows, so a caller that wants a cheaper scan
+also lowers that. A `queryDefaults.vectorDepth` is raised to `from` + `k` and lowered to
+`depth` when the request's paging needs it. The response echoes both depths the query
+used.
 
 Results are stable across pages only for the same epoch, the same knobs, and the same
-depth. With the default, page 2 of a query is computed from the same candidate lists as
+depths. With the default, page 2 of a query is computed from the same candidate lists as
 page 1 whenever both fit within 100 results, but a page that reaches past rank 100 raises
 the default depth and can reorder earlier ranks. A caller that pages therefore sends one
 explicit `depth`, at least the `from` + `k` of the deepest page it will fetch, on every
-page, along with the pinned epoch.
+page, along with the pinned epoch, and sends one explicit `vectorDepth` too when it sets
+one.
 
 ## Response
 
@@ -820,6 +829,7 @@ The values above are illustrative.
 | --- | --- |
 | `epoch` | The epoch the query read; a caller pins it to page consistently |
 | `depth` | The depth the query used, the request's or the default; a caller keeps it constant to page consistently |
+| `vectorDepth` | The vector list's depth the query used; see [depth](#depth) |
 | `hits[].rank` | The hit's absolute 1-based rank, counting `from`: the first hit of a request with `from` 20 has rank 21 |
 | `hits[].id` | The document's ID |
 | `hits[].score` | The final score: fused, plus any phrase bonus, times any recency factor |
@@ -883,10 +893,10 @@ with nothing to fetch costs nothing.
 
 The request's depth sets how much rounds 1 and 2 fetch: θ is the depth-th best score, so a
 deeper query prunes fewer blocks, and the vector oversample, and with it the int8 rows
-fetched in round 2, is up to 8 × `depth` rows. Skipping is decided per segment: a segment
-with more than 4,000 terms in the plan does none, so every one of its posting lists is
-read whole in round 1 and round 2 fetches none of its blocks, while the query's other
-segments still skip ([Ranking](ranking.md#rounds-1-and-2)).
+fetched in round 2, is up to 8 × the vector list's depth rows. Skipping is decided per
+segment: a segment with more than 4,000 terms in the plan does none, so every one of its
+posting lists is read whole in round 1 and round 2 fetches none of its blocks, while the
+query's other segments still skip ([Ranking](ranking.md#rounds-1-and-2)).
 
 The final order breaks its last ties by document ID
 ([Ranking](ranking.md#final-order-pins-and-paging)), which comes from the document store.

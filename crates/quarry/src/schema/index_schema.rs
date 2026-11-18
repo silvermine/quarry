@@ -463,6 +463,8 @@ pub struct QueryDefaults {
    pub synonyms_enabled: bool,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub depth: Option<usize>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub vector_depth: Option<usize>,
    #[serde(default, skip_serializing_if = "is_default_below_floor")]
    pub below_floor: BelowFloor,
    #[serde(default, skip_serializing_if = "is_default_fusion_method")]
@@ -496,6 +498,7 @@ impl Default for QueryDefaults {
          phrase_in_order_share: default_phrase_in_order_share(),
          synonyms_enabled: true,
          depth: None,
+         vector_depth: None,
          below_floor: BelowFloor::default(),
          fusion_method: FusionMethod::default(),
          unknown_word: None,
@@ -735,12 +738,9 @@ fn check_structure(schema: &IndexSchema, problems: &mut Vec<String>) {
    check_range(problems, "queryDefaults.vectorWeight", defaults.vector_weight >= 0.0, "must be at least 0");
    check_range(problems, "queryDefaults.phraseMaxGap", defaults.phrase_max_gap > 0.0, "must be greater than 0");
    check_range(problems, "queryDefaults.phraseInOrderShare", (0.0..=1.0).contains(&defaults.phrase_in_order_share), "must be from 0 to 1");
-   check_range(
-      problems,
-      "queryDefaults.depth",
-      defaults.depth.is_none_or(|depth| (1..=1000).contains(&depth)),
-      "must be an integer from 1 to 1000",
-   );
+   for (path, depth) in [("queryDefaults.depth", defaults.depth), ("queryDefaults.vectorDepth", defaults.vector_depth)] {
+      check_range(problems, path, depth.is_none_or(|depth| (1..=1000).contains(&depth)), "must be an integer from 1 to 1000");
+   }
    check_range(problems, "queryDefaults.maxExpansions", defaults.max_expansions <= 64, "must be an integer from 0 to 64");
 }
 
