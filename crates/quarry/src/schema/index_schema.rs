@@ -477,6 +477,8 @@ pub struct QueryDefaults {
    pub vector_oversample: f64,
    #[serde(default = "default_vector_rows_per_document", skip_serializing_if = "is_default_vector_rows_per_document")]
    pub vector_rows_per_document: usize,
+   #[serde(default, skip_serializing_if = "is_default_vector_breadth_decay")]
+   pub vector_breadth_decay: f64,
    #[serde(default, skip_serializing_if = "is_default_below_floor")]
    pub below_floor: BelowFloor,
    #[serde(default, skip_serializing_if = "is_default_fusion_method")]
@@ -513,6 +515,7 @@ impl Default for QueryDefaults {
          vector_depth: None,
          vector_oversample: default_vector_oversample(),
          vector_rows_per_document: default_vector_rows_per_document(),
+         vector_breadth_decay: 0.0,
          below_floor: BelowFloor::default(),
          fusion_method: FusionMethod::default(),
          unknown_word: None,
@@ -757,6 +760,7 @@ fn check_structure(schema: &IndexSchema, problems: &mut Vec<String>) {
    check_range(problems, "queryDefaults.vectorScanTarget", defaults.vector_scan_target > 0, "must be positive");
    check_range(problems, "queryDefaults.vectorOversample", defaults.vector_oversample >= 1.0, "must be at least 1");
    check_range(problems, "queryDefaults.vectorRowsPerDocument", defaults.vector_rows_per_document > 0, "must be positive");
+   check_range(problems, "queryDefaults.vectorBreadthDecay", (0.0..=1.0).contains(&defaults.vector_breadth_decay), "must be from 0 to 1");
    check_range(problems, "queryDefaults.phraseWeight", defaults.phrase_weight >= 0.0, "must be at least 0");
    check_range(problems, "queryDefaults.synonymWeight", (0.0..=1.0).contains(&defaults.synonym_weight), "must be from 0 to 1");
    check_range(problems, "queryDefaults.commonWordsShare", (0.0..=1.0).contains(&defaults.common_words_share), "must be from 0 to 1");
@@ -1152,6 +1156,10 @@ fn default_vector_rows_per_document() -> usize {
 
 fn is_default_vector_rows_per_document(value: &usize) -> bool {
    *value == default_vector_rows_per_document()
+}
+
+fn is_default_vector_breadth_decay(value: &f64) -> bool {
+   *value == 0.0
 }
 
 fn default_phrase_weight() -> f64 {

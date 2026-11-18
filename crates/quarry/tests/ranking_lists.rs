@@ -358,6 +358,7 @@ async fn a_schema_rejects_bad_ranking_defaults() {
       ("vectorDepth", json!(0)),
       ("vectorOversample", json!(0.5)),
       ("vectorRowsPerDocument", json!(0)),
+      ("vectorBreadthDecay", json!(1.5)),
       ("phraseMaxGap", json!(0.0)),
       ("phraseInOrderShare", json!(2.0)),
       ("lexicalWeight", json!(-1.0)),
@@ -420,6 +421,41 @@ async fn one_document_cannot_fill_the_vector_oversample() {
    assert_eq!(search(3).await.unwrap().candidates, 1);
    assert_eq!(search(1).await.unwrap().candidates, 2);
    assert!(search(0).await.is_err());
+}
+
+#[tokio::test]
+async fn a_breadth_decay_lets_many_close_chunks_outrank_one_closer_chunk() {
+   let documents = [
+      json!({ "id": "one", "children": [ make_chunk("p0", &[0]) ] }),
+      json!({ "id": "many", "children": [ make_chunk("p0", &[0, 1]), make_chunk("p1", &[0, 2]), make_chunk("p2", &[0, 3]) ] }),
+   ];
+   let engine = build_engine_with(get_chunk_schema(), &documents).await;
+   let search = |decay: f64| {
+      let vector = json!({ "field": "chunkVector", "f32": encode(&get_axis_vector(&[0])) });
+
+      list_ids(&engine, json!({ "vector": vector, "vectorBreadthDecay": decay }))
+   };
+
+   // "one" has a chunk at similarity 1 and "many" three at about 0.71. With a decay of 0.5,
+   // "many" scores about 0.71 + 0.35 + 0.18.
+   assert_eq!(search(0.0).await, vec!["one", "many"]);
+   assert_eq!(search(0.5).await, vec!["many", "one"]);
+}
+
+#[tokio::test]
+async fn a_breadth_decay_adds_each_close_chunk_above_the_floor_in_similarity_scoring() {
+   let documents = [
+      json!({ "id": "one", "children": [ make_chunk("p0", &[0]) ] }),
+      json!({ "id": "many", "children": [ make_chunk("p0", &[0, 1]), make_chunk("p1", &[0, 2]), make_chunk("p2", &[0, 3]) ] }),
+   ];
+   let engine = build_engine_with(get_chunk_schema(), &documents).await;
+   let search =
+      |decay: f64| list_ids(&engine, json!({ "vectors": [ make_similarity("chunkVector", &[0], 1.0, 0.5) ], "vectorBreadthDecay": decay }));
+
+   // Above the floor of 0.5, "one" earns 1 and each chunk of "many" about 0.41 alone. With a
+   // decay of 0.9, "many" earns about 0.41 × (1 + 0.9 + 0.81).
+   assert_eq!(search(0.0).await, vec!["one", "many"]);
+   assert_eq!(search(0.9).await, vec!["many", "one"]);
 }
 
 #[tokio::test]

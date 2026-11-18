@@ -501,7 +501,8 @@ scan probed rows, skipping every row whose document (by row map) is not eligible
    keep the oversample rows nearest by Hamming distance, ties to the lower row, and at
    most vectorRowsPerDocument rows of any one document
 rescore those rows: dot(int8 row, int8 query) / 127²
-fold each row into the document collector by row map (max per document; best child kept)
+fold each row into the document collector by row map (max per document; best child kept),
+   then, with vectorBreadthDecay > 0, add the breadth bonus
 reads: read the probed rows' row map entries with their signatures, in the same round, never
        the whole row map; merge probed binary ranges at most 64 KiB apart, probed row map
        ranges at most 8 KiB apart, and int8 rows at most 32 KiB apart into one read; never
@@ -547,10 +548,23 @@ reads: read the probed rows' row map entries with their signatures, in the same 
      slices of a large rebuild or merge are partitioned when the whole batch reaches
      `minRows` ([bounded memory](builder.md#bounded-memory)).
    * **The vector score** of a document is the maximum int8 similarity over its rescored
-     rows, and the row with that maximum gives its vector best child (none when the row
-     map's child index is `0xFFFFFFFF`, a vector that belongs to the document itself).
-     When several of a document's rows share the maximum, the lower row gives the best
-     child.
+     rows, unless the breadth bonus below adds to it, and the row with that maximum gives
+     its vector best child (none when the row map's child index is `0xFFFFFFFF`, a vector
+     that belongs to the document itself). When several of a document's rows share the
+     maximum, the lower row gives the best child.
+   * **The breadth bonus** lets a document with several close rows outrank one with a
+     single closer row. With `vectorBreadthDecay` (*r*) above 0, a document scores s₁ +
+     *r* × (s₂ − *f*) + *r*² × (s₃ − *f*) + …, over its rescored rows from most to least
+     similar, where a row at or below *f* adds nothing. For the request's `vector` list,
+     *f* is 0. For a similarity vector, *f* is the vector's floor, so the [similarity
+     bonus](#similarity-scoring) of that score is each row's own bonus above the floor,
+     decayed, and the floor test still depends on the best row alone; in the below-floor
+     fallback, the other rows still count only above the floor. The rows are those the
+     selection kept, so `vectorRowsPerDocument` bounds the bonus, and a long document
+     cannot gain without limit. The best row still gives the best child. The default, 0,
+     scores a document by its best row alone. Word fields have their own form,
+     `collapse.breadthBonus` ([Schema](schema.md)), which counts matching children,
+     because a word match has no similarity to weigh.
    * **Ties are broken deterministically.** Hamming ties go to the lower row number within
      the segment, wherever the scanned bytes came from; partition ties go to the lower
      partition; equal similarities within a document go to the lower row. The vector list

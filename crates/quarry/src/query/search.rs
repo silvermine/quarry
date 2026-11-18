@@ -36,7 +36,7 @@ use crate::query::segment_reader::{load_tombstones, CachedObject, SegmentReader,
 use crate::query::segment_state::SegmentState;
 use crate::query::shared_dictionary::SharedDictionary;
 use crate::query::sort::{compare_sort_values, list_sort_values, SortScalar};
-use crate::query::vector::{search_segment_vectors, VectorScore};
+use crate::query::vector::{search_segment_vectors, Breadth, VectorScore};
 use crate::query::word_rules::apply_word_rules;
 use crate::schema::index_schema::{FieldDefinition, FusionMethod, IndexSchema, SortOrder};
 use crate::synonyms::expand::{SynonymIndex, SynonymTerm};
@@ -360,13 +360,15 @@ async fn get_vector_list(
    view: &EpochView,
    request: &NormalizedRequest,
    vector: &QueryVector,
+   breadth: Breadth,
 ) -> Result<Vec<VectorScore>> {
    let epoch_rows: u64 =
       segments.iter().map(|segment| segment.reader.entry.vectors.get(&vector.field).map(|record| record.rows as u64).unwrap_or(0)).sum();
 
-   let per_segment =
-      try_join_all(segments.iter().enumerate().map(|(index, segment)| search_segment_vectors(segment, index, request, vector, epoch_rows)))
-         .await?;
+   let per_segment = try_join_all(
+      segments.iter().enumerate().map(|(index, segment)| search_segment_vectors(segment, index, request, vector, epoch_rows, breadth)),
+   )
+   .await?;
 
    let mut scores: Vec<VectorScore> = per_segment.into_iter().flatten().collect();
 
@@ -1088,11 +1090,15 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
       },
       async {
          match &request.vector {
-            Some(vector) => get_vector_list(&segments, view, request, vector).await,
+            Some(vector) => {
+               get_vector_list(&segments, view, request, vector, Breadth { decay: request.vector_breadth_decay, floor: 0.0 }).await
+            }
             None => Ok(Vec::new()),
          }
       },
-      try_join_all(request.vectors.iter().map(|vector| get_vector_list(&segments, view, request, &vector.query))),
+      try_join_all(request.vectors.iter().map(|vector| {
+         get_vector_list(&segments, view, request, &vector.query, Breadth { decay: request.vector_breadth_decay, floor: vector.floor })
+      })),
       find_unknown_word(&segments, view, request),
       list_keyword_hits(&segments, request),
    )?;

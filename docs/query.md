@@ -562,6 +562,7 @@ into a vector first ([Producers](producers.md)).
 | `vectorScanTarget` | The minimum number of vector rows to scan, the recall and latency dial | `queryDefaults.vectorScanTarget` |
 | `vectorOversample` | How many vector rows the binary stage keeps for rescoring, as a multiple of the vector list's depth ([Ranking](ranking.md#vector-retrieval)) | `queryDefaults.vectorOversample`, 8 by default |
 | `vectorRowsPerDocument` | The most rows of one document that the binary stage keeps for rescoring ([Ranking](ranking.md#vector-retrieval)) | `queryDefaults.vectorRowsPerDocument`, 4 by default |
+| `vectorBreadthDecay` | How much a document's other close rows add to its vector score, from 0 to 1 ([Ranking](ranking.md#vector-retrieval)) | `queryDefaults.vectorBreadthDecay`, 0 (off) by default |
 | `fieldMatch` | Bonuses for documents whose whole field closely matches the query, each with `field`, `variant`, `weight`, and `minSimilarity` ([Ranking](ranking.md#field-matching)) | `queryDefaults.fieldMatch`, or none |
 | `keywordMatch` | Bonuses for documents holding an exact keyword value, each with `field`, `anyOf`, and `weight` ([Ranking](ranking.md#keyword-matching)) | None |
 | `pins` | Curated documents to place at fixed ranks: `id` and 1-based `rank` | None |
@@ -590,8 +591,9 @@ engine never clamps or ignores an out-of-range value.
      `fusion.lexicalWeight`, `fusion.vectorWeight`, and `phrase.weight` are finite and at
      least 0. `phrase.window` is an integer from 1 to 10,000. `phrase.mode` is `adjacent`
      or `proximity`. `vectorScanTarget` is an integer of at least 0, `vectorOversample` is
-     at least 1, and `vectorRowsPerDocument` is an integer of at least 1. Every component
-     of the query vector is finite (not NaN or ±∞).
+     at least 1, `vectorRowsPerDocument` is an integer of at least 1, and
+     `vectorBreadthDecay` is from 0 to 1. Every component of the query vector is finite
+     (not NaN or ±∞).
    * **Similarity vectors.** Each field appears at most once. A vector needs a `weight`
      and a `floor`, from the request or from its field's `similarity` in the schema.
      `weight` and `unknownWordWeight` are at least 0, and `floor` is from 0 to below 1. A
