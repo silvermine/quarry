@@ -173,6 +173,7 @@ is complete: one entry for each of the epoch's
 | `impactScale` | The segment's impact quantization scale ([impacts](lexical.md#impacts)) |
 | `fieldStats` | Per field variant: `tokens` (total tokens across the segment's units) and `units` (units in which the variant is non-empty) |
 | `pairWords` | The common words each [pair variant](../ranking.md#pair-terms) was built with, keyed by field variant, each list sorted. A base segment derives its own; a delta records its base's. Queries form a segment's pair tokens from its own list |
+| `words` | The segment's [word list](word-list.md), present only when the schema has `wordList` |
 | `meta` | The [segment metadata](README.md#segment-metadata) bundle, which holds the objects the builder bundles; the keys below still name those objects by their own keys, and a reader resolves them from the bundle |
 | `children` | The [child map](README.md#the-child-map-bscm) |
 | `idmap` | The [document ID map](document-store.md#document-id-map-bsim) |

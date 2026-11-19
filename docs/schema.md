@@ -205,6 +205,20 @@ bonus ([ranking](ranking.md#why-the-result-is-exact)). Skipping applies only whe
 
 The scoring rules these keys feed are specified in [ranking](ranking.md).
 
+## Word lists
+
+`wordList` makes each segment list its words in plain text ([word
+lists](formats/word-list.md)), which wildcard and typo repair queries read:
+
+| Key | Meaning |
+| --- | --- |
+| `variants` | The text variants to list, each a variant of some text field and not a pair variant. A variant's list covers every field that has it |
+| `claims` | The claims a document must be visible to for its words to count, in the request's claim shape. Words held only by documents these claims can't see are never suggested |
+| `facets` | Keyword fields whose values keep their own counts, so a request filtered on a value is only offered words that documents with that value hold |
+
+An index without `wordList` writes no word lists, and wildcards and repair find no words.
+Adding or changing `wordList` requires a rebuild.
+
 ## Validation
 
 A schema that breaks any of these rules is invalid and is never applied. Requests are

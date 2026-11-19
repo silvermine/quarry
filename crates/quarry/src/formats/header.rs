@@ -29,6 +29,7 @@ pub enum Magic {
    SegmentMeta,
    RowGroupOffsets,
    SharedDictionary,
+   WordList,
 }
 
 impl Magic {
@@ -51,6 +52,7 @@ impl Magic {
          Magic::SegmentMeta => "BSMB",
          Magic::RowGroupOffsets => "BSRO",
          Magic::SharedDictionary => "BSSD",
+         Magic::WordList => "BSWL",
       }
    }
 }

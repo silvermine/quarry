@@ -13,6 +13,7 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
 use crate::build::impacts::{get_bm25_score, get_idf, get_impact_scale, quantize_impact};
+use crate::build::word_list_writer::{build_word_list, list_visible, AudienceObjects};
 use crate::errors::{QuarryError, Result};
 use crate::formats::byte_writer::ByteWriter;
 use crate::formats::crc64nvme::crc64nvme_base64;
@@ -36,14 +37,16 @@ use crate::formats::vectors::{
    build_partitions, encode_partition_directory, encode_rescore_matrix, encode_row_map, encode_signature_matrix, get_signature,
    quantize_int8, PartitioningOptions, RowOwner, NO_CHILD,
 };
+use crate::formats::word_list::encode_word_list;
 use crate::js_math::js_max;
 use crate::manifest::segment_entry::{
    AudiencesRef, DictionaryRef, DocstoreRef, FieldStats, ObjectRecord, SegmentEntry, SegmentKind, VectorFieldRecord,
 };
+use crate::query::segment_state::SegmentState;
 
 pub use crate::formats::document_store::{Tokens, SOURCE_PREFIX};
 use crate::schema::canonical_json::{write_js_string, JsJson};
-use crate::schema::index_schema::{list_pair_variants, AttributeKind, Bm25, FieldDefinition, IndexSchema, Unit};
+use crate::schema::index_schema::{list_pair_variants, Bm25, FieldDefinition, IndexSchema, Unit};
 
 /// Posting and position files are closed once they pass this size.
 pub const TARGET_FILE_BYTES: usize = 8 * 1024 * 1024;
@@ -805,6 +808,7 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
       meta: None,
       audiences: None,
       pair_words: None,
+      words: None,
       objects: IndexMap::new(),
    };
 
@@ -817,9 +821,27 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
    }
 
    let permission = schema.fields.values().find_map(FieldDefinition::as_permission);
+   let mut visible: Option<Vec<bool>> = None;
 
    if let Some(permission) = permission {
-      entry.audiences = Some(write_audiences(documents, &permission.attributes, &mut files)?);
+      let written = write_audiences(documents, schema, &mut files)?;
+
+      if let Some(settings) = &schema.word_list {
+         let objects = AudienceObjects {
+            index: &files.0[&written.reference.index],
+            groups: &files.0[&written.reference.groups],
+            strings: &written.strings,
+            attributes: &written.attributes,
+            default_visibility: permission.default_visibility.into(),
+         };
+
+         visible = Some(list_visible(&objects, &settings.claims, documents.len())?);
+      }
+      entry.audiences = Some(written.reference);
+   }
+
+   if let Some(list) = build_word_list(documents, schema, visible.as_deref()) {
+      entry.words = Some(files.add("words.bin", encode_word_list(&list)));
    }
 
    bundle_meta(&mut entry, &mut files)?;
@@ -1372,32 +1394,27 @@ fn write_source_groups(documents: &[SegmentDocument], files: &mut Files) -> Resu
    Ok(groups)
 }
 
-fn write_audiences(
-   documents: &[SegmentDocument],
-   attributes: &IndexMap<String, crate::schema::index_schema::Attribute>,
-   files: &mut Files,
-) -> Result<AudiencesRef> {
-   let specs: Vec<AttributeSpec> = attributes
-      .iter()
-      .map(|(name, spec)| AttributeSpec {
-         name: name.clone(),
-         id: spec.id,
-         kind: match spec.kind {
-            AttributeKind::Exact => crate::formats::permissions::AttributeKind::Exact,
-            AttributeKind::AnyOf => crate::formats::permissions::AttributeKind::AnyOf,
-         },
-      })
-      .collect();
+/// A segment's permission objects as written, with the tables that read them.
+struct WrittenAudiences {
+   reference: AudiencesRef,
+   strings: Vec<String>,
+   attributes: Vec<AttributeSpec>,
+}
+
+fn write_audiences(documents: &[SegmentDocument], schema: &IndexSchema, files: &mut Files) -> Result<WrittenAudiences> {
+   let specs = SegmentState::list_attributes(schema);
    let audiences: Vec<&[Audience]> = documents.iter().map(|document| document.audiences.as_slice()).collect();
    let strings = build_string_table(&audiences);
    let encoded = encode_permission_index(&audiences, &specs, &strings)?;
    let strings_json = encode_string_table(&strings);
 
-   Ok(AudiencesRef {
+   let reference = AudiencesRef {
       index: files.add("aud/index.bin", encoded.index),
       groups: files.add("aud/groups.bin", encoded.groups),
       strings: files.add("aud/strings.json", strings_json),
-   })
+   };
+
+   Ok(WrittenAudiences { reference, strings, attributes: specs })
 }
 
 #[cfg(test)]

@@ -105,6 +105,7 @@ indexes/{indexId}/
       *aud/index.bin                         permission index: the audience groups (BSPX)
       aud/groups.bin                         audience records and document bitmaps (BSPG)
       *aud/strings.json                      permission string table
+      words.bin                              word list, when the schema lists words (BSWL)
 ```
 
 The four-letter codes are the file magic numbers of the binary formats

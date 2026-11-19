@@ -119,6 +119,10 @@ pub struct SegmentEntry {
    /// Queries form pair tokens from this segment's own list.
    #[serde(default)]
    pub pair_words: Option<IndexMap<String, Vec<String>>>,
+
+   /// The segment's word list, when the schema lists words (docs/formats/word-list.md).
+   #[serde(default)]
+   pub words: Option<String>,
    pub objects: IndexMap<String, ObjectRecord>,
 }
 
@@ -172,6 +176,10 @@ impl Serialize for WrittenEntry<'_> {
 
       if let Some(meta) = &entry.meta {
          map.serialize_entry("meta", meta)?;
+      }
+
+      if let Some(words) = &entry.words {
+         map.serialize_entry("words", words)?;
       }
 
       map.end()

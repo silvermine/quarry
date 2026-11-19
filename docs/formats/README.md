@@ -88,6 +88,7 @@ No file type defines header flags in format version 1, so the flags field is alw
 | `BSPG` | Permission groups | Always 0 | [Permissions](permissions.md#groups-bspg) |
 | `BSMB` | Segment metadata | Sections | [Segment metadata](#segment-metadata) below |
 | `BSRO` | Row group offsets | Row groups | [Document store](document-store.md#row-group-offsets-bsro) |
+| `BSWL` | Word list | Variants | [Word lists](word-list.md) |
 
 The header applies only to the formats in this table. Files in established external
 formats keep those formats unchanged and carry no Quarry header: tombstone bitmaps are

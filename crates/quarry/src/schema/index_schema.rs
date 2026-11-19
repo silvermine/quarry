@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::errors::{QuarryError, Result};
 use crate::formats::fast_values::FastValueKind;
 use crate::formats::lexical::term_key::{is_valid_field_name, is_valid_variant_name};
-use crate::formats::permissions::MAX_ATTRIBUTES;
+use crate::formats::permissions::{Claim, DefaultVisibility, MAX_ATTRIBUTES};
 use crate::schema::canonical_json::get_canonical_hash_of;
 
 /// The most documents a retrieval list keeps, and the largest phrase rescore window. A
@@ -604,6 +604,27 @@ pub struct Adjustments {
    pub recency: Option<Recency>,
 }
 
+/// Which words segments list (docs/schema.md#word-lists): the variants, the claims a
+/// counted document must be visible to, and the keyword fields counts are kept per value of.
+impl From<Visibility> for DefaultVisibility {
+   fn from(visibility: Visibility) -> DefaultVisibility {
+      match visibility {
+         Visibility::Public => DefaultVisibility::Public,
+         Visibility::None => DefaultVisibility::None,
+      }
+   }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WordListSettings {
+   pub variants: Vec<String>,
+   #[serde(default)]
+   pub claims: Vec<Claim>,
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   pub facets: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IndexSchema {
@@ -620,6 +641,10 @@ pub struct IndexSchema {
    pub adjustments: Adjustments,
    #[serde(default)]
    pub query_defaults: QueryDefaults,
+
+   /// The words each segment lists for wildcard and repair lookups, if any.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub word_list: Option<WordListSettings>,
 
    #[serde(skip)]
    exact_variants: OnceLock<HashSet<String>>,
@@ -987,6 +1012,34 @@ fn check_permissions(schema: &IndexSchema, problems: &mut Vec<String>) {
    }
 }
 
+fn check_word_list(schema: &IndexSchema, problems: &mut Vec<String>) {
+   let Some(settings) = &schema.word_list else {
+      return;
+   };
+
+   if settings.variants.is_empty() {
+      problems.push("wordList.variants must name at least one variant".to_string());
+   }
+
+   for variant in &settings.variants {
+      let is_listed = schema
+         .fields
+         .values()
+         .filter_map(FieldDefinition::as_text)
+         .any(|text| text.variants.get(variant).is_some_and(|config| config.pairs_of.is_none()));
+
+      if !is_listed {
+         problems.push(format!("wordList variant {variant} must be a variant of some text field, and not a pair variant"));
+      }
+   }
+
+   for facet in &settings.facets {
+      if schema.fields.get(facet).is_none_or(|field| field.kind() != "keyword") {
+         problems.push(format!("wordList facet {facet} must be a keyword field"));
+      }
+   }
+}
+
 fn require_fast_field(schema: &IndexSchema, name: &str, kinds: &[&str], usage: &str, problems: &mut Vec<String>) {
    let is_valid = schema.fields.get(name).is_some_and(|field| kinds.contains(&field.kind()) && field.is_fast());
 
@@ -1013,6 +1066,7 @@ pub fn parse_index_schema<V: Borrow<Value>>(input: V) -> Result<IndexSchema> {
    check_permissions(&schema, &mut problems);
    check_exact_variants(&schema, &mut problems);
    check_ranking_defaults(&schema, &mut problems);
+   check_word_list(&schema, &mut problems);
 
    for tie_break in &schema.tie_break {
       require_fast_field(&schema, &tie_break.field, &["date", "number"], "tieBreak", &mut problems);

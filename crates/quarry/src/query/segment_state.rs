@@ -15,7 +15,7 @@ use crate::formats::permissions::{
 use crate::formats::roaring::TombstoneSet;
 use crate::query::request::{Claim, Filter};
 use crate::query::segment_reader::SegmentReader;
-use crate::schema::index_schema::{self, FieldDefinition, IndexSchema, PermissionField, Visibility};
+use crate::schema::index_schema::{self, FieldDefinition, IndexSchema, PermissionField};
 
 struct FilterCheck {
    filter: Filter,
@@ -234,10 +234,7 @@ impl SegmentState {
          reader.get_child_map(),
       )?;
 
-      let default_visibility = match permission.map(|field| field.default_visibility) {
-         Some(Visibility::None) => DefaultVisibility::None,
-         _ => DefaultVisibility::Public,
-      };
+      let default_visibility = permission.map_or(DefaultVisibility::Public, |field| field.default_visibility.into());
 
       let compiled = compile_claims(claims, &attributes, &strings);
 
