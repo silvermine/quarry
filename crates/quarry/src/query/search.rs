@@ -32,6 +32,7 @@ use crate::query::phrase::{join_synonym_tokens, list_phrase_bonuses, list_phrase
 use crate::query::request::{
    to_exact_request, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, QueryVector, SimilarityVector, SortKey, UnknownWord,
 };
+use crate::query::rewrite::{prepare_request, Rewrite};
 use crate::query::segment_reader::{load_tombstones, CachedObject, SegmentReader, TieredStore};
 use crate::query::segment_state::SegmentState;
 use crate::query::shared_dictionary::SharedDictionary;
@@ -160,6 +161,10 @@ pub struct SearchResponse {
    /// The request's facets counted over its candidates, in request order.
    #[serde(skip_serializing_if = "Vec::is_empty")]
    pub facets: Vec<FacetCounts>,
+
+   /// The words wildcards and repair changed, or would have under `asTyped`.
+   #[serde(skip_serializing_if = "Vec::is_empty")]
+   pub rewrites: Vec<Rewrite>,
    pub reads: ReadCounts,
 }
 
@@ -284,9 +289,14 @@ async fn load_synonyms(context: &SearchContext, view: &EpochView) -> Result<Opti
    Ok(Some(index))
 }
 
-/// List the alternatives the epoch's synonym set gives the request's tokens, by variant.
-fn expand_request(synonyms: Option<&SynonymIndex>, request: &NormalizedRequest) -> HashMap<String, Vec<SynonymTerm>> {
-   let mut result = HashMap::new();
+/// List the alternatives the request's tokens gain, by variant: repair's, then the epoch's
+/// synonym set's when synonyms are enabled.
+fn expand_request(
+   synonyms: Option<&SynonymIndex>,
+   request: &NormalizedRequest,
+   alternatives: &HashMap<String, Vec<SynonymTerm>>,
+) -> HashMap<String, Vec<SynonymTerm>> {
+   let mut result = alternatives.clone();
 
    let Some(synonyms) = synonyms.filter(|_| request.synonyms.enabled) else {
       return result;
@@ -296,7 +306,7 @@ fn expand_request(synonyms: Option<&SynonymIndex>, request: &NormalizedRequest) 
       let terms = synonyms.expand(variant, tokens, request.synonyms.max_expansions);
 
       if !terms.is_empty() {
-         result.insert(variant.clone(), terms);
+         result.entry(variant.clone()).or_default().extend(terms);
       }
    }
 
@@ -1042,7 +1052,12 @@ fn from_lexical(score: &LexicalScore) -> FusedItem {
    FusedItem { segment_index: score.segment_index, ordinal: score.ordinal, score: score.score, best_child_index: score.best_child_index }
 }
 
-async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &NormalizedRequest) -> Result<ScopeResult> {
+async fn search_in_scope(
+   context: &SearchContext,
+   view: &EpochView,
+   request: &NormalizedRequest,
+   alternatives: &HashMap<String, Vec<SynonymTerm>>,
+) -> Result<ScopeResult> {
    let shared = view.shared_dictionary.as_ref().map(|shared_ref| {
       let prefix = get_index_prefix(&view.index);
 
@@ -1073,7 +1088,7 @@ async fn search_in_scope(context: &SearchContext, view: &EpochView, request: &No
       return browse(&segments, view, request).await;
    }
 
-   let synonym_terms = expand_request(synonyms.as_deref(), request);
+   let synonym_terms = expand_request(synonyms.as_deref(), request, alternatives);
    let no_synonyms = HashMap::new();
    let phrase_tokens = list_phrase_tokens(request, &synonym_terms);
 
@@ -1367,7 +1382,14 @@ async fn browse(segments: &[Arc<SegmentState>], view: &EpochView, request: &Norm
 pub async fn search_epoch(context: &SearchContext, view: &EpochView, request: NormalizedRequest) -> Result<SearchResponse> {
    let stats = Arc::new(ReadStats::new());
 
-   let found = run_with_read_stats(stats.clone(), search_in_scope(context, view, &request)).await?;
+   let (found, rewritten) = run_with_read_stats(stats.clone(), async {
+      let rewritten = prepare_request(context, view, request).await?;
+      let found = search_in_scope(context, view, &rewritten.request, &rewritten.alternatives).await?;
+
+      Ok::<_, QuarryError>((found, rewritten))
+   })
+   .await?;
+   let request = &rewritten.request;
 
    Ok(SearchResponse {
       index: view.index.clone(),
@@ -1378,6 +1400,7 @@ pub async fn search_epoch(context: &SearchContext, view: &EpochView, request: No
       candidates: found.candidates,
       below_floor: found.below_floor,
       facets: found.facets,
+      rewrites: rewritten.rewrites,
       reads: ReadCounts::from_stats(&stats),
    })
 }

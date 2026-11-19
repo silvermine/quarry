@@ -17,12 +17,16 @@ const MAX_SEQUENCE_PATHS: usize = 256;
 /// it belongs to, the query words that sequence stands for, and, when the token is one of
 /// several forms of one alternative word, that word's number among the expansion's
 /// words with forms, so the forms score as one word.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SynonymTerm {
    pub token: String,
    pub sequence: Vec<TokenPosition>,
    pub origin: Vec<TokenPosition>,
    pub group: Option<u32>,
+
+   /// The weight in place of the request's synonym weight, for an alternative that repair
+   /// added rather than a synonym set.
+   pub weight: Option<f64>,
 }
 
 struct VariantIndex {
@@ -100,7 +104,8 @@ impl SynonymIndex {
                         continue;
                      }
 
-                     let term = SynonymTerm { token: token.clone(), sequence: sequence.clone(), origin: entry.from.clone(), group };
+                     let term =
+                        SynonymTerm { token: token.clone(), sequence: sequence.clone(), origin: entry.from.clone(), group, weight: None };
 
                      result.insert(token.clone(), term);
                   }

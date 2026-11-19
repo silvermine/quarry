@@ -358,7 +358,7 @@ fn weight_synonyms(terms: Vec<PlannedTerm>, segments: &[Arc<SegmentState>], requ
       .into_iter()
       .map(|mut term| {
          if let Some(synonym) = term.synonym.clone() {
-            term.weight = term.weight * request.synonyms.weight * get_ratio(&term, &synonym);
+            term.weight = term.weight * synonym.weight.unwrap_or(request.synonyms.weight) * get_ratio(&term, &synonym);
          }
          term
       })

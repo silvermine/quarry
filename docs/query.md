@@ -566,6 +566,9 @@ into a vector first ([Producers](producers.md)).
 | `fieldMatch` | Bonuses for documents whose whole field closely matches the query, each with `field`, `variant`, `weight`, and `minSimilarity` ([Ranking](ranking.md#field-matching)) | `queryDefaults.fieldMatch`, or none |
 | `keywordMatch` | Bonuses for documents holding an exact keyword value, each with `field`, `anyOf`, and `weight` ([Ranking](ranking.md#keyword-matching)) | None |
 | `pins` | Curated documents to place at fixed ranks: `id` and 1-based `rank` | None |
+| `prefix` | Wildcard words: `tokens` (the words to expand, sent in their positions as usual), `maxExpansions` (1 to 64), and `minLength`; see [wildcards and repair](#wildcards-and-repair) | No wildcards; 3 expansions, and words of at least 3 characters |
+| `repair` | Typo repair of one variant's words: `variant`, `edits` and `cjkEdits` (steps of `minLength` and `maxEdits`, 1 to 3), `minDocs`, `minGain`, `rareBelow`, `rareWeight` (0 to 1), and `skip` (words never repaired); see [wildcards and repair](#wildcards-and-repair) | No repair. With `repair`: `edits` of 1 from 4 characters and 2 from 8, `cjkEdits` of 1 from 2, `minDocs` 10, `minGain` 10, `rareBelow` 0, and `rareWeight` 0.3 |
+| `asTyped` | Report what wildcards and repair would change in `rewrites`, without changing the search | `false` |
 | `k` | Hits to return | `queryDefaults.k` |
 | `from` | Hits to skip, for paging | 0 |
 | `depth` | How many documents each retrieval list keeps; see [depth](#depth) | `queryDefaults.depth`, or at least `from` + `k`, or max(100, `from` + `k`) when neither is set |
@@ -846,6 +849,7 @@ The values above are illustrative.
 | `hits[].sort` | Present when the request sorts: the hit's sort values, then its ID, which a [`searchAfter`](#sort) takes to continue after it |
 | `candidates` | Distinct eligible documents across both retrieval lists before paging |
 | `belowFloor` | Present and `true` when `fusion.belowFloor` is `nearest` and the hits came from below the similarity floors |
+| `rewrites` | Present when wildcards or repair changed a word or would have: one entry per word with `variant`, `position` (its index in that variant's tokens), `typed`, `replacement`, `reason`, and `applied` ([wildcards and repair](#wildcards-and-repair)) |
 | `facets` | Present when the request names facets: one entry per facet, in request order, with its `field`, `values` (`value` and `count`) for a keyword or `ranges` (`key` and `count`), `min`, and `max` for a date or number, and `missing` ([Facets](#facets)) |
 | `reads` | Storage requests and bytes for this query. `localRequests` and `localBytes` count the reads a [local replica](#the-local-replica) answered, which `requests` and `bytes` leave out. **Planned, not built:** `reads.cacheHits`, and a [query record](observability.md#query-records) with the per-round breakdown |
 | `timingsMs` | **Planned, not built:** wall time in total and per phase. The response has no timings today; the Lambda query host adds its own [`ms` and `cpuMs`](run-modes.md#the-query-host) |
@@ -853,6 +857,52 @@ The values above are illustrative.
 Because ranks are absolute, a caller that searches several indexes can merge their results
 by rank. A pinned document's `score` is its organic score, or 0 if it was not among the
 candidates; its `rank` is the pinned rank.
+
+## Wildcards and repair
+
+Quarry stores words as hashed keys, so on its own it can't find the words that start with
+a prefix. An index whose schema has [`wordList`](schema.md#word-lists) also keeps each
+segment's words in plain text ([word lists](formats/word-list.md)), and a request can use
+them. Nothing changes unless the request asks.
+
+   * **Wildcards.** The caller sends a wildcard word as a token in its usual position and
+     lists it in `prefix.tokens`. Quarry never decides on its own that a word is a prefix.
+     In each listed variant, a position holding exactly that word becomes a position of
+     the `maxExpansions` most common words that start with it, the word itself first when
+     the index holds it. A word shorter than `minLength`, or with no such words, stays as
+     typed.
+   * **Repair.** With `repair`, each word of `repair.variant` that no document in scope
+     holds is replaced by the best candidate, and each word held by fewer than `rareBelow`
+     documents keeps its place and gains the candidate as an alternative weighted by
+     `rareWeight`, scored like a [synonym](synonyms.md#scoring). A rare word is often a
+     real word, such as a name, so the second form only suggests ("did you mean") and
+     never takes a searcher's own results away.
+   * **Candidates.** A candidate is a word within the allowed edits (a swap of two
+     neighboring letters counts as one edit), or the word split into two words of at least
+     3 characters each (2 in Hangul, kana, or Han characters). Every candidate must be in
+     at least `minDocs` documents and `minGain` times as many as the typed word. Among
+     those, the most likely typo wins, then the most documents: a doubled or undoubled
+     letter or a changed accent is a likelier typo than another edit, a change at the
+     first letter is a rarer one, and a split (a missing space) is a little less likely
+     than one edit, because two short words often join into a string that was never meant
+     as both. An edit can change or remove a typed accent, but not the letter under it,
+     because a searcher who types an accent chose that letter. Words in Hangul, kana, or
+     Han characters try splits first and take `cjkEdits`. Words listed in `skip`, words
+     with a digit, words shorter than the first step's `minLength`, positions that already
+     hold alternatives, and wildcard words are never repaired. Callers put words their own
+     analysis recognized, such as a citation or a symbol, in `skip`.
+   * **Other variants.** Quarry does no analysis, so a repair reaches only
+     `repair.variant`. A caller sends that variant in the searcher's own spelling, and
+     other variants, such as stemmed forms, keep the typed word.
+   * **Scope.** Counts include only documents the schema's `wordList.claims` can see. A
+     request's `anyOf` filters on `wordList.facets` fields narrow them to the documents
+     with those values, so a search of one site is never offered a word only another site
+     holds.
+   * **The report.** Every change is an entry of the response's `rewrites`, so a caller
+     can say what was searched. With `asTyped`, the search runs as sent and the entries
+     have `applied: false`, which gives the "search instead for" link its search.
+
+The merged word lists of an epoch are read once per worker and cached.
 
 ## Get by ID
 

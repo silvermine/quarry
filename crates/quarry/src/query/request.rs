@@ -139,6 +139,48 @@ pub struct SynonymsInput {
    pub weight: Option<f64>,
 }
 
+/// Words the caller marked as wildcards, which expand to the index words that start with
+/// them (docs/query.md#wildcards-and-repair).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PrefixInput {
+   #[serde(default)]
+   pub tokens: Vec<String>,
+   #[serde(default)]
+   pub max_expansions: Option<f64>,
+   #[serde(default)]
+   pub min_length: Option<f64>,
+}
+
+/// From words of `minLength` characters on, a repair may change up to `maxEdits` of them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EditStep {
+   pub min_length: f64,
+   pub max_edits: f64,
+}
+
+/// Typo repair of one variant's words (docs/query.md#wildcards-and-repair).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RepairInput {
+   pub variant: String,
+   #[serde(default)]
+   pub edits: Option<Vec<EditStep>>,
+   #[serde(default)]
+   pub cjk_edits: Option<Vec<EditStep>>,
+   #[serde(default)]
+   pub min_docs: Option<f64>,
+   #[serde(default)]
+   pub min_gain: Option<f64>,
+   #[serde(default)]
+   pub rare_below: Option<f64>,
+   #[serde(default)]
+   pub rare_weight: Option<f64>,
+   #[serde(default)]
+   pub skip: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VectorInput {
@@ -252,6 +294,12 @@ pub struct SearchRequest {
    pub depth: Option<f64>,
    #[serde(default)]
    pub vector_depth: Option<f64>,
+   #[serde(default)]
+   pub prefix: Option<PrefixInput>,
+   #[serde(default)]
+   pub repair: Option<RepairInput>,
+   #[serde(default)]
+   pub as_typed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -363,6 +411,48 @@ pub struct FusionOptions {
    pub method: FusionMethod,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PrefixOptions {
+   pub tokens: Vec<String>,
+   pub max_expansions: usize,
+   pub min_length: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepairOptions {
+   pub variant: String,
+
+   /// (minimum length in characters, edits allowed), ascending by length.
+   pub edits: Vec<(usize, usize)>,
+   pub cjk_edits: Vec<(usize, usize)>,
+   pub min_docs: u32,
+   pub min_gain: f64,
+   pub rare_below: u32,
+   pub rare_weight: f64,
+   pub skip: Vec<String>,
+}
+
+impl RepairOptions {
+   /// The edits allowed in a word of this many characters, or `None` when it is too short to
+   /// repair.
+   pub fn get_max_edits(&self, length: usize, is_cjk: bool) -> Option<usize> {
+      let steps = if is_cjk { &self.cjk_edits } else { &self.edits };
+
+      steps.iter().rev().find(|(min_length, _)| length >= *min_length).map(|&(_, edits)| edits)
+   }
+}
+
+pub const DEFAULT_PREFIX_EXPANSIONS: usize = 3;
+pub const DEFAULT_PREFIX_MIN_LENGTH: usize = 3;
+pub const DEFAULT_REPAIR_EDITS: [(usize, usize); 2] = [(4, 1), (8, 2)];
+pub const DEFAULT_REPAIR_CJK_EDITS: [(usize, usize); 1] = [(2, 1)];
+pub const DEFAULT_REPAIR_MIN_DOCS: u32 = 10;
+pub const DEFAULT_REPAIR_MIN_GAIN: f64 = 10.0;
+pub const DEFAULT_REPAIR_RARE_WEIGHT: f64 = 0.3;
+
+/// The most edits a repair may allow; each one more widens the words it compares.
+pub const MAX_REPAIR_EDITS: f64 = 3.0;
+
 /// Which words a document must or must not hold.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WordRules {
@@ -415,6 +505,13 @@ pub struct NormalizedRequest {
    pub keyword_match: Vec<KeywordMatch>,
    pub word_rules: WordRules,
    pub pins: Vec<Pin>,
+   pub prefix: PrefixOptions,
+
+   /// Typo repair, when the request asks for it.
+   pub repair: Option<RepairOptions>,
+
+   /// Report what wildcards and repair would change, without changing the query.
+   pub as_typed: bool,
    pub k: usize,
    pub from: usize,
    pub depth: usize,
@@ -789,7 +886,7 @@ fn resolve_paging(request: &SearchRequest, schema: &IndexSchema) -> Result<(usiz
    Ok((k, from, depth, vector_depth))
 }
 
-fn list_exact_tokens(tokens: &Tokens, schema: &IndexSchema) -> Tokens {
+pub(crate) fn list_exact_tokens(tokens: &Tokens, schema: &IndexSchema) -> Tokens {
    let exact = list_exact_variants(schema);
 
    tokens
@@ -850,6 +947,67 @@ fn resolve_fusion(request: &SearchRequest, schema: &IndexSchema) -> FusionOption
       below_floor: fusion.below_floor.unwrap_or(schema.query_defaults.below_floor),
       method: fusion.method.unwrap_or(schema.query_defaults.fusion_method),
    }
+}
+
+fn resolve_prefix(request: &SearchRequest) -> Result<PrefixOptions> {
+   let Some(input) = &request.prefix else {
+      return Ok(PrefixOptions::default());
+   };
+
+   optional_int("prefix.maxExpansions", input.max_expansions, 1.0, crate::formats::token_position::MAX_ALTERNATIVES as f64)?;
+   optional_int("prefix.minLength", input.min_length, 1.0, f64::MAX)?;
+
+   Ok(PrefixOptions {
+      tokens: input.tokens.clone(),
+      max_expansions: input.max_expansions.map_or(DEFAULT_PREFIX_EXPANSIONS, |value| value as usize),
+      min_length: input.min_length.map_or(DEFAULT_PREFIX_MIN_LENGTH, |value| value as usize),
+   })
+}
+
+fn resolve_edit_steps(path: &str, steps: Option<&Vec<EditStep>>, default: &[(usize, usize)]) -> Result<Vec<(usize, usize)>> {
+   let Some(steps) = steps else {
+      return Ok(default.to_vec());
+   };
+
+   let mut resolved = Vec::with_capacity(steps.len());
+
+   for step in steps {
+      optional_int(&format!("{path}.minLength"), Some(step.min_length), 1.0, f64::MAX)?;
+      optional_int(&format!("{path}.maxEdits"), Some(step.max_edits), 1.0, MAX_REPAIR_EDITS)?;
+      resolved.push((step.min_length as usize, step.max_edits as usize));
+   }
+
+   if steps.is_empty() || resolved.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+      return Err(invalid(format!("{path} needs at least one step, in ascending minLength order")));
+   }
+
+   Ok(resolved)
+}
+
+fn resolve_repair(request: &SearchRequest, schema: &IndexSchema) -> Result<Option<RepairOptions>> {
+   let Some(input) = &request.repair else {
+      return Ok(None);
+   };
+
+   if !has_text_variant(schema, &input.variant) {
+      return Err(invalid(format!("repair.variant names an unknown variant: {}", input.variant)));
+   }
+
+   optional_int("repair.minDocs", input.min_docs, 1.0, f64::from(u32::MAX))?;
+   optional_int("repair.rareBelow", input.rare_below, 0.0, f64::from(u32::MAX))?;
+   check_range("repair.minGain", input.min_gain, 1.0, f64::MAX)?;
+   check_range("repair.rareWeight", input.rare_weight, 0.0, 1.0)?;
+
+   Ok(Some(RepairOptions {
+      variant: input.variant.clone(),
+      edits: resolve_edit_steps("repair.edits", input.edits.as_ref(), &DEFAULT_REPAIR_EDITS)?,
+      cjk_edits: resolve_edit_steps("repair.cjkEdits", input.cjk_edits.as_ref(), &DEFAULT_REPAIR_CJK_EDITS)?,
+      min_docs: input.min_docs.map_or(DEFAULT_REPAIR_MIN_DOCS, |value| value as u32),
+      min_gain: input.min_gain.unwrap_or(DEFAULT_REPAIR_MIN_GAIN),
+      rare_below: input.rare_below.map_or(0, |value| value as u32),
+      rare_weight: input.rare_weight.unwrap_or(DEFAULT_REPAIR_RARE_WEIGHT),
+      skip: input.skip.clone().unwrap_or_default(),
+   }))
 }
 
 fn resolve_synonyms(request: &SearchRequest, schema: &IndexSchema, match_mode: MatchMode) -> SynonymOptions {
@@ -973,6 +1131,8 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       }
    }
 
+   let prefix = resolve_prefix(request)?;
+   let repair = resolve_repair(request, schema)?;
    let normalized = NormalizedRequest {
       index: request.index.clone(),
       epoch: request.epoch.map(|epoch| epoch as u64),
@@ -1003,6 +1163,9 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       keyword_match,
       word_rules,
       pins: request.pins.clone().unwrap_or_default(),
+      prefix,
+      repair,
+      as_typed: request.as_typed,
       k,
       from,
       depth,
