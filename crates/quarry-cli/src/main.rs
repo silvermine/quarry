@@ -101,6 +101,9 @@ enum Command {
    /// Run one search request (JSON, @file, or - for standard input) and print the response
    Query { request: String },
 
+   /// Print the words a search request's wildcards and repair would change, without searching
+   Suggest { request: String },
+
    /// Print the stored fields and versions of the documents with these IDs
    Get {
       index: String,
@@ -239,6 +242,13 @@ async fn run(cli: Cli) -> Result<(), String> {
             serde_json::from_value(read_json_argument(&request)?).map_err(|err| format!("not a search request: {err}"))?;
 
          print_json(&engine.search(request).await.map_err(|err| err.to_string())?);
+         Ok(())
+      }
+      Command::Suggest { request } => {
+         let request: SearchRequest =
+            serde_json::from_value(read_json_argument(&request)?).map_err(|err| format!("not a search request: {err}"))?;
+
+         print_json(&engine.suggest(request).await.map_err(|err| err.to_string())?);
          Ok(())
       }
       Command::Get { index, ids, epoch, claims } => {

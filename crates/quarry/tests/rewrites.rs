@@ -189,3 +189,16 @@ async fn as_typed_reports_a_repair_without_making_it() {
    assert!(response.hits.is_empty());
    assert!(!response.rewrites[0].applied);
 }
+
+#[tokio::test]
+async fn suggest_lists_the_rewrites_without_searching() {
+   let engine = build_engine(&get_repair_corpus()).await;
+   let mut request = json!({ "index": "test", "tokens": { "exact": [ "basez" ] }, "repair": repair(json!({})) });
+
+   request["claims"] = json!([ { "type": "role", "value": "anyone" } ]);
+
+   let response = engine.suggest(serde_json::from_value(request).unwrap()).await.unwrap();
+
+   assert_eq!(response.rewrites.len(), 1);
+   assert_eq!(response.rewrites[0].replacement, vec!["bases"]);
+}

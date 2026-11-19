@@ -254,6 +254,23 @@ fn repair_words(vocabulary: &Vocabulary, rewritten: &mut Rewritten, scope: &Face
    rewritten.rewrites.extend(found);
 }
 
+/// What `suggest` returns: the rewrites a search would make, with no search.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SuggestResponse {
+   pub index: String,
+   pub epoch: u64,
+   pub rewrites: Vec<Rewrite>,
+}
+
+/// List the rewrites a request's wildcards and repair would make in one epoch, without
+/// searching, so a caller can analyze the suggested words its own way and search again
+/// (docs/query.md#suggestions-without-a-search).
+pub async fn suggest_epoch(context: &SearchContext, view: &EpochView, request: NormalizedRequest) -> Result<SuggestResponse> {
+   let rewritten = prepare_request(context, view, request).await?;
+
+   Ok(SuggestResponse { index: view.index.clone(), epoch: view.epoch, rewrites: rewritten.rewrites })
+}
+
 /// Apply a request's wildcards and repair against the epoch's word lists, loading them only
 /// when the request asks for either. A request that asks for neither comes back unchanged.
 pub async fn prepare_request(context: &SearchContext, view: &EpochView, request: NormalizedRequest) -> Result<Rewritten> {

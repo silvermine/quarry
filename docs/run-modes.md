@@ -116,6 +116,7 @@ the same kind of program.
 | --- | --- | --- |
 | `search` | `quarry query`, which runs one query from the command line. **Planned, not built:** `quarry serve`, an HTTP development server | A Lambda function invoked with a [query event](#the-query-host). It does not read a function URL's HTTP event, so any HTTP front end is the deployment's own, and invokes the function |
 | `get` | `quarry get <index> <id>…`. **Planned, not built:** `quarry serve` | The same function as `search` |
+| `suggest` | `quarry suggest`, which prints the [rewrites](query.md#suggestions-without-a-search) of one request | The same function as `search` |
 | `build` | `quarry build <index>`, which builds one index once, or `quarry build --watch`, which runs the file-system watcher (or, against remote storage, the poller) plus the sweep and builds every index it is woken for | A Lambda function triggered by commit-record notifications and the scheduled sweep, for deltas within the epoch caps. A replace's rebuild, a merge, and a transaction over the epoch caps, which can take longer than one invocation, run as stored tasks in the `serial` or `parallel` [rebuild mode](builder.md#rebuild-modes) on the same functions: an invocation that returns `inProgress` or fails with [`QuarryYield`](#the-build-host) is started again at once by whatever runs the function, and the sweep resumes any job left behind |
 | `run_rebuild_task` | `quarry build --rebuild-mode parallel --rebuild-workers <n>`, which runs that many tasks at once in child processes | A function that the build function's `run_rebuild_tasks` hook invokes once per task, so a stage's tasks run on many instances at once |
 | `gc` | `quarry gc <index>`, which also sweeps the serving tier | **Planned, not built:** a scheduled Lambda function, one run of which each day also sweeps the serving tier ([data objects](garbage-collection.md#step-3-data-objects)). `quarry-lambda` has no gc host; until it does, a deployment's own program calls `Engine::gc_with` |
@@ -257,7 +258,7 @@ host also reports [`QuarryYield`](#the-build-host).
 
 ### The query host
 
-The event is a search or a get by ID, each with an optional `mode`:
+The event is a search, a get by ID, or a suggest, each with an optional `mode`:
 
 ```json
 { "request": { "index": "articles", "tokens": { "exact": [ "solar" ] } }, "mode": "warm" }
@@ -267,8 +268,13 @@ The event is a search or a get by ID, each with an optional `mode`:
 { "get": { "index": "articles", "ids": [ "doc-48112" ], "epoch": 42, "claims": [] }, "mode": "warm" }
 ```
 
+```json
+{ "suggest": { "index": "articles", "tokens": { "exact": [ "solr" ] }, "repair": { "variant": "exact" } } }
+```
+
 `request` is a [search request](query.md#request). In `get`, `epoch` and `claims` are
-optional. An event with both is a get, and one with neither fails. `mode` picks what the
+optional. `suggest` is a search request too. An event with `get` is a get, else one with
+`suggest` is a suggest, and one with none of the three fails. `mode` picks what the
 call reuses, and a deployment's own queries usually want `warm`:
 
 | `mode` | What the call uses |
@@ -280,7 +286,8 @@ call reuses, and a deployment's own queries usually want `warm`:
 The answer holds the fields below, plus the result. A search's result is the
 [response](query.md#response)'s `epoch`, `reads`, `candidates`, `hits`, and `belowFloor`,
 `facets`, and `rewrites` when set, without `index` or `depth`. A get's result is the [get
-response](query.md#get-by-id).
+response](query.md#get-by-id), and a suggest's is the [suggest
+response](query.md#suggestions-without-a-search).
 
 | Field | Meaning |
 | --- | --- |

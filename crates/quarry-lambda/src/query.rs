@@ -42,6 +42,9 @@ fn get_environment() -> &'static str {
 struct QueryEvent {
    request: Option<Value>,
    get: Option<GetEvent>,
+
+   /// A search request whose rewrites to list, with no search.
+   suggest: Option<Value>,
    mode: Option<String>,
 }
 
@@ -255,10 +258,11 @@ impl QueryHost {
       let event: QueryEvent = serde_json::from_value(payload).map_err(|err| failure(format!("not a query event: {err}")))?;
       let mode = event.mode.unwrap_or_else(|| "cold".to_string());
       let engine = self.get_engine(&mode).await;
-      let mut out = match (event.request, event.get) {
-         (_, Some(get)) => run_get(&engine, get).await?,
-         (Some(request), None) => run_search(&engine, request).await?,
-         (None, None) => return Err(failure("a query event needs a request or a get")),
+      let mut out = match (event.request, event.get, event.suggest) {
+         (_, Some(get), _) => run_get(&engine, get).await?,
+         (_, None, Some(request)) => run_suggest(&engine, request).await?,
+         (Some(request), None, None) => run_search(&engine, request).await?,
+         (None, None, None) => return Err(failure("a query event needs a request, a get, or a suggest")),
       };
 
       // A cold engine's connections close as it and its stores drop here.
@@ -311,11 +315,20 @@ async fn run_search(engine: &Engine, request: Value) -> Result<Map<String, Value
    Ok(out)
 }
 
-async fn run_get(engine: &Engine, get: GetEvent) -> Result<Map<String, Value>, Diagnostic> {
-   let response = engine.get(&get.index, &get.ids, get.epoch, get.claims).await.map_err(failure)?;
-
-   match serde_json::to_value(&response).map_err(failure)? {
+/// A response's fields, or the response under `result` when it is not an object.
+fn to_fields<T: serde::Serialize>(response: &T) -> Result<Map<String, Value>, Diagnostic> {
+   match serde_json::to_value(response).map_err(failure)? {
       Value::Object(fields) => Ok(fields),
       other => Ok(Map::from_iter([("result".to_string(), other)])),
    }
+}
+
+async fn run_suggest(engine: &Engine, request: Value) -> Result<Map<String, Value>, Diagnostic> {
+   let request: SearchRequest = serde_json::from_value(request).map_err(|err| failure(format!("not a search request: {err}")))?;
+
+   to_fields(&engine.suggest(request).await.map_err(failure)?)
+}
+
+async fn run_get(engine: &Engine, get: GetEvent) -> Result<Map<String, Value>, Diagnostic> {
+   to_fields(&engine.get(&get.index, &get.ids, get.epoch, get.claims).await.map_err(failure)?)
 }

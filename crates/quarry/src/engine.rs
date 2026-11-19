@@ -23,7 +23,8 @@ use crate::ids::ksuid::{generate_ksuid, RandomSource, SystemRandom};
 use crate::manifest::manifest::{get_epoch_from_log_key, get_log_key, parse_created_at_millis, parse_manifest};
 use crate::manifest::segment_entry::ObjectRole;
 use crate::query::get::{get_epoch, GetResponse};
-use crate::query::request::{normalize_request, Claim, SearchRequest};
+use crate::query::request::{normalize_request, Claim, NormalizedRequest, SearchRequest};
+use crate::query::rewrite::{suggest_epoch, SuggestResponse};
 use crate::query::search::{search_epoch, EpochView, SearchContext, SearchResponse};
 use crate::query::segment_reader::{CachedObject, TieredStore};
 use crate::storage::blob_store::BlobStore;
@@ -177,6 +178,13 @@ impl Engine {
 
    /// Run one query (docs/query.md#request).
    pub async fn search(&self, request: SearchRequest) -> Result<SearchResponse> {
+      let (manifest, normalized) = self.resolve_request(&request).await?;
+
+      search_epoch(&self.context, &manifest.view, normalized).await
+   }
+
+   /// Record a request and resolve its epoch, the newest when it names none, and its defaults.
+   async fn resolve_request(&self, request: &SearchRequest) -> Result<(Arc<CachedManifest>, NormalizedRequest)> {
       self.record_query(&request.index);
 
       let epoch = match request.epoch {
@@ -184,9 +192,17 @@ impl Engine {
          None => self.get_newest_epoch(&request.index).await?,
       };
       let manifest = self.get_manifest(&request.index, epoch).await?;
-      let normalized = normalize_request(&request, &manifest.view.schema)?;
+      let normalized = normalize_request(request, &manifest.view.schema)?;
 
-      search_epoch(&self.context, &manifest.view, normalized).await
+      Ok((manifest, normalized))
+   }
+
+   /// List the words a request's wildcards and repair would change, without searching
+   /// (docs/query.md#suggestions-without-a-search).
+   pub async fn suggest(&self, request: SearchRequest) -> Result<SuggestResponse> {
+      let (manifest, normalized) = self.resolve_request(&request).await?;
+
+      suggest_epoch(&self.context, &manifest.view, normalized).await
    }
 
    /// The serving-tier objects a query of an index's newest epoch may read, with their sizes

@@ -904,6 +904,14 @@ them. Nothing changes unless the request asks.
 
 The merged word lists of an epoch are read once per worker and cached.
 
+## Suggestions without a search
+
+`suggest(request)` takes a search request and returns only the rewrites its wildcards and
+repair would make, as `{ "index", "epoch", "rewrites" }`, without searching. Quarry can't
+analyze a replacement, so a caller that wants a repaired word in every variant (stemmed
+forms too) asks for suggestions, analyzes the suggested words its own way, and sends a
+new search.
+
 ## Get by ID
 
 `get(index, ids, epoch: Option<u64>, claims)` fetches documents by ID. For each ID that is
