@@ -332,6 +332,15 @@ The build host invokes this function once per task. The event is the task as the
 stored it, and the answer is `{ "ms": <wall time> }`. A failed task is a function failure,
 which fails the build host's stage.
 
+## The Node.js binding
+
+The `quarry-node` crate is a host for Node.js programs: the npm package
+`@silvermine/quarry`. One `Quarry` object holds one engine and one producer, and gives a
+JavaScript program the producer API and the `search`, `suggest`, `get`, `build`, and `gc`
+entry points in its own process. The package also contains the Lambda hosts' `bootstrap`
+for Linux x64. The [binding's README](../crates/quarry-node/README.md) describes its
+options, how to build it, and what it does not include.
+
 ## The safety allow list
 
 Local against remote is the one mode where a developer's laptop holds credentials that can

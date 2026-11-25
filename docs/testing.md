@@ -134,7 +134,10 @@ They need no network and no cloud account.
      replica, the LRU cache, and index heat.
    * **Hosts.** In `quarry-cli`, the allow list, watcher wake-ups and debouncing, reading
      `quarry load` input, and the options passed to child processes. In `quarry-lambda`,
-     which indexes an S3 event notification wakes.
+     which indexes an S3 event notification wakes. In `quarry-node`, the error codes and
+     the range of a version; `npm test` in that crate, after `npm run build`, runs a
+     replace, a build, queries, and garbage collection through the binding over local
+     folders.
 
 ## Golden tests
 
