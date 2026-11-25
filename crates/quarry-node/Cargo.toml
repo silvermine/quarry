@@ -1,0 +1,27 @@
+[package]
+name = "quarry-node"
+description = "Node.js binding for Quarry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[dependencies]
+aws-config = { version = "1", default-features = false, features = [ "rustls", "rt-tokio", "behavior-version-latest" ] }
+aws-sdk-s3 = { version = "1", default-features = false, features = [ "rustls", "rt-tokio" ] }
+indexmap = { version = "2", features = [ "serde" ] }
+napi = { version = "2.16.17", default-features = false, features = [ "napi4", "tokio_rt" ] }
+napi-derive = "2.16.13"
+quarry = { path = "../quarry", package = "silvermine-quarry" }
+rustls = { version = "0.23", default-features = false, features = [ "ring", "std", "tls12" ] }
+serde = { version = "1", features = [ "derive" ] }
+serde_json = { version = "1", features = [ "preserve_order", "float_roundtrip" ] }
+tokio = { version = "1", features = [ "rt", "sync" ] }
+
+[build-dependencies]
+napi-build = "2.3.1"

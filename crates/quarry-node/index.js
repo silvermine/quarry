@@ -1,0 +1,155 @@
+'use strict';
+
+const path = require('path');
+
+// The binaries this package ships, by Node's platform and architecture. Lambda runs
+// Linux on glibc, which is what the linux build links against.
+const BINARIES = {
+   'darwin-arm64': 'quarry-node.darwin-arm64.node',
+   'linux-x64': 'quarry-node.linux-x64-gnu.node',
+};
+
+const binary = BINARIES[`${process.platform}-${process.arch}`];
+
+if (!binary) {
+   throw new Error(`@silvermine/quarry has no binary for ${process.platform}-${process.arch}`);
+}
+
+const native = require(path.join(__dirname, binary));
+
+function invalidArg(message) {
+   const error = new TypeError(message);
+
+   error.code = 'InvalidArg';
+   return error;
+}
+
+// Requests, documents, and options cross into Rust as JSON text.
+function toJson(value, name) {
+   const json = JSON.stringify(value);
+
+   if (typeof json !== 'string') {
+      throw invalidArg(`${name} must be a value that JSON can hold; it is ${String(value)}`);
+   }
+
+   return json;
+}
+
+function toOptionalJson(value, name) {
+   return value === undefined ? undefined : toJson(value, name);
+}
+
+// A napi `async` method can reject only with napi's own status, so every native method
+// resolves with either its result as JSON text or Quarry's error as a value, and this
+// rejects with an `Error` whose `code` names the kind of failure.
+async function settle(pending) {
+   const { value, error } = await pending;
+
+   if (error) {
+      const thrown = new Error(error.message);
+
+      thrown.code = error.code;
+      throw thrown;
+   }
+
+   return typeof value === 'string' ? JSON.parse(value) : undefined;
+}
+
+class Transaction {
+
+   #native;
+
+   constructor(nativeTransaction) {
+      this.#native = nativeTransaction;
+   }
+
+   async upsert(document, version) {
+      await settle(this.#native.upsert(toJson(document, 'document'), version));
+   }
+
+   async delete(id, version) {
+      await settle(this.#native.delete(id, version));
+   }
+
+   async deleteWhere(filters, version) {
+      await settle(this.#native.deleteWhere(toJson(filters, 'filters'), version));
+   }
+
+   async setAnalysis(fingerprints) {
+      await settle(this.#native.setAnalysis(toJson(fingerprints, 'fingerprints')));
+   }
+
+   async flush() {
+      await settle(this.#native.flush());
+   }
+
+   async commit() {
+      return settle(this.#native.commit());
+   }
+
+}
+
+class Quarry {
+
+   #native;
+
+   constructor(nativeQuarry) {
+      this.#native = nativeQuarry;
+   }
+
+   async begin(indexId) {
+      const transaction = this.#native.transaction();
+
+      await settle(transaction.begin(indexId));
+      return new Transaction(transaction);
+   }
+
+   async beginReplace(indexId, options) {
+      const transaction = this.#native.transaction();
+
+      await settle(transaction.beginReplace(indexId, toOptionalJson(options, 'options')));
+      return new Transaction(transaction);
+   }
+
+   async status(indexId, commitId) {
+      return settle(this.#native.status(indexId, commitId));
+   }
+
+   async setSettings(indexId, settings) {
+      return settle(this.#native.setSettings(indexId, toJson(settings, 'settings')));
+   }
+
+   async search(request) {
+      return settle(this.#native.search(toJson(request, 'request')));
+   }
+
+   async suggest(request) {
+      return settle(this.#native.suggest(toJson(request, 'request')));
+   }
+
+   async get(indexId, ids, options) {
+      return settle(this.#native.get(indexId, ids, toOptionalJson(options, 'options')));
+   }
+
+   async build(indexId) {
+      return settle(this.#native.build(indexId));
+   }
+
+   async gc(indexId) {
+      return settle(this.#native.gc(indexId));
+   }
+
+}
+
+async function open(options) {
+   const quarry = new native.Quarry();
+
+   await settle(quarry.open(toJson(options, 'options')));
+   return new Quarry(quarry);
+}
+
+module.exports = {
+   open,
+   Quarry,
+   Transaction,
+};

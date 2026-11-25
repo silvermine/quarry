@@ -1,0 +1,7 @@
+# Built by scripts/build.mjs
+*.node
+/lambda/
+/LICENSE
+
+node_modules/
+*.tgz
