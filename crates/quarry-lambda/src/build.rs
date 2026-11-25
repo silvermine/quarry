@@ -52,6 +52,7 @@ pub struct BuildHost {
    serving: Arc<dyn BlobStore>,
    lambda: aws_sdk_lambda::Client,
    task_function: Option<String>,
+   max_segment_units: Option<u64>,
 }
 
 /// The builder's view of one invocation: how long it has left, and the task function
@@ -190,6 +191,7 @@ impl BuildHost {
          serving: Arc::new(S3BlobStore::new(client, settings.serving_bucket)),
          lambda: aws_sdk_lambda::Client::new(&config),
          task_function: settings.task_function,
+         max_segment_units: settings.max_segment_units,
       }
    }
 
@@ -220,6 +222,7 @@ impl BuildHost {
       let engine = Engine::new(EngineOptions {
          host: Some(host),
          rebuild_mode: Some(RebuildMode::Parallel),
+         max_segment_units: self.max_segment_units,
          ..EngineOptions::new(self.durable.clone(), self.serving.clone())
       });
 

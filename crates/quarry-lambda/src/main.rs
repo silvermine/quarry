@@ -6,7 +6,7 @@
 //! * `task` runs one stored rebuild task ([`task`]).
 //!
 //! Every host reads `DURABLE_BUCKET`, `SERVING_BUCKET`, `THREADS`, `MAX_SOCKETS`, and
-//! `CACHE_MB`; the query host also reads `REPLICA_MB`, `REPLICA_STREAMS`,
+//! `CACHE_MB`; the build and task hosts also read `MAX_SEGMENT_UNITS`; the query host also reads `REPLICA_MB`, `REPLICA_STREAMS`,
 //! `REPLICA_MIN_QUERIES`, `DISK_CACHE_MB`, `HOT_INDEXES` (which turns on query counts
 //! per index), `WARM_INDEXES` (indexes to copy to the replica as an environment starts,
 //! most wanted first), and `WARM_AFTER_MS` (how long after each response background
@@ -41,6 +41,7 @@ pub struct Settings {
    pub hot_indexes: Option<usize>,
    pub warm_indexes: Vec<String>,
    pub warm_after: std::time::Duration,
+   pub max_segment_units: Option<u64>,
 }
 
 pub fn env_opt<T: std::str::FromStr>(name: &str) -> Option<T> {
@@ -134,6 +135,7 @@ fn read_settings() -> Result<Settings, Error> {
       hot_indexes: env_opt("HOT_INDEXES"),
       warm_indexes: env_list("WARM_INDEXES"),
       warm_after: std::time::Duration::from_millis(env_or("WARM_AFTER_MS", 5000)),
+      max_segment_units: env_opt::<u64>("MAX_SEGMENT_UNITS").filter(|units| *units > 0),
    })
 }
 

@@ -241,6 +241,7 @@ A number that does not parse counts as unset. Every host needs both buckets.
 | `DURABLE_BUCKET` | Every host | Required | The durable tier's bucket |
 | `SERVING_BUCKET` | Every host | Required | The serving tier's bucket. The query host reads it through the S3 Express One Zone adapter, and the other hosts through the S3 adapter |
 | `THREADS` | Every host | 1 | Runtime worker threads. 1 runs a single-threaded runtime |
+| `MAX_SEGMENT_UNITS` | Build, task | The builder's default | The most units (documents plus children) one segment of a rebuild or a merge holds, which bounds the memory of the task that writes it ([rebuild modes](builder.md#rebuild-modes)). Lower it for an index with large documents |
 | `MAX_SOCKETS` | Query | 64 | Serving-tier reads in flight at once |
 | `CACHE_MB` | Query | The engine's default | The in-memory block cache's size, in MiB ([the caches](query.md#the-caches)) |
 | `WARM_SERVING` | Query | On | Opens the serving tier's connection and session as an engine starts, while a cold query lists the log. Only `false` turns it off |
