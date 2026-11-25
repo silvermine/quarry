@@ -276,7 +276,7 @@ feature keeps the cloud SDK out of every build that does not need it:
 
 | Crate | Contents |
 | --- | --- |
-| `quarry` | The library. Its core: formats, manifest and commit log, query, build, gc, cache, metrics, and the `BlobStore` and `Clock` interfaces. Its `producer` module, the producer API (`Producer` and `Transaction`): validation against the live schema, parts and commit records, replaces, synonym sets, and transaction status. Its `storage` module's file-system `BlobStore`. Its `testing` module: in-memory store, counting store, latency store, and fixed clock |
+| `quarry` | The library. Its Cargo package is `silvermine-quarry`, and code imports it as `quarry`. Its core: formats, manifest and commit log, query, build, gc, cache, metrics, and the `BlobStore` and `Clock` interfaces. Its `producer` module, the producer API (`Producer` and `Transaction`): validation against the live schema, parts and commit records, replaces, synonym sets, and transaction status. Its `storage` module's file-system `BlobStore`. Its `testing` module: in-memory store, counting store, latency store, and fixed clock |
 | `quarry` with feature `s3` | The S3 and S3 Express One Zone `BlobStore` adapters: everything in the library that needs the AWS SDK. The feature is on by default; a build without it, such as a local-only tool, compiles no cloud SDK at all |
 | `quarry-cli` | The `quarry` command-line tool, including the file-system watcher, the poller, and the sweep behind `quarry build --watch` |
 | `quarry-lambda` | [Lambda hosts](run-modes.md#lambda-hosts) for search, build, and stored rebuild tasks. **Planned, not built:** a gc host |

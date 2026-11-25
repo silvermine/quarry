@@ -19,7 +19,7 @@ aws-sdk-s3 = { version = "1", default-features = false, features = [ "rustls", "
 clap = { version = "4", features = [ "derive", "env" ] }
 futures = "0.3"
 notify = "8"
-quarry = { path = "../quarry" }
+quarry = { path = "../quarry", package = "silvermine-quarry" }
 serde = "1"
 serde_json = { version = "1", features = [ "preserve_order", "float_roundtrip" ] }
 tokio = { version = "1", features = [ "macros", "process", "rt-multi-thread", "signal", "sync", "time" ] }

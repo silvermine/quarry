@@ -1810,43 +1810,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "quarry"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "aws-config",
- "aws-sdk-s3",
- "base64 0.22.1",
- "bytes",
- "flate2",
- "futures",
- "getrandom 0.4.3",
- "hashbrown",
- "hex",
- "hmac 0.12.1",
- "http-body-util",
- "hyper 1.12.0",
- "hyper-rustls 0.27.10",
- "hyper-util",
- "indexmap",
- "md-5 0.10.6",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror",
- "time",
- "tokio",
- "unicode-normalization",
-]
-
-[[package]]
 name = "quarry-bench"
 version = "0.0.0"
 dependencies = [
  "libc",
- "quarry",
  "serde",
  "serde_json",
+ "silvermine-quarry",
  "tokio",
 ]
 
@@ -1861,9 +1831,9 @@ dependencies = [
  "clap",
  "futures",
  "notify",
- "quarry",
  "serde",
  "serde_json",
+ "silvermine-quarry",
  "tokio",
 ]
 
@@ -1880,10 +1850,10 @@ dependencies = [
  "lambda_runtime",
  "lambda_runtime_api_client",
  "libc",
- "quarry",
  "rustls 0.23.46",
  "serde",
  "serde_json",
+ "silvermine-quarry",
  "tokio",
 ]
 
@@ -2214,6 +2184,36 @@ checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
 dependencies = [
  "errno",
  "libc",
+]
+
+[[package]]
+name = "silvermine-quarry"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "aws-config",
+ "aws-sdk-s3",
+ "base64 0.22.1",
+ "bytes",
+ "flate2",
+ "futures",
+ "getrandom 0.4.3",
+ "hashbrown",
+ "hex",
+ "hmac 0.12.1",
+ "http-body-util",
+ "hyper 1.12.0",
+ "hyper-rustls 0.27.10",
+ "hyper-util",
+ "indexmap",
+ "md-5 0.10.6",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "time",
+ "tokio",
+ "unicode-normalization",
 ]
 
 [[package]]

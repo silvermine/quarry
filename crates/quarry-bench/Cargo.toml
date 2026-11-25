@@ -7,7 +7,7 @@ description = "Checks the Rust query path against TypeScript golden results and 
 
 [dependencies]
 libc = "0.2"
-quarry = { path = "../quarry" }
+quarry = { path = "../quarry", package = "silvermine-quarry" }
 serde = { version = "1", features = [ "derive" ] }
 serde_json = { version = "1", features = [ "float_roundtrip" ] }
 tokio = { version = "1", features = [ "macros", "rt", "rt-multi-thread" ] }
