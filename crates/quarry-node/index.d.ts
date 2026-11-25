@@ -168,6 +168,12 @@ export class Transaction {
    /** Records the analysis fingerprint of each field variant's tokens. */
    setAnalysis(fingerprints: Record<string, string>): Promise<void>;
 
+   /**
+    * Changes index settings (docs/builder.md) as of the epoch that applies the transaction.
+    * A replace that creates an index sets them for its first epoch.
+    */
+   setSettings(settings: Record<string, number>): Promise<void>;
+
    /** Waits for every part written so far. Optional: `commit` waits too. */
    flush(): Promise<void>;
 

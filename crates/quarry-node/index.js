@@ -79,6 +79,10 @@ class Transaction {
       await settle(this.#native.setAnalysis(toJson(fingerprints, 'fingerprints')));
    }
 
+   async setSettings(settings) {
+      await settle(this.#native.setSettings(toJson(settings, 'settings')));
+   }
+
    async flush() {
       await settle(this.#native.flush());
    }

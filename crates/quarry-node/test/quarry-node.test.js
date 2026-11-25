@@ -118,6 +118,8 @@ test('commits changes to the index, and maintains it', async () => {
    await transaction.upsert(makeDocument('tide', 'Harbor Tide Tables', [ 'travel' ]));
    await transaction.delete('bridge');
    await transaction.setAnalysis({ 'title.exact': 'v1:0123456789abcdef' });
+   await transaction.setSettings({ maxOpsPerEpoch: 5000 });
+   await assert.rejects(transaction.setSettings({ maxOpsPerEpoch: 1 }), { code: 'InvalidRequest' });
    await transaction.flush();
 
    const commitId = await transaction.commit();

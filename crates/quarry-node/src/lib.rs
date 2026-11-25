@@ -270,6 +270,12 @@ impl Transaction {
          .await
    }
 
+   async fn try_set_settings(&self, settings: String) -> Settled {
+      let settings: IndexMap<String, f64> = from_json(&settings, "a map of setting names to numbers")?;
+
+      self.change(|transaction| transaction.set_settings(&settings)).await
+   }
+
    async fn try_flush(&self) -> Settled {
       self.open.lock().await.as_mut().ok_or_else(not_open)?.flush().await?;
       Ok(None)
@@ -313,6 +319,11 @@ impl Transaction {
    #[napi]
    pub async fn set_analysis(&self, fingerprints: String) -> Result<JsOutcome> {
       settle(self.try_set_analysis(fingerprints).await)
+   }
+
+   #[napi]
+   pub async fn set_settings(&self, settings: String) -> Result<JsOutcome> {
+      settle(self.try_set_settings(settings).await)
    }
 
    #[napi]
