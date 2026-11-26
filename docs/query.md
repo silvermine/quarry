@@ -457,16 +457,23 @@ is honored while its log entry, `log/{epoch}.json`, exists. Garbage collection d
 entry in its first run after the epoch leaves the retention set
 ([Garbage collection](garbage-collection.md)).
 
-A pinned request skips step 1's listing and uses its epoch's cached manifest, or else
-reads `log/{epoch}.json`. A missing entry fails the request with NotFound, the same error
-as a missing index, and so does a block read of collected objects.
+A pinned request uses its epoch's cached manifest, or else reads `log/{epoch}.json`. A
+missing entry fails the request with NotFound, the same error as a missing index, and so
+does a block read of collected objects.
+
+**A pin has an age limit.** A worker honors a pin only while the epoch is the newest that
+the worker knows, or was replaced no more than `rollbackSeconds` ago. The worker reads the
+time of the replacement from the manifest of the next epoch. An older pin fails with
+NotFound, also when the worker still has the old manifest and its objects in a cache. This
+limits how long a caller can read a deleted document, or a document with its old
+audiences, through a pin. A host that needs a shorter limit must not pass `epoch` from
+its callers.
 
 **Planned, not built:** the `head` check and HTTP 410 below. The engine makes no `head`
 request for a pinned epoch and has no distinct error for one that is gone. As designed:
 
    * A worker checks that a pinned epoch's log entry still exists with a metadata request
-     (`head`) on `log/{epoch}.json`, at most once per refresh interval per pinned epoch. A
-     pinned request skips step 1's listing entirely.
+     (`head`) on `log/{epoch}.json`, at most once per refresh interval per pinned epoch.
    * If the log entry no longer exists, the request gets HTTP 410 Gone.
    * If the entry exists but any block read in the query returns NotFound, the request
      also gets HTTP 410 Gone. That can happen only when garbage collection removed the

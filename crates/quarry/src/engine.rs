@@ -189,10 +189,7 @@ impl Engine {
    async fn resolve_request(&self, request: &SearchRequest) -> Result<(Arc<CachedManifest>, NormalizedRequest)> {
       self.record_query(&request.index);
 
-      let epoch = match request.epoch {
-         Some(epoch) => epoch as u64,
-         None => self.get_newest_epoch(&request.index).await?,
-      };
+      let epoch = self.resolve_epoch(&request.index, request.epoch.map(|epoch| epoch as u64)).await?;
       let manifest = self.get_manifest(&request.index, epoch).await?;
       let normalized = normalize_request(request, &manifest.view.schema)?;
 
@@ -264,10 +261,7 @@ impl Engine {
    pub async fn get(&self, index_id: &str, ids: &[String], epoch: Option<u64>, claims: Option<Vec<Claim>>) -> Result<GetResponse> {
       self.record_query(index_id);
 
-      let epoch = match epoch {
-         Some(epoch) => epoch,
-         None => self.get_newest_epoch(index_id).await?,
-      };
+      let epoch = self.resolve_epoch(index_id, epoch).await?;
       let manifest = self.get_manifest(index_id, epoch).await?;
 
       get_epoch(&self.context, &manifest.view, ids, claims.as_deref().unwrap_or(&[])).await
@@ -325,6 +319,31 @@ impl Engine {
          rebuild_budget_millis: self.rebuild_budget_millis.map(|millis| millis as i64),
          ..BuilderOptions::new(self.durable.clone(), self.serving.clone())
       })
+   }
+
+   /// The epoch a request reads: the newest, or the epoch it pins. A pin is honored while
+   /// the epoch is the newest, or was replaced no more than `rollbackSeconds` ago, which
+   /// is how long garbage collection keeps it (docs/query.md#pinned-epochs). An older pin
+   /// is refused as a missing epoch is, so a caller cannot read old content, or content
+   /// with old audiences, for longer than that.
+   async fn resolve_epoch(&self, index_id: &str, pinned: Option<u64>) -> Result<u64> {
+      let newest = self.get_newest_epoch(index_id).await?;
+      let Some(pinned) = pinned.filter(|pinned| *pinned < newest) else {
+         return Ok(pinned.unwrap_or(newest));
+      };
+      let gone = || QuarryError::NotFound(format!("epoch {pinned} of {index_id} is too old to pin"));
+      let replacement = match self.get_manifest(index_id, pinned + 1).await {
+         Ok(manifest) => manifest,
+         Err(QuarryError::NotFound(_)) => return Err(gone()),
+         Err(err) => return Err(err),
+      };
+      let settings = get_effective_settings(self.get_manifest(index_id, newest).await?.settings.as_ref());
+      let replaced_for = (self.clock.now() - replacement.view.created_at_millis) as f64;
+
+      match replaced_for > settings.rollback_seconds * 1000.0 {
+         true => Err(gone()),
+         false => Ok(pinned),
+      }
    }
 
    async fn get_newest_epoch(&self, index_id: &str) -> Result<u64> {
