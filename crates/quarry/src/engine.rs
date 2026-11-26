@@ -441,6 +441,9 @@ mod tests {
             Filter::NoneOf { field, values } => {
                json!({ "kind": "noneOf", "field": field, "values": values })
             }
+            Filter::StartsWith { field, prefixes } => {
+               json!({ "kind": "startsWith", "field": field, "prefixes": prefixes })
+            }
             Filter::Range { field, bounds } => {
                let mut value = json!({ "kind": "range", "field": field });
 

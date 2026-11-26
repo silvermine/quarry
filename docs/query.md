@@ -608,12 +608,16 @@ engine never clamps or ignores an out-of-range value.
      still count in the `adjacent` phrase check, which uses the token sequence as given.
      Pair terms and the `proximity` phrase check use distinct words: entries holding the
      same alternatives, in any order, are one word.
-   * **Filters.** A `keyword` field takes one of `anyOf` and `noneOf`, each an array of
-     strings. With `anyOf`, a document passes when any of its values is in the array; with
-     `noneOf`, when none is, so a document with no value passes. A `date` or `number`
+   * **Filters.** A `keyword` field takes one of `anyOf`, `noneOf`, and `startsWith`,
+     each an array of strings. With `anyOf`, a document passes when any of its values is
+     in the array; with `noneOf`, when none is, so a document with no value passes. With
+     `startsWith`, a document passes when any of its values starts with any string in the
+     array; no string can be empty, and a value equal to a string passes. The comparison
+     is by bytes, so to match a path and everything below it, end the string with the
+     path separator. A `date` or `number`
      field takes any of `gt`, `gte`, `lt`, and `lte`; dates are ISO 8601 as in upsert
-     operations ([Producers](producers.md)). A document with no value fails an `anyOf` or
-     range filter.
+     operations ([Producers](producers.md)). A document with no value fails an `anyOf`,
+     `startsWith`, or range filter.
    * **Claims are trusted input.** The API layer derives them from the caller's verified
      credentials, never from request parameters an end user controls. A claim has a
      `type`, a `value`, and `attributes` mapping attribute names to strings

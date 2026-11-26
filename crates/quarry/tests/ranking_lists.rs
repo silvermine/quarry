@@ -107,6 +107,46 @@ async fn none_of_keeps_documents_without_the_values_or_any_value() {
 }
 
 #[tokio::test]
+async fn starts_with_keeps_documents_with_a_value_under_a_prefix() {
+   let engine = build_engine(&[
+      make_document("plain", "harbor", &[], &[0], &[0]),
+      make_document("book", "harbor", &["/library/books/one"], &[0], &[0]),
+      make_document("video", "harbor", &["/library/videos/two"], &[0], &[0]),
+      make_document("both", "harbor", &["/news/three", "/library/books/four"], &[0], &[0]),
+      make_document("near", "harbor", &["/library/booksellers"], &[0], &[0]),
+   ])
+   .await;
+   let list = |prefixes: Value| {
+      let request = json!({ "tokens": { "exact": [ "harbor" ] }, "filters": [ { "field": "tag", "startsWith": prefixes } ] });
+
+      async {
+         let mut ids = list_ids(&engine, request).await;
+
+         ids.sort();
+         ids
+      }
+   };
+
+   assert_eq!(list(json!(["/library/books/"])).await, vec!["book", "both"]);
+   assert_eq!(list(json!(["/library/books/", "/library/videos/"])).await, vec!["book", "both", "video"]);
+   assert_eq!(list(json!(["/library/books/one"])).await, vec!["book"]);
+   assert!(list(json!(["/nothing/"])).await.is_empty());
+   assert!(list(json!([])).await.is_empty());
+}
+
+#[tokio::test]
+async fn starts_with_takes_no_empty_string_and_no_other_keyword_test() {
+   let engine = build_engine(&[make_document("a", "harbor", &["x"], &[0], &[0])]).await;
+
+   for filter in [json!({ "field": "tag", "startsWith": [ "" ] }), json!({ "field": "tag", "startsWith": [ "x" ], "anyOf": [ "x" ] })] {
+      let request = json!({ "index": "test", "tokens": { "exact": [ "harbor" ] }, "filters": [ filter ] });
+      let parsed: SearchRequest = serde_json::from_value(request).unwrap();
+
+      assert!(engine.search(parsed).await.is_err());
+   }
+}
+
+#[tokio::test]
 async fn a_keyword_filter_takes_one_of_any_of_and_none_of() {
    let engine = build_engine(&[make_document("a", "harbor", &[], &[0], &[0])]).await;
    let both = json!({ "index": "test", "tokens": { "exact": [ "harbor" ] }, "filters": [ { "field": "tag", "anyOf": [ "x" ], "noneOf": [ "y" ] } ] });

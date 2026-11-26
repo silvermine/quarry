@@ -279,7 +279,9 @@ impl SegmentState {
 
    async fn load_filter(reader: &SegmentReader, filter: &Filter, schema: &IndexSchema) -> Result<FilterCheck> {
       let field_name = match filter {
-         Filter::AnyOf { field, .. } | Filter::NoneOf { field, .. } | Filter::Range { field, .. } => field,
+         Filter::AnyOf { field, .. } | Filter::NoneOf { field, .. } | Filter::StartsWith { field, .. } | Filter::Range { field, .. } => {
+            field
+         }
       };
 
       let Some(kind) = schema.fields.get(field_name.as_str()).and_then(FieldDefinition::fast_value_kind) else {
@@ -288,18 +290,22 @@ impl SegmentState {
 
       let column = reader.get_fast_column(field_name, kind).await?;
 
-      let (Filter::AnyOf { values, .. } | Filter::NoneOf { values, .. }) = filter else {
+      if let Filter::Range { .. } = filter {
          return Ok(FilterCheck { filter: filter.clone(), column, allowed_ids: None });
-      };
+      }
 
       let strings = match column {
          Some(_) => reader.get_keyword_strings(field_name).await?,
          None => Arc::new(Vec::new()),
       };
 
-      let wanted: HashSet<&str> = values.iter().map(String::as_str).collect();
+      let wanted: HashSet<&str> = match filter {
+         Filter::AnyOf { values, .. } | Filter::NoneOf { values, .. } => values.iter().map(String::as_str).collect(),
+         _ => HashSet::new(),
+      };
 
-      let allowed_ids = strings.iter().enumerate().filter(|(_, value)| wanted.contains(value.as_str())).map(|(id, _)| id as u32).collect();
+      let selected = strings.iter().enumerate().filter(|(_, value)| SegmentState::selects(filter, &wanted, value));
+      let allowed_ids = selected.map(|(id, _)| id as u32).collect();
 
       Ok(FilterCheck { filter: filter.clone(), column, allowed_ids: Some(allowed_ids) })
    }
@@ -396,6 +402,15 @@ impl SegmentState {
       }
    }
 
+   /// Whether a keyword filter names this value: one of its wanted values, or a value that
+   /// starts with one of its prefixes.
+   fn selects(filter: &Filter, wanted: &HashSet<&str>, value: &str) -> bool {
+      match filter {
+         Filter::StartsWith { prefixes, .. } => prefixes.iter().any(|prefix| value.starts_with(prefix.as_str())),
+         _ => wanted.contains(value),
+      }
+   }
+
    /// Whether a document holds one of a keyword filter's values, or `None` if its values
    /// cannot be read; a filter rejects such a document, whichever way it points.
    fn holds_filter_value(check: &FilterCheck, column: &FastValueColumn, ordinal: u32) -> Option<bool> {
@@ -411,7 +426,9 @@ impl SegmentState {
       };
 
       let bounds = match &check.filter {
-         Filter::AnyOf { .. } => return SegmentState::holds_filter_value(check, column, ordinal).unwrap_or(false),
+         Filter::AnyOf { .. } | Filter::StartsWith { .. } => {
+            return SegmentState::holds_filter_value(check, column, ordinal).unwrap_or(false);
+         }
          Filter::NoneOf { .. } => return SegmentState::holds_filter_value(check, column, ordinal) == Some(false),
          Filter::Range { bounds, .. } => bounds,
       };

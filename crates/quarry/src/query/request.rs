@@ -40,6 +40,8 @@ pub struct FilterInput {
    #[serde(default)]
    pub none_of: Option<Vec<String>>,
    #[serde(default)]
+   pub starts_with: Option<Vec<String>>,
+   #[serde(default)]
    pub gt: Option<FilterBound>,
    #[serde(default)]
    pub gte: Option<FilterBound>,
@@ -308,6 +310,7 @@ pub struct SearchRequest {
 pub enum Filter {
    AnyOf { field: String, values: Vec<String> },
    NoneOf { field: String, values: Vec<String> },
+   StartsWith { field: String, prefixes: Vec<String> },
    Range { field: String, bounds: Bounds },
 }
 
@@ -666,10 +669,14 @@ fn normalize_filter(filter: &FilterInput, schema: &IndexSchema) -> Result<Filter
    };
 
    if let FieldDefinition::Keyword(_) = field {
-      return match (&filter.any_of, &filter.none_of) {
-         (Some(values), None) => Ok(Filter::AnyOf { field: filter.field.clone(), values: values.clone() }),
-         (None, Some(values)) => Ok(Filter::NoneOf { field: filter.field.clone(), values: values.clone() }),
-         _ => Err(invalid(format!("keyword filters take one of anyOf and noneOf: {}", filter.field))),
+      return match (&filter.any_of, &filter.none_of, &filter.starts_with) {
+         (Some(values), None, None) => Ok(Filter::AnyOf { field: filter.field.clone(), values: values.clone() }),
+         (None, Some(values), None) => Ok(Filter::NoneOf { field: filter.field.clone(), values: values.clone() }),
+         (None, None, Some(prefixes)) if prefixes.iter().all(|prefix| !prefix.is_empty()) => {
+            Ok(Filter::StartsWith { field: filter.field.clone(), prefixes: prefixes.clone() })
+         }
+         (None, None, Some(_)) => Err(invalid(format!("a startsWith filter takes no empty string: {}", filter.field))),
+         _ => Err(invalid(format!("keyword filters take one of anyOf, noneOf, and startsWith: {}", filter.field))),
       };
    }
 
