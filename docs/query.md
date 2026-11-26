@@ -620,6 +620,25 @@ engine never clamps or ignores an out-of-range value.
      `startsWith`, or range filter. A filter can also name an entry field, with the
      keyword tests. Such a filter is tested on each access entry of a document, together
      with the claims ([Permissions](formats/permissions.md#access-entries)).
+   * **Sizes.** These limits keep the work of one request bounded. A request over a limit
+     is refused, and is never cut short:
+
+     | What | Limit |
+     | --- | --- |
+     | Positions in each variant of `tokens`, `required`, `excluded`, and each entry of `requiredAny` | 1,000 |
+     | Entries of `requiredAny`, each of which names at least one word | 100 |
+     | `filters` | 100 |
+     | Values of one filter | 10,000 |
+     | `keywordMatch` clauses, and the values of each | 100 and 1,000 |
+     | `pins` | 1,000 |
+     | `prefix.tokens` | 100 |
+     | `repair.skip` | 1,000 |
+     | `claims` | 10,000 |
+     | Bytes in each token, filter value, keyword value, pin ID, and claim string | 1,024 |
+     | `vectorScanTarget` | 10,000,000 |
+     | `vectorOversample` and `vectorRowsPerDocument` | 1,000 |
+
+     `fields` names each field at most once.
    * **Claims are trusted input.** The API layer derives them from the caller's verified
      credentials, never from request parameters an end user controls. A claim has a
      `type`, a `value`, and `attributes` mapping attribute names to strings
@@ -942,7 +961,8 @@ The result names the epoch it read. An ID is eligible when the document:
 
 When the index has [access entries](formats/permissions.md#access-entries), each document
 also has `matchedEntries`: the entries that `claims` can see, as a search hit reports
-them. A get takes no filters.
+them. A get takes no filters. It takes at most 1,000 IDs, and its claims have the
+[limits](#request) of a search request.
 
 An ID that fails any of these is simply absent, so a caller cannot tell a document it may
 not see from one that does not exist. `epoch` pins an epoch as a search request's

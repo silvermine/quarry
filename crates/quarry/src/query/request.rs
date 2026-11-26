@@ -10,6 +10,7 @@ use crate::errors::{QuarryError, Result};
 use crate::formats::document_store::Tokens;
 use crate::formats::fast_values::FastValueKind;
 pub use crate::formats::permissions::Claim;
+use crate::formats::permissions::MAX_ATTRIBUTES;
 use crate::formats::token_position::TokenPosition;
 use crate::producer::format::decode_lenient_base64;
 use crate::query::sort::SortScalar;
@@ -576,6 +577,117 @@ fn check_range(name: &str, value: Option<f64>, min: f64, max: f64) -> Result<()>
    Ok(())
 }
 
+/// The most a request can hold of each thing, so that the work of one request stays
+/// bounded whatever its caller sends (docs/query.md#request). A request over a limit is
+/// refused, never cut short.
+pub const MAX_TOKEN_POSITIONS: usize = 1_000;
+pub const MAX_STRING_BYTES: usize = 1_024;
+pub const MAX_FILTERS: usize = 100;
+pub const MAX_FILTER_VALUES: usize = 10_000;
+pub const MAX_KEYWORD_MATCHES: usize = 100;
+pub const MAX_KEYWORD_MATCH_VALUES: usize = 1_000;
+pub const MAX_PINS: usize = 1_000;
+pub const MAX_PREFIX_TOKENS: usize = 100;
+pub const MAX_SKIP_WORDS: usize = 1_000;
+pub const MAX_REQUIRED_ANY: usize = 100;
+pub const MAX_CLAIMS: usize = 10_000;
+pub const MAX_VECTOR_SCAN_TARGET: f64 = 10_000_000.0;
+pub const MAX_VECTOR_OVERSAMPLE: f64 = 1_000.0;
+pub const MAX_VECTOR_ROWS_PER_DOCUMENT: f64 = 1_000.0;
+
+fn assert_count(name: &str, count: usize, max: usize) -> Result<()> {
+   match count > max {
+      true => Err(invalid(format!("invalid search request: {name} takes at most {max} items"))),
+      false => Ok(()),
+   }
+}
+
+fn assert_strings<'a>(name: &str, strings: impl IntoIterator<Item = &'a String>) -> Result<()> {
+   match strings.into_iter().any(|text| text.len() > MAX_STRING_BYTES) {
+      true => Err(invalid(format!("invalid search request: each string of {name} is at most {MAX_STRING_BYTES} bytes"))),
+      false => Ok(()),
+   }
+}
+
+fn assert_tokens(name: &str, tokens: &Tokens) -> Result<()> {
+   for positions in tokens.values() {
+      assert_count(&format!("each variant of {name}"), positions.len(), MAX_TOKEN_POSITIONS)?;
+      assert_strings(name, positions.iter().flat_map(TokenPosition::tokens))?;
+   }
+
+   Ok(())
+}
+
+/// Check that claims are few and short enough to compile for each segment.
+pub fn assert_claim_sizes(claims: &[Claim]) -> Result<()> {
+   assert_count("claims", claims.len(), MAX_CLAIMS)?;
+
+   for claim in claims {
+      assert_strings("claims", [&claim.claim_type, &claim.value])?;
+      assert_count("the attributes of a claim", claim.attributes.as_ref().map_or(0, |attributes| attributes.len()), MAX_ATTRIBUTES)?;
+      assert_strings("claims", claim.attributes.iter().flat_map(|attributes| attributes.iter().flat_map(|(name, value)| [name, value])))?;
+   }
+
+   Ok(())
+}
+
+/// The limits on how much a request holds: its lists and its strings.
+fn assert_request_sizes(request: &SearchRequest) -> Result<()> {
+   for (name, tokens) in [("tokens", &request.tokens), ("required", &request.required), ("excluded", &request.excluded)] {
+      assert_tokens(name, tokens.as_ref().unwrap_or(&Tokens::new()))?;
+   }
+
+   let required_any = request.required_any.as_deref().unwrap_or(&[]);
+
+   assert_count("requiredAny", required_any.len(), MAX_REQUIRED_ANY)?;
+
+   for entry in required_any {
+      if entry.values().all(|positions| positions.is_empty()) {
+         return Err(invalid("invalid search request: each entry of requiredAny names a word"));
+      }
+
+      assert_tokens("requiredAny", entry)?;
+   }
+
+   let fields = request.fields.as_deref().unwrap_or(&[]);
+
+   if fields.iter().collect::<HashSet<_>>().len() != fields.len() {
+      return Err(invalid("invalid search request: fields names each field at most once"));
+   }
+
+   let filters = request.filters.as_deref().unwrap_or(&[]);
+
+   assert_count("filters", filters.len(), MAX_FILTERS)?;
+
+   for values in filters.iter().flat_map(|filter| [&filter.any_of, &filter.none_of, &filter.starts_with]).flatten() {
+      assert_count("a filter", values.len(), MAX_FILTER_VALUES)?;
+      assert_strings("a filter", values)?;
+   }
+
+   let keyword_match = request.keyword_match.as_deref().unwrap_or(&[]);
+
+   assert_count("keywordMatch", keyword_match.len(), MAX_KEYWORD_MATCHES)?;
+
+   for clause in keyword_match {
+      assert_count("the anyOf of a keywordMatch", clause.any_of.len(), MAX_KEYWORD_MATCH_VALUES)?;
+      assert_strings("keywordMatch", &clause.any_of)?;
+   }
+
+   let pins = request.pins.as_deref().unwrap_or(&[]);
+
+   assert_count("pins", pins.len(), MAX_PINS)?;
+   assert_strings("pins", pins.iter().map(|pin| &pin.id))?;
+
+   let prefix_tokens = request.prefix.as_ref().map_or(&[][..], |prefix| prefix.tokens.as_slice());
+   let skip = request.repair.as_ref().and_then(|repair| repair.skip.as_deref()).unwrap_or(&[]);
+
+   assert_count("prefix.tokens", prefix_tokens.len(), MAX_PREFIX_TOKENS)?;
+   assert_strings("prefix.tokens", prefix_tokens)?;
+   assert_count("repair.skip", skip.len(), MAX_SKIP_WORDS)?;
+   assert_strings("repair.skip", skip)?;
+   assert_claim_sizes(request.claims.as_deref().unwrap_or(&[]))
+}
+
 /// The rules zod checks beyond structure: the index pattern, integer and range bounds.
 fn assert_request_values(request: &SearchRequest) -> Result<()> {
    if !is_index_id(&request.index) {
@@ -585,9 +697,9 @@ fn assert_request_values(request: &SearchRequest) -> Result<()> {
    let unbounded = f64::MAX;
 
    optional_int("epoch", request.epoch, 1.0, unbounded)?;
-   optional_int("vectorScanTarget", request.vector_scan_target, 0.0, unbounded)?;
-   check_range("vectorOversample", request.vector_oversample, 1.0, unbounded)?;
-   optional_int("vectorRowsPerDocument", request.vector_rows_per_document, 1.0, unbounded)?;
+   optional_int("vectorScanTarget", request.vector_scan_target, 0.0, MAX_VECTOR_SCAN_TARGET)?;
+   check_range("vectorOversample", request.vector_oversample, 1.0, MAX_VECTOR_OVERSAMPLE)?;
+   optional_int("vectorRowsPerDocument", request.vector_rows_per_document, 1.0, MAX_VECTOR_ROWS_PER_DOCUMENT)?;
    check_range("vectorBreadthDecay", request.vector_breadth_decay, 0.0, 1.0)?;
    optional_int("k", request.k, 1.0, unbounded)?;
    optional_int("from", request.from, 0.0, unbounded)?;
@@ -1065,6 +1177,7 @@ fn resolve_match(request: &SearchRequest, schema: &IndexSchema, exact_tokens: &T
 /// (docs/query.md#request). Invalid values are rejected, never clamped.
 pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Result<NormalizedRequest> {
    assert_request_values(request)?;
+   assert_request_sizes(request)?;
 
    let mut text_fields: Vec<String> =
       schema.fields.iter().filter(|(_, field)| field.as_text().is_some()).map(|(name, _)| name.clone()).collect();

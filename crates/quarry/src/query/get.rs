@@ -7,12 +7,15 @@ use std::sync::Arc;
 use futures::future::try_join_all;
 use serde::{Serialize, Serializer};
 
-use crate::errors::Result;
+use crate::errors::{QuarryError, Result};
 use crate::formats::document_store::get_id_hash;
 use crate::metrics::read_context::{run_with_read_stats, ReadStats};
-use crate::query::request::Claim;
+use crate::query::request::{assert_claim_sizes, Claim};
 use crate::query::search::{get_row_id, load_segments, read_row, EpochView, ReadCounts, SearchContext, StoredFields};
 use crate::query::segment_state::SegmentState;
+
+/// The most IDs one get takes, so that the work of one get stays bounded.
+pub const MAX_GET_IDS: usize = 1_000;
 
 /// One eligible document a get returns.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -113,6 +116,12 @@ async fn get_in_scope(context: &SearchContext, view: &EpochView, ids: &[&str], c
 /// visible to `claims` returns its stored fields and version; any other ID is absent, so
 /// a caller cannot tell a document it may not see from one that does not exist.
 pub async fn get_epoch(context: &SearchContext, view: &EpochView, ids: &[String], claims: &[Claim]) -> Result<GetResponse> {
+   if ids.len() > MAX_GET_IDS {
+      return Err(QuarryError::InvalidRequest(format!("a get takes at most {MAX_GET_IDS} IDs")));
+   }
+
+   assert_claim_sizes(claims)?;
+
    let mut seen = HashSet::with_capacity(ids.len());
    let distinct: Vec<&str> = ids.iter().map(String::as_str).filter(|id| seen.insert(*id)).collect();
 
