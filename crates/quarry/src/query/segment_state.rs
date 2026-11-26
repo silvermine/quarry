@@ -277,6 +277,12 @@ impl SegmentState {
 
       let default_visibility = permission.map_or(DefaultVisibility::Public, |field| field.default_visibility.into());
 
+      // Without its permission objects a segment cannot say who may see a document, and a
+      // segment with no visibility shows every document.
+      if permission.is_some() && index.is_none() {
+         return Err(QuarryError::CorruptData(format!("segment {} has no permission objects", reader.entry.id)));
+      }
+
       let compiled = compile_claims(claims, &attributes, &strings);
 
       let visibility = match &index {
