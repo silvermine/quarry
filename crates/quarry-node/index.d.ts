@@ -45,18 +45,21 @@ export interface QuarryOptions {
    cacheMb?: number;
 
    /**
-    * Disk cache for the serving tier's small reads: a folder, for example under `/tmp`,
-    * and its size in MiB (the Lambda query host's `DISK_CACHE_MB`). Give both or neither.
-    * `open` deletes everything in the folder, so give it a folder of its own.
+    * Disk cache for the serving tier's small reads: a folder, for example `/tmp`, and
+    * its size in MiB (the Lambda query host's `DISK_CACHE_MB`). Give both or neither.
+    * The cache keeps its files in the subfolder `quarry-disk-cache`. `open` empties that
+    * subfolder and changes nothing else in the folder.
     */
    diskCacheDirectory?: string;
    diskCacheMb?: number;
 
    /**
-    * Local replica of the serving tier's vector objects: a folder, for example under
-    * `/tmp`, and its size in MiB (the Lambda query host's `REPLICA_MB`). Give both or
-    * neither. Vector reads are never cached in memory, so without a replica every vector
-    * query reads its matrices from storage. `open` empties the folder.
+    * Local replica of the serving tier's vector objects: a folder, for example `/tmp`,
+    * and its size in MiB (the Lambda query host's `REPLICA_MB`). Give both or neither.
+    * Vector reads are never cached in memory, so without a replica every vector query
+    * reads its matrices from storage. The replica keeps its copies in the subfolder
+    * `quarry-replica`. `open` empties that subfolder and changes nothing else in the
+    * folder.
     */
    replicaDirectory?: string;
    replicaMb?: number;

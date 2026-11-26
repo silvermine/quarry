@@ -65,12 +65,10 @@ struct Tiers {
    disk_cache: Option<Arc<DiskCache>>,
 }
 
-/// Where the query host keeps whole copies of vector matrices: ephemeral storage, which
-/// lasts as long as the execution environment.
-const REPLICA_DIRECTORY: &str = "/tmp/quarry-replica";
-
-/// Where the query host keeps small reads, also on ephemeral storage.
-const DISK_CACHE_DIRECTORY: &str = "/tmp/quarry-disk-cache";
+/// Where the query host keeps whole copies of vector matrices and small reads, each in a
+/// subfolder of its own: ephemeral storage, which lasts as long as the execution
+/// environment.
+const LOCAL_DIRECTORY: &str = "/tmp";
 
 /// Bytes per ranged read while copying a matrix.
 const REPLICA_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
@@ -119,14 +117,14 @@ impl QueryHost {
    async fn make_shared_tiers(&self) -> Tiers {
       let tiers = self.make_tiers().await;
       let disk_cache = self.settings.disk_cache_bytes.and_then(|max_bytes| {
-         let options = DiskCacheOptions { directory: DISK_CACHE_DIRECTORY.into(), max_bytes, max_object_bytes: DEFAULT_MAX_OBJECT_BYTES };
+         let options = DiskCacheOptions { directory: LOCAL_DIRECTORY.into(), max_bytes, max_object_bytes: DEFAULT_MAX_OBJECT_BYTES };
 
          keep_or_log(DiskCache::new(tiers.serving.clone(), options), "disk cache")
       });
       let serving = disk_cache.clone().map_or(tiers.serving.clone(), |cache| cache as Arc<dyn BlobStore>);
       let replica = self.settings.replica_bytes.and_then(|max_bytes| {
          let options = ReplicaOptions {
-            directory: REPLICA_DIRECTORY.into(),
+            directory: LOCAL_DIRECTORY.into(),
             max_bytes,
             chunk_bytes: REPLICA_CHUNK_BYTES,
             streams: self.settings.replica_streams,

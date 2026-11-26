@@ -51,9 +51,9 @@ const quarry = open({
    durableBucket: process.env.DURABLE_BUCKET,
    servingBucket: process.env.SERVING_BUCKET,
    cacheMb: 1024,
-   diskCacheDirectory: '/tmp/quarry-disk-cache',
+   diskCacheDirectory: '/tmp',
    diskCacheMb: 2048,
-   replicaDirectory: '/tmp/quarry-replica',
+   replicaDirectory: '/tmp',
    replicaMb: 4096,
    warmIndexes: [ 'articles-en', 'articles-es' ],
    warmObjects: 'vectors',
@@ -68,8 +68,8 @@ exports.handler = wrapHandler(async (event) => {
 | Option | What to give it |
 | --- | --- |
 | `cacheMb` | A part of the memory of the function. The rest is for your program |
-| `diskCacheDirectory`, `diskCacheMb` | A folder of its own under `/tmp`, and a part of the temporary storage |
-| `replicaDirectory`, `replicaMb` | A folder of its own under `/tmp`, and room for the vector objects of the indexes that an instance searches most |
+| `diskCacheDirectory`, `diskCacheMb` | `/tmp`, in which Quarry keeps and empties only its subfolder `quarry-disk-cache`, and a part of the temporary storage |
+| `replicaDirectory`, `replicaMb` | `/tmp`, in which Quarry keeps and empties only its subfolder `quarry-replica`, and room for the vector objects of the indexes that an instance searches most |
 | `warmIndexes`, `warmObjects` | [Indexes to copy at start](#indexes-to-copy-at-start) |
 | `hotIndexes`, `replicaMinQueries` | [Many indexes in one function](#many-indexes-in-one-function) |
 

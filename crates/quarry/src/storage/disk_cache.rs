@@ -29,8 +29,12 @@ const WRITES_IN_FLIGHT: usize = 32;
 /// Kept files larger than this are read on a blocking thread rather than inline.
 const INLINE_READ_BYTES: u64 = 64 * 1024;
 
+/// The subfolder of `DiskCacheOptions::directory` that holds the files.
+const SUBFOLDER: &str = "quarry-disk-cache";
+
 pub struct DiskCacheOptions {
-   /// The folder that holds the files; it is emptied when the cache starts.
+   /// The folder in which the cache keeps its own subfolder, `quarry-disk-cache`. Only the
+   /// subfolder is emptied when the cache starts, so a wrong folder loses no other files.
    pub directory: PathBuf,
    /// The most bytes of files kept; past it, the least recently used are removed until the
    /// rest fit in 90% of it.
@@ -90,6 +94,7 @@ fn get_digest(key: &str, range: Option<ByteRange>) -> Digest32 {
 
 impl DiskCache {
    pub fn new(inner: Arc<dyn BlobStore>, options: DiskCacheOptions) -> Result<DiskCache> {
+      let options = DiskCacheOptions { directory: options.directory.join(SUBFOLDER), ..options };
       let _ = std::fs::remove_dir_all(&options.directory);
 
       std::fs::create_dir_all(&options.directory).map_err(to_error)?;
@@ -295,6 +300,23 @@ mod tests {
          tokio::time::sleep(Duration::from_millis(5)).await;
       }
       panic!("the cache never held {objects} objects");
+   }
+
+   #[tokio::test]
+   async fn empties_only_its_own_subfolder_when_it_starts() {
+      let root = make_root();
+      let inner = Arc::new(FsBlobStore::with_sync(root.join("store"), false));
+
+      std::fs::create_dir_all(root.join(SUBFOLDER)).unwrap();
+      std::fs::write(root.join("other.txt"), b"keep").unwrap();
+      std::fs::write(root.join(SUBFOLDER).join("old"), b"drop").unwrap();
+
+      DiskCache::new(inner, DiskCacheOptions { directory: root.clone(), max_bytes: 1000, max_object_bytes: 50 }).unwrap();
+
+      assert!(root.join("other.txt").exists());
+      assert!(!root.join(SUBFOLDER).join("old").exists());
+
+      std::fs::remove_dir_all(&root).unwrap();
    }
 
    #[tokio::test]

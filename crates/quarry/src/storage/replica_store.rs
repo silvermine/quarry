@@ -35,8 +35,12 @@ fn to_error(err: std::io::Error) -> QuarryError {
 /// How long a failed copy waits before a read may queue it again.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 
+/// The subfolder of `ReplicaOptions::directory` that holds the copies.
+const SUBFOLDER: &str = "quarry-replica";
+
 pub struct ReplicaOptions {
-   /// The folder that holds the copies; it is emptied when the store starts.
+   /// The folder in which the store keeps its own subfolder, `quarry-replica`. Only the
+   /// subfolder is emptied when the store starts, so a wrong folder loses no other files.
    pub directory: PathBuf,
    /// The most bytes of copies kept; the least recently read are removed to make room.
    pub max_bytes: u64,
@@ -97,6 +101,7 @@ pub struct ReplicaStore {
 
 impl ReplicaStore {
    pub fn new(inner: Arc<dyn BlobStore>, options: ReplicaOptions) -> Result<ReplicaStore> {
+      let options = ReplicaOptions { directory: options.directory.join(SUBFOLDER), ..options };
       let _ = std::fs::remove_dir_all(&options.directory);
 
       std::fs::create_dir_all(&options.directory).map_err(to_error)?;
@@ -410,6 +415,23 @@ mod tests {
          heat: None,
          min_queries: 0.0,
       }
+   }
+
+   #[tokio::test]
+   async fn empties_only_its_own_subfolder_when_it_starts() {
+      let root = make_root();
+      let inner = Arc::new(FsBlobStore::with_sync(root.join("store"), false));
+
+      std::fs::create_dir_all(root.join(SUBFOLDER)).unwrap();
+      std::fs::write(root.join("other.txt"), b"keep").unwrap();
+      std::fs::write(root.join(SUBFOLDER).join("old"), b"drop").unwrap();
+
+      ReplicaStore::new(inner, make_options(root.clone(), 1000)).unwrap();
+
+      assert!(root.join("other.txt").exists());
+      assert!(!root.join(SUBFOLDER).join("old").exists());
+
+      std::fs::remove_dir_all(&root).unwrap();
    }
 
    async fn wait_until_idle(store: &ReplicaStore) {

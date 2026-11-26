@@ -191,9 +191,10 @@ needs invalidating.*
 Memory is the scarcest thing a worker has: one worker serves every index, and its memory
 cannot hold them all. A function host usually also gives each instance some ephemeral
 local storage, which outlives a single request and costs little. The disk cache puts it to
-use. A host wraps its serving tier in a `DiskCache` with `directory`, the folder to keep
-files in, such as the host's ephemeral storage; `max_bytes`, the most bytes it keeps; and
-`max_object_bytes`, the largest read it keeps (4 MiB by default).
+use. A host wraps its serving tier in a `DiskCache` with `directory`, a folder such as
+the host's ephemeral storage, in which the cache keeps its files in a subfolder of its
+own, `quarry-disk-cache`; `max_bytes`, the most bytes it keeps; and `max_object_bytes`,
+the largest read it keeps (4 MiB by default).
 
    * **It keeps small reads that repeat.** A whole read, or a ranged read, of at most
      `max_object_bytes` is kept as a file named by the SHA-256 hash of its key and byte
@@ -208,7 +209,7 @@ files in, such as the host's ephemeral storage; `max_bytes`, the most bytes it k
    * **It evicts by least-recent use.** When the files pass `max_bytes`, the least
      recently used are removed until they fit in 90% of it, so eviction is rare.
    * **It lasts as long as the instance.** It starts empty, removing anything a previous
-     process left in its folder.
+     process left in its subfolder. It changes nothing else in `directory`.
 
 Caching reads this way is safe because every object a query reads is immutable
 ([Storage](storage.md)): a kept read is correct forever. The commit log listing, the only
@@ -245,8 +246,10 @@ room by least-recent read, which suits a worker that serves one index for a whil
 worker shared by many indexes gives it their counts
 ([sharing one worker](#sharing-one-worker-across-many-indexes)).
 
-The replica lasts as long as the instance. It starts empty, removing anything a previous
-process left in its folder, so its copies always come from the store it wraps.
+The replica lasts as long as the instance. It keeps its copies in a subfolder of its own,
+`quarry-replica`, of the folder that the host gives it. It starts empty, removing anything
+a previous process left in that subfolder and nothing else, so its copies always come from
+the store it wraps.
 
 ### Sharing one worker across many indexes
 
