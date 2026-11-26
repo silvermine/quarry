@@ -106,8 +106,8 @@ impl QueryHost {
    async fn make_tiers(&self) -> Tiers {
       let client = make_s3_client().await;
       let region = client.config().region().map(|region| region.to_string()).unwrap_or_else(|| "us-east-1".to_string());
-      let serving: Arc<dyn BlobStore> =
-         Arc::new(ExpressStore::new(client.clone(), self.settings.serving_bucket.clone(), region, self.settings.max_sockets));
+      let store = ExpressStore::new(client.clone(), self.settings.serving_bucket.clone(), region, self.settings.max_sockets);
+      let serving: Arc<dyn BlobStore> = Arc::new(store.with_read_only_sessions(self.settings.read_only_serving));
 
       Tiers { client, serving, replica: None, disk_cache: None }
    }

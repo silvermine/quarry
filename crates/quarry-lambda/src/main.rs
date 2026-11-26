@@ -8,6 +8,7 @@
 //!
 //! Every host reads `DURABLE_BUCKET`, `SERVING_BUCKET`, `THREADS`, `MAX_SOCKETS`, and
 //! `CACHE_MB`; the build and task hosts also read `MAX_SEGMENT_UNITS`; the query host also reads `REPLICA_MB`, `REPLICA_STREAMS`,
+//! `READ_ONLY_SERVING` (which makes the serving tier's sessions read-only),
 //! `REPLICA_MIN_QUERIES`, `DISK_CACHE_MB`, `HOT_INDEXES` (which turns on query counts
 //! per index), `WARM_INDEXES` (indexes to copy to the replica as an environment starts,
 //! most wanted first), and `WARM_AFTER_MS` (how long after each response background
@@ -35,6 +36,7 @@ pub struct Settings {
    pub max_sockets: usize,
    pub cache_bytes: Option<u64>,
    pub warm_serving: bool,
+   pub read_only_serving: bool,
    pub task_function: Option<String>,
    pub replica_bytes: Option<u64>,
    pub replica_streams: usize,
@@ -131,6 +133,7 @@ fn read_settings() -> Result<Settings, Error> {
       max_sockets: env_or("MAX_SOCKETS", 64),
       cache_bytes: env_mb("CACHE_MB"),
       warm_serving: std::env::var("WARM_SERVING").map_or(true, |value| value != "false"),
+      read_only_serving: std::env::var("READ_ONLY_SERVING").is_ok_and(|value| value == "true"),
       task_function: std::env::var("TASK_FUNCTION").ok().filter(|name| !name.is_empty()),
       replica_bytes: env_mb("REPLICA_MB"),
       replica_streams: env_or("REPLICA_STREAMS", 1),

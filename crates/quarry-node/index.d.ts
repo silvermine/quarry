@@ -93,6 +93,13 @@ export interface QuarryOptions {
    /** Connections to the serving bucket (the Lambda hosts' `MAX_SOCKETS`); 64 when omitted. */
    maxSockets?: number;
 
+   /**
+    * Ask for read-only S3 Express sessions on the serving bucket (the Lambda query host's
+    * `READ_ONLY_SERVING`), for a process that only searches. Needs `servingBucket`. Then
+    * `build` and `gc` reject, because they write to the serving bucket.
+    */
+   readOnlyServing?: boolean;
+
    /** Compress the parts a transaction writes with gzip, for a slow link to storage. */
    compressParts?: boolean;
 }

@@ -277,6 +277,7 @@ buckets.
 | `MAX_SOCKETS` | Query | 64 | Serving-tier reads in flight at once |
 | `CACHE_MB` | Query | The engine's default | The in-memory block cache's size, in MiB ([the caches](query.md#the-caches)) |
 | `WARM_SERVING` | Query | On | Opens the serving tier's connection and session as an engine starts, while a cold query lists the log. Only `false` turns it off |
+| `READ_ONLY_SERVING` | Query | Off | Makes the serving tier's sessions read-only ([S3 adapter](storage.md#s3-adapter)). Only `true` turns it on |
 | `DISK_CACHE_MB` | Query | Off | The [disk cache](query.md#the-disk-cache)'s size in MiB, kept under `/tmp` |
 | `REPLICA_MB` | Query | Off | The [local replica](query.md#the-local-replica)'s size in MiB, kept under `/tmp` |
 | `REPLICA_STREAMS` | Query | 1 | Ranged reads in flight while copying to the replica |

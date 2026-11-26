@@ -68,6 +68,12 @@ test('refuses options that name no store, or both kinds', async () => {
    await assert.rejects(quarry.get(INDEX, [ 'ferry' ], { version: 1 }), hasCode('InvalidArg'));
 });
 
+test('takes readOnlyServing only as a boolean, with a serving bucket', async () => {
+   await assert.rejects(open({ dataDirectory, readOnlyServing: true }), hasCode('InvalidArg'));
+   await assert.rejects(open({ durableBucket: 'durable', readOnlyServing: true }), hasCode('InvalidArg'));
+   await assert.rejects(open({ durableBucket: 'durable', servingBucket: 'serving', readOnlyServing: 'yes' }), hasCode('InvalidArg'));
+});
+
 test('reports an index that does not exist yet', async () => {
    await assert.rejects(quarry.begin('missing'), hasCode('InvalidRequest'));
    await assert.rejects(quarry.beginReplace('missing'), hasCode('InvalidRequest'));

@@ -3,6 +3,10 @@
 //! the read itself on a single-core host, so GETs go straight to HTTP with a cached
 //! signing key. `head`, `list`, and every write are rare and go through `S3BlobStore`.
 //!
+//! The SDK client behind `S3BlobStore` makes sessions of its own, which are always
+//! read-write. A store with read-only sessions (docs/storage.md#s3-adapter) gives that
+//! client this store's session instead, so that the bucket sees no other session mode.
+//!
 //! The host must install a rustls crypto provider before the first read (for example
 //! `rustls::crypto::ring::default_provider().install_default()`): a library cannot know
 //! which provider the rest of the process uses.
@@ -11,6 +15,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
+use aws_credential_types::provider::error::CredentialsError;
+use aws_credential_types::provider::future::ProvideCredentials as CredentialsFuture;
+use aws_sdk_s3::config::{Credentials, ProvideCredentials};
+use aws_sdk_s3::types::SessionMode;
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use http_body_util::{BodyExt, Empty};
@@ -48,6 +56,83 @@ struct SigningKey {
    key: Vec<u8>,
 }
 
+/// The bucket's session, which every request of one store signs with.
+struct Sessions {
+   s3: aws_sdk_s3::Client,
+   bucket: String,
+
+   /// S3 gives a read-write session to a request that names no mode.
+   mode: Option<SessionMode>,
+   current: Mutex<Option<Arc<Session>>>,
+}
+
+impl Sessions {
+   fn new(s3: aws_sdk_s3::Client, bucket: String, mode: Option<SessionMode>) -> Sessions {
+      Sessions { s3, bucket, mode, current: Mutex::new(None) }
+   }
+
+   async fn get(&self) -> Result<Arc<Session>> {
+      // Held across the refresh, so concurrent reads wait for one CreateSession.
+      let mut current = self.current.lock().await;
+
+      if let Some(session) = current.as_ref() {
+         let remaining = session.expires_at.duration_since(SystemTime::now()).unwrap_or_default();
+
+         if remaining > SESSION_REFRESH {
+            return Ok(session.clone());
+         }
+      }
+
+      let output = self
+         .s3
+         .create_session()
+         .bucket(&self.bucket)
+         .set_session_mode(self.mode.clone())
+         .send()
+         .await
+         .map_err(|err| QuarryError::Other(aws_sdk_s3::error::DisplayErrorContext(err).to_string()))?;
+      let credentials = output.credentials().ok_or_else(|| QuarryError::Other("CreateSession returned no credentials".to_string()))?;
+
+      let session = Arc::new(Session {
+         access_key_id: credentials.access_key_id().to_string(),
+         secret_key: credentials.secret_access_key().to_string(),
+         token: credentials.session_token().to_string(),
+         expires_at: SystemTime::try_from(*credentials.expiration()).map_err(QuarryError::other)?,
+      });
+
+      *current = Some(session.clone());
+      Ok(session)
+   }
+}
+
+/// Gives an SDK client the session of a store, in place of the sessions the SDK makes.
+struct SessionCredentials(Arc<Sessions>);
+
+impl std::fmt::Debug for SessionCredentials {
+   fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      formatter.write_str("SessionCredentials")
+   }
+}
+
+impl ProvideCredentials for SessionCredentials {
+   fn provide_credentials<'a>(&'a self) -> CredentialsFuture<'a>
+   where
+      Self: 'a,
+   {
+      CredentialsFuture::new(async move {
+         let session = self.0.get().await.map_err(CredentialsError::provider_error)?;
+
+         Ok(Credentials::new(
+            &session.access_key_id,
+            &session.secret_key,
+            Some(session.token.clone()),
+            Some(session.expires_at),
+            "QuarryExpressSession",
+         ))
+      })
+   }
+}
+
 type HttpClient = Client<HttpsConnector<HttpConnector>, Empty<Bytes>>;
 
 fn hmac_sha256(key: &[u8], value: &str) -> Vec<u8> {
@@ -76,11 +161,10 @@ fn uri_encode(segment: &str) -> String {
 
 pub struct ExpressStore {
    http: HttpClient,
-   s3: aws_sdk_s3::Client,
-   bucket: String,
    host: String,
    region: String,
-   session: Mutex<Option<Arc<Session>>>,
+   sessions: Arc<Sessions>,
+   is_read_only: bool,
    signing_key: std::sync::Mutex<Option<SigningKey>>,
    permits: Semaphore,
    metadata: S3BlobStore,
@@ -98,46 +182,29 @@ impl ExpressStore {
       ExpressStore {
          http: Client::builder(TokioExecutor::new()).build(connector),
          metadata: S3BlobStore::new(s3.clone(), bucket.clone()),
-         s3,
-         bucket,
          host,
          region,
-         session: Mutex::new(None),
+         sessions: Arc::new(Sessions::new(s3, bucket, None)),
+         is_read_only: false,
          signing_key: std::sync::Mutex::new(None),
          permits: Semaphore::new(max_sockets.max(1)),
       }
    }
 
-   async fn get_session(&self) -> Result<Arc<Session>> {
-      // Held across the refresh, so concurrent reads wait for one CreateSession.
-      let mut current = self.session.lock().await;
-
-      if let Some(session) = current.as_ref() {
-         let remaining = session.expires_at.duration_since(SystemTime::now()).unwrap_or_default();
-
-         if remaining > SESSION_REFRESH {
-            return Ok(session.clone());
-         }
+   /// Makes every session of this store a `ReadOnly` session, for a process that only
+   /// searches. Then `put_if_absent` and `delete` fail before they send a request.
+   pub fn with_read_only_sessions(mut self, is_read_only: bool) -> ExpressStore {
+      if !is_read_only {
+         return self;
       }
 
-      let output = self
-         .s3
-         .create_session()
-         .bucket(&self.bucket)
-         .send()
-         .await
-         .map_err(|err| QuarryError::Other(aws_sdk_s3::error::DisplayErrorContext(err).to_string()))?;
-      let credentials = output.credentials().ok_or_else(|| QuarryError::Other("CreateSession returned no credentials".to_string()))?;
+      let sessions = Arc::new(Sessions::new(self.sessions.s3.clone(), self.sessions.bucket.clone(), Some(SessionMode::ReadOnly)));
+      let config = sessions.s3.config().to_builder().express_credentials_provider(SessionCredentials(sessions.clone())).build();
 
-      let session = Arc::new(Session {
-         access_key_id: credentials.access_key_id().to_string(),
-         secret_key: credentials.secret_access_key().to_string(),
-         token: credentials.session_token().to_string(),
-         expires_at: SystemTime::try_from(*credentials.expiration()).map_err(QuarryError::other)?,
-      });
-
-      *current = Some(session.clone());
-      Ok(session)
+      self.metadata = S3BlobStore::new(aws_sdk_s3::Client::from_conf(config), sessions.bucket.clone());
+      self.sessions = sessions;
+      self.is_read_only = true;
+      self
    }
 
    fn get_signing_key(&self, day: &str, secret: &str) -> Vec<u8> {
@@ -192,7 +259,7 @@ impl BlobStore for ExpressStore {
       assert_valid_key(key)?;
 
       let _permit = self.permits.acquire().await.map_err(QuarryError::other)?;
-      let session = self.get_session().await?;
+      let session = self.sessions.get().await?;
       let request = self.build_request(&session, key, range)?;
       let response = self.http.request(request).await.map_err(QuarryError::other)?;
       let status = response.status().as_u16();
@@ -226,10 +293,18 @@ impl BlobStore for ExpressStore {
    }
 
    async fn put_if_absent(&self, key: &str, body: Bytes, crc64nvme: &str) -> Result<PutResult> {
+      if self.is_read_only {
+         return Err(QuarryError::Other(format!("store is read-only: cannot write {key}")));
+      }
+
       self.metadata.put_if_absent(key, body, crc64nvme).await
    }
 
    async fn delete(&self, key: &str) -> Result<()> {
+      if self.is_read_only {
+         return Err(QuarryError::Other(format!("store is read-only: cannot delete {key}")));
+      }
+
       self.metadata.delete(key).await
    }
 }
@@ -246,7 +321,120 @@ fn get_error_code(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-   use super::get_error_code;
+   use std::sync::{Arc, Mutex};
+
+   use aws_sdk_s3::config::http::HttpResponse;
+   use aws_sdk_s3::config::{BehaviorVersion, Credentials, HttpClient, Region, RuntimeComponents};
+   use aws_sdk_s3::primitives::SdkBody;
+   use aws_smithy_runtime_api::client::http::{HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpConnector};
+   use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
+   use aws_smithy_runtime_api::http::StatusCode;
+   use bytes::Bytes;
+
+   use super::{get_error_code, ExpressStore};
+   use crate::storage::blob_store::{BlobStore, ListOptions};
+
+   const SESSION: &str = "<CreateSessionResult><Credentials><AccessKeyId>session-key</AccessKeyId>\
+      <SecretAccessKey>session-secret</SecretAccessKey><SessionToken>session-token</SessionToken>\
+      <Expiration>2999-01-01T00:00:00Z</Expiration></Credentials></CreateSessionResult>";
+
+   /// What a request to the bucket carried: whether it made a session, the mode it asked
+   /// for, and the session token it signed with.
+   #[derive(Debug, Clone, PartialEq, Eq)]
+   struct Seen {
+      is_create_session: bool,
+      mode: Option<String>,
+      token: Option<String>,
+   }
+
+   type Requests = Arc<Mutex<Vec<Seen>>>;
+
+   /// An HTTP client that sends nothing and answers each request itself.
+   #[derive(Debug, Clone)]
+   struct FakeHttp(Requests);
+
+   impl HttpConnector for FakeHttp {
+      fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+         let header = |name: &str| request.headers().get(name).map(String::from);
+         let is_create_session = request.uri().ends_with("?session");
+         let body = match (is_create_session, request.uri().contains("list-type")) {
+            (true, _) => SESSION,
+            (_, true) => "<ListBucketResult></ListBucketResult>",
+            _ => "",
+         };
+
+         self.0.lock().unwrap().push(Seen {
+            is_create_session,
+            mode: header("x-amz-create-session-mode"),
+            token: header("x-amz-s3session-token"),
+         });
+
+         HttpConnectorFuture::ready(Ok(HttpResponse::new(StatusCode::try_from(200).unwrap(), SdkBody::from(body))))
+      }
+   }
+
+   impl HttpClient for FakeHttp {
+      fn http_connector(&self, _: &HttpConnectorSettings, _: &RuntimeComponents) -> SharedHttpConnector {
+         SharedHttpConnector::new(self.clone())
+      }
+   }
+
+   fn make_store(is_read_only: bool) -> (ExpressStore, Requests) {
+      let _ = rustls::crypto::ring::default_provider().install_default();
+
+      let requests = Requests::default();
+      let config = aws_sdk_s3::Config::builder()
+         .behavior_version(BehaviorVersion::latest())
+         .region(Region::new("us-east-1"))
+         .credentials_provider(Credentials::new("key", "secret", None, None, "test"))
+         .http_client(FakeHttp(requests.clone()))
+         .build();
+      let client = aws_sdk_s3::Client::from_conf(config);
+      let store = ExpressStore::new(client, "example--use1-az4--x-s3".to_string(), "us-east-1".to_string(), 4);
+
+      (store.with_read_only_sessions(is_read_only), requests)
+   }
+
+   #[tokio::test]
+   async fn read_only_sessions_sign_every_request() {
+      let (store, requests) = make_store(true);
+
+      assert!(store.head("a/b").await.unwrap().is_some());
+      assert!(store.list("a/", ListOptions::default()).await.unwrap().entries.is_empty());
+      assert_eq!(store.sessions.get().await.unwrap().token, "session-token");
+
+      let requests = requests.lock().unwrap().clone();
+      let sessions: Vec<&Seen> = requests.iter().filter(|seen| seen.is_create_session).collect();
+
+      assert_eq!(requests.len(), 3);
+      assert_eq!(sessions.len(), 1, "the SDK client made a session of its own");
+      assert_eq!(sessions[0].mode.as_deref(), Some("ReadOnly"));
+      assert!(requests.iter().filter(|seen| !seen.is_create_session).all(|seen| seen.token.as_deref() == Some("session-token")));
+   }
+
+   #[tokio::test]
+   async fn sessions_name_no_mode_unless_asked() {
+      let (store, requests) = make_store(false);
+
+      store.sessions.get().await.unwrap();
+      store.head("a/b").await.unwrap();
+
+      let requests = requests.lock().unwrap().clone();
+
+      assert!(requests.iter().any(|seen| seen.is_create_session));
+      assert!(requests.iter().all(|seen| seen.mode.is_none()));
+   }
+
+   #[tokio::test]
+   async fn a_read_only_store_refuses_writes_before_any_request() {
+      let (store, requests) = make_store(true);
+      let body = Bytes::from_static(b"data");
+      let checksum = crate::formats::crc64nvme::crc64nvme_base64(&body);
+
+      assert!(store.put_if_absent("a/b", body, &checksum).await.unwrap_err().to_string().contains("read-only"));
+      assert!(store.delete("a/b").await.unwrap_err().to_string().contains("read-only"));
+      assert!(requests.lock().unwrap().is_empty());
+   }
 
    #[test]
    fn keeps_only_a_plain_error_code() {

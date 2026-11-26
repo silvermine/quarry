@@ -76,6 +76,9 @@ Also do these things:
    * **Read access to either bucket is read access to every document.** Permissions are
      enforced by the reader, not by storage. Give read access only to the functions that
      search ([Quarry on AWS Lambda](lambda.md#permissions)).
+   * **A process that only searches needs no write access.** Make it request read-only
+     sessions on the serving bucket, and let its role permit no other session
+     ([S3 adapter](storage.md#s3-adapter)).
    * **Write access to the durable bucket is control of the index.** A writer can publish
      documents, audiences, and manifests. Give write access only to producers and
      builders, and deny writes that can overwrite an object

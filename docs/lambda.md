@@ -137,3 +137,6 @@ after `replicaMinQueries` searches
 
 A function that searches needs to read both buckets: `s3:GetObject` and `s3:ListBucket` on
 the durable bucket, and `s3express:CreateSession` on the serving bucket.
+
+A function that only searches can set `readOnlyServing`. Then its role can permit only
+read-only sessions on the serving bucket ([S3 adapter](storage.md#s3-adapter)).

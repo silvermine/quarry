@@ -60,6 +60,9 @@ const response = await quarry.search({ index: 'articles', tokens: { exact: [ 'ha
      folders, as the [`quarry` command][command]
      does. The binding has no [allow list][allow-list],
      so the host selects the buckets.
+   * **A process that only searches.** `readOnlyServing` makes the binding request
+     [read-only sessions][read-only-sessions] on the serving bucket. Then `build` and `gc`
+     reject.
    * **JSON.** Documents, schemas, requests, responses, and records are the JSON that the
      Quarry documents specify. The binding sends them to Rust as text and does not rename
      a field.
@@ -86,6 +89,7 @@ response, and which indexes it copies at start.
 [types]: https://github.com/silvermine/quarry/blob/master/crates/quarry-node/index.d.ts
 [reader-protocol]: https://github.com/silvermine/quarry/blob/master/docs/query.md#reader-protocol
 [command]: https://github.com/silvermine/quarry/blob/master/docs/run-modes.md#the-command-line-tool
+[read-only-sessions]: https://github.com/silvermine/quarry/blob/master/docs/storage.md#s3-adapter
 [allow-list]: https://github.com/silvermine/quarry/blob/master/docs/run-modes.md#the-safety-allow-list
 [rebuild-modes]: https://github.com/silvermine/quarry/blob/master/docs/builder.md#rebuild-modes
 [lambda]: https://github.com/silvermine/quarry/blob/master/docs/lambda.md

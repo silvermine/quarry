@@ -471,6 +471,34 @@ step copies with `get` and `put_if_absent` and not with a server-side copy. If t
 type of the serving bucket supports an equivalent condition, apply the same rule to the
 serving bucket. In all cases, give write access to the serving bucket only to builders.
 
+**Read-only sessions.** S3 authorizes each request to a directory bucket with a session
+from `CreateSession`. A session permits reads and writes unless the request for the
+session names the `ReadOnly` mode. A query worker reads the serving tier through the S3
+Express One Zone adapter (`ExpressStore`), which requests the sessions itself. Its
+`with_read_only_sessions` option makes each of them a `ReadOnly` session. The adapter then
+signs each `get`, `head`, and `list` with that session, and it refuses `put_if_absent` and
+`delete` before it sends a request. Thus, the role of a process that only searches can
+permit only read-only sessions:
+
+```json
+{
+   "Version": "2012-10-17",
+   "Statement": [
+      {
+         "Sid": "AllowReadOnlySessions",
+         "Effect": "Allow",
+         "Action": "s3express:CreateSession",
+         "Resource": "arn:aws:s3express:*:*:bucket/example-quarry-serving--use1-az4--x-s3",
+         "Condition": { "StringEquals": { "s3express:SessionMode": "ReadOnly" } }
+      }
+   ]
+}
+```
+
+S3 refuses a session request that does not agree with this condition. Do not put the
+condition on the role of a builder, a task, or the collector. They write to the serving
+bucket or delete from it, and the S3 adapter that they use names no session mode.
+
 ## File-system adapter
 
 The file-system adapter, in the `quarry` crate's `storage` module, implements `BlobStore`

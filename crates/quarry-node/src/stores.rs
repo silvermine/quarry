@@ -54,6 +54,7 @@ pub struct Options {
    warm_indexes: Option<Vec<String>>,
    warm_objects: Option<WarmObjects>,
    max_sockets: Option<usize>,
+   read_only_serving: Option<bool>,
    compress_parts: Option<bool>,
 }
 
@@ -204,7 +205,7 @@ async fn make_s3_client() -> aws_sdk_s3::Client {
    aws_sdk_s3::Client::from_conf(s3_config)
 }
 
-async fn open_remote(durable_bucket: &str, serving_bucket: Option<&str>, max_sockets: usize) -> Tiers {
+async fn open_remote(durable_bucket: &str, serving_bucket: Option<&str>, max_sockets: usize, is_read_only: bool) -> Tiers {
    // The serving tier's adapter needs a TLS provider; one the process already installed
    // serves as well.
    let _ = rustls::crypto::ring::default_provider().install_default();
@@ -213,7 +214,7 @@ async fn open_remote(durable_bucket: &str, serving_bucket: Option<&str>, max_soc
    let region = client.config().region().map(|region| region.to_string()).unwrap_or_else(|| "us-east-1".to_string());
    let durable: Arc<dyn BlobStore> = Arc::new(S3BlobStore::new(client.clone(), durable_bucket.to_string()));
    let serving: Arc<dyn BlobStore> = match serving_bucket {
-      Some(bucket) => Arc::new(ExpressStore::new(client, bucket.to_string(), region, max_sockets)),
+      Some(bucket) => Arc::new(ExpressStore::new(client, bucket.to_string(), region, max_sockets).with_read_only_sessions(is_read_only)),
       None => durable.clone(),
    };
 
@@ -222,10 +223,15 @@ async fn open_remote(durable_bucket: &str, serving_bucket: Option<&str>, max_soc
 
 async fn open_tiers(options: &Options) -> Result<Tiers, Failure> {
    let max_sockets = options.max_sockets.unwrap_or(DEFAULT_MAX_SOCKETS);
+   let is_read_only = options.read_only_serving.unwrap_or(false);
+
+   if is_read_only && options.serving_bucket.is_none() {
+      return Err(invalid_arg("readOnlyServing needs a servingBucket"));
+   }
 
    match (&options.data_directory, &options.durable_bucket, &options.serving_bucket) {
       (Some(data), None, None) => Ok(open_local(data)),
-      (None, Some(durable), serving) => Ok(open_remote(durable, serving.as_deref(), max_sockets).await),
+      (None, Some(durable), serving) => Ok(open_remote(durable, serving.as_deref(), max_sockets, is_read_only).await),
       (None, None, _) => Err(invalid_arg("open needs a durableBucket or a dataDirectory")),
       (Some(_), _, _) => Err(invalid_arg("open takes a dataDirectory or buckets, not both")),
    }
