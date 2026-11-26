@@ -570,6 +570,19 @@ async fn required_words_keep_only_documents_holding_them_all() {
 }
 
 #[tokio::test]
+async fn required_any_keeps_documents_holding_one_form_of_each_word() {
+   let engine = build_engine(&get_word_documents()).await;
+   let any = json!([ { "exact": [ "red" ] }, { "exact": [ "green", "blue" ] } ]);
+   let ids = list_sorted(&engine, json!({ "tokens": { "exact": [ "red" ] }, "requiredAny": any })).await;
+
+   assert_eq!(ids, vec!["a", "b"]);
+
+   let unknown = json!({ "index": "test", "tokens": { "exact": [ "red" ] }, "requiredAny": [ { "nope": [ "red" ] } ] });
+
+   assert!(engine.search(serde_json::from_value(unknown).unwrap()).await.is_err());
+}
+
+#[tokio::test]
 async fn excluded_words_rule_documents_out() {
    let engine = build_engine(&get_word_documents()).await;
    let ids = list_sorted(&engine, json!({ "tokens": { "exact": [ "red" ] }, "excluded": { "exact": [ "blue" ] } })).await;

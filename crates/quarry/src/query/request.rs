@@ -281,6 +281,8 @@ pub struct SearchRequest {
    #[serde(default)]
    pub required: Option<Tokens>,
    #[serde(default)]
+   pub required_any: Option<Vec<Tokens>>,
+   #[serde(default)]
    pub excluded: Option<Tokens>,
    #[serde(default)]
    pub minimum_should_match: Option<MinimumShouldMatch>,
@@ -457,6 +459,10 @@ pub const MAX_REPAIR_EDITS: f64 = 3.0;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WordRules {
    pub required: Tokens,
+
+   /// Words of which a document must hold any one form: each entry lists the forms of one
+   /// word, as tokens by variant.
+   pub required_any: Vec<Tokens>,
    pub excluded: Tokens,
    pub minimum_should_match: Option<MinimumShouldMatch>,
 }
@@ -1117,6 +1123,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
 
    let word_rules = WordRules {
       required: request.required.clone().unwrap_or_default(),
+      required_any: request.required_any.clone().unwrap_or_default(),
       excluded: request.excluded.clone().unwrap_or_default(),
       minimum_should_match: request.minimum_should_match.clone().or_else(|| defaults.minimum_should_match.clone()),
    };
@@ -1125,9 +1132,11 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       check_minimum_should_match(schema, minimum).map_err(invalid)?;
    }
 
-   for variant in word_rules.required.keys().chain(word_rules.excluded.keys()) {
+   let any_variants = word_rules.required_any.iter().flat_map(|forms| forms.keys());
+
+   for variant in word_rules.required.keys().chain(word_rules.excluded.keys()).chain(any_variants) {
       if !has_text_variant(schema, variant) {
-         return Err(invalid(format!("required and excluded name an unknown variant: {variant}")));
+         return Err(invalid(format!("required, requiredAny, and excluded name an unknown variant: {variant}")));
       }
    }
 

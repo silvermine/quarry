@@ -534,6 +534,7 @@ into a vector first ([Producers](producers.md)).
 | `vector` | `field`, a vector field in the schema, and `f32`, base64 of exactly that field's `dims` little-endian float32 values | No vector retrieval |
 | `vectors` | Vector fields scored by similarity instead of rank, each with `field` and `f32`, and optionally `weight`, `floor`, and `unknownWordWeight`, which default to the field's `similarity` in the schema ([Ranking](ranking.md#similarity-scoring)). A request takes `vector` or `vectors`, not both | None |
 | `required` | Words every result must hold, as tokens by variant; not scored unless also in `tokens` ([Word rules](#word-rules)) | None |
+| `requiredAny` | Words of which every result must hold any one form: an array with one entry for each word, each entry the forms of that word as tokens by variant ([Word rules](#word-rules)) | None |
 | `excluded` | Words no result may hold, as tokens by variant ([Word rules](#word-rules)) | None |
 | `minimumShouldMatch` | `variant` and `value`: how many of that variant's query tokens a result must hold ([Word rules](#word-rules)) | `queryDefaults.minimumShouldMatch`, or none |
 | `filters` | Conditions every returned document must meet, combined with AND | None |
@@ -642,6 +643,10 @@ not hold, as filters do for other values:
      holding one. Their words need not appear in `tokens`, and they add no score. An entry
      can hold [alternatives](producers.md#token-positions), and a document holds the word
      when it holds any of them.
+   * `requiredAny` is for a word that an analyzer gives in more than one variant, such as
+     its typed form and its stem. Each entry lists the forms of one word, as tokens by
+     variant, and a document must hold one form of each entry. `required` asks for every
+     word in each variant it names, so it cannot say that either form will do.
    * `minimumShouldMatch` counts the distinct words `tokens` sends for its variant. Its
      value is a count (`2`), a count that may be missing when negative (`-1`), or either
      as a percentage (`"75%"`, `"-25%"`, rounded down). The result is kept between 1 and

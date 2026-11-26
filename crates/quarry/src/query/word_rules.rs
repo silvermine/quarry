@@ -7,6 +7,7 @@ use std::sync::Arc;
 use futures::future::try_join_all;
 
 use crate::errors::Result;
+use crate::formats::document_store::Tokens;
 use crate::formats::token_position::{list_distinct_words, list_words_holding, TokenPosition};
 use crate::query::lexical::{plan_typed_terms, read_all_postings, PlannedTerm};
 use crate::query::request::NormalizedRequest;
@@ -82,6 +83,33 @@ async fn apply_required(
    Ok(())
 }
 
+/// Keep only the documents that hold a word in any of its forms: any token the entry lists,
+/// in the variant it lists it for.
+async fn apply_required_any(
+   segments: &[Arc<SegmentState>],
+   schema: &IndexSchema,
+   request: &NormalizedRequest,
+   forms: &Tokens,
+) -> Result<()> {
+   let mut holders = vec![HashSet::new(); segments.len()];
+
+   for (variant, tokens) in forms {
+      for (term, documents) in plan_rule(segments, schema, request, variant, tokens).await? {
+         holders[term.segment_index].extend(documents);
+      }
+   }
+
+   for (segment, held) in segments.iter().zip(holders) {
+      for ordinal in 0..segment.reader.entry.doc_count {
+         if !held.contains(&ordinal) {
+            segment.deny(ordinal);
+         }
+      }
+   }
+
+   Ok(())
+}
+
 async fn apply_excluded(
    segments: &[Arc<SegmentState>],
    schema: &IndexSchema,
@@ -129,6 +157,7 @@ pub async fn apply_word_rules(segments: &[Arc<SegmentState>], schema: &IndexSche
 
    futures::try_join!(
       try_join_all(rules.required.iter().map(|(variant, tokens)| apply_required(segments, schema, request, variant, tokens))),
+      try_join_all(rules.required_any.iter().map(|forms| apply_required_any(segments, schema, request, forms))),
       try_join_all(rules.excluded.iter().map(|(variant, tokens)| apply_excluded(segments, schema, request, variant, tokens))),
       apply_minimum(segments, schema, request),
    )?;
