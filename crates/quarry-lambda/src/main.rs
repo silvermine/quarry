@@ -1,9 +1,10 @@
-//! One `bootstrap` binary for the three function hosts, selected by `QUARRY_HOST`:
+//! One `bootstrap` binary for the four function hosts, selected by `QUARRY_HOST`:
 //!
 //! * `query` (the default) answers searches and gets by ID ([`query`]);
 //! * `build` is the build coordinator, which builds the indexes its event names and fans
 //!   a parallel rebuild's stored tasks out to the task function ([`build`]);
-//! * `task` runs one stored rebuild task ([`task`]).
+//! * `task` runs one stored rebuild task ([`task`]);
+//! * `gc` runs garbage collection for one index or for every index ([`gc`]).
 //!
 //! Every host reads `DURABLE_BUCKET`, `SERVING_BUCKET`, `THREADS`, `MAX_SOCKETS`, and
 //! `CACHE_MB`; the build and task hosts also read `MAX_SEGMENT_UNITS`; the query host also reads `REPLICA_MB`, `REPLICA_STREAMS`,
@@ -13,6 +14,7 @@
 //! copies may run), and the build host `TASK_FUNCTION`.
 
 mod build;
+mod gc;
 mod query;
 mod task;
 
@@ -109,6 +111,7 @@ enum HostKind {
    Query,
    Build,
    Task,
+   Gc,
 }
 
 fn read_host_kind() -> Result<HostKind, Error> {
@@ -116,7 +119,8 @@ fn read_host_kind() -> Result<HostKind, Error> {
       Err(_) | Ok("query") => Ok(HostKind::Query),
       Ok("build") => Ok(HostKind::Build),
       Ok("task") => Ok(HostKind::Task),
-      Ok(other) => Err(format!("QUARRY_HOST must be query, build, or task, not {other}").into()),
+      Ok("gc") => Ok(HostKind::Gc),
+      Ok(other) => Err(format!("QUARRY_HOST must be query, build, task, or gc, not {other}").into()),
    }
 }
 
@@ -179,6 +183,16 @@ async fn serve(kind: HostKind, settings: Settings) -> Result<(), Error> {
             let host = host.clone();
 
             async move { host.handle(event.payload).await }
+         }))
+         .await
+      }
+      HostKind::Gc => {
+         let host = Arc::new(gc::GcHost::new(settings).await);
+
+         lambda_runtime::run(service_fn(move |event: LambdaEvent<Value>| {
+            let host = host.clone();
+
+            async move { host.handle(event).await }
          }))
          .await
       }

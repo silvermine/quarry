@@ -3,7 +3,7 @@ name = "quarry-lambda"
 version = "0.0.0"
 edition = "2021"
 publish = false
-description = "Function hosts for search, building, and stored rebuild tasks"
+description = "Function hosts for search, building, stored rebuild tasks, and garbage collection"
 
 [[bin]]
 name = "bootstrap"
