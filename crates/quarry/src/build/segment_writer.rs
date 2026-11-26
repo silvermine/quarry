@@ -775,6 +775,13 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
       field_stats.insert(variant.field_variant.clone(), FieldStats { tokens, units });
    }
 
+   let term_key_collisions = collector.collisions;
+
+   // The postings and positions are encoded, so the occurrences are not held while the
+   // rest of the segment is built beside them.
+   drop(collector);
+   drop(variants);
+
    let has_child_fields = schema.fields.values().any(|field| match field {
       FieldDefinition::Text(text) => text.unit == Unit::Child,
       FieldDefinition::Vector(vector) => vector.unit == Unit::Child,
@@ -857,7 +864,7 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
       entry.objects.insert(key.clone(), ObjectRecord { bytes: bytes.len() as u64, crc64nvme: crc64nvme_base64(bytes) });
    }
 
-   Ok(SegmentWriteResult { entry, source, files, term_key_collisions: collector.collisions })
+   Ok(SegmentWriteResult { entry, source, files, term_key_collisions })
 }
 
 /// A segment's objects in the order they are written, which is the order the entry's

@@ -430,6 +430,65 @@ pub fn check_commit_record(
    Ok(())
 }
 
+fn reject_part(index_id: &str, transaction: &PendingTransaction, part_index: usize, reason: &str, line: Option<u64>) -> Rejection {
+   let entry = &transaction.record.parts[part_index];
+
+   Rejection {
+      commit: transaction.commit.clone(),
+      file: get_part_key(index_id, &transaction.record.begin, &entry.key),
+      reason: reason.to_string(),
+      line,
+   }
+}
+
+/// Fetch one part of a transaction by the key its commit record lists, verifying its
+/// length and checksum.
+pub async fn fetch_part(
+   durable: &dyn BlobStore,
+   index_id: &str,
+   transaction: &PendingTransaction,
+   part_index: usize,
+) -> Result<std::result::Result<Bytes, Rejection>> {
+   let entry = &transaction.record.parts[part_index];
+   let key = get_part_key(index_id, &transaction.record.begin, &entry.key);
+   let reject = |reason: &str| reject_part(index_id, transaction, part_index, reason, None);
+
+   let bytes = match durable.get(&key, None).await {
+      Ok(bytes) => bytes,
+      Err(QuarryError::NotFound(_)) => return Ok(Err(reject("part is missing"))),
+      Err(err) => return Err(err),
+   };
+
+   if bytes.len() as u64 != entry.bytes {
+      return Ok(Err(reject("part length does not match its commit record")));
+   }
+
+   if crc64nvme_base64(&bytes) != entry.crc64nvme {
+      return Ok(Err(reject("part checksum does not match its commit record")));
+   }
+
+   Ok(Ok(bytes))
+}
+
+/// Parse a fetched part of a transaction, verifying its operation count and every line
+/// against the schema.
+pub fn parse_fetched_part(
+   index_id: &str,
+   transaction: &PendingTransaction,
+   part_index: usize,
+   bytes: &[u8],
+   schema: &IndexSchema,
+) -> std::result::Result<Vec<ParsedOperation>, Rejection> {
+   let entry = &transaction.record.parts[part_index];
+   let operations = parse_part(bytes, schema).map_err(|err| reject_part(index_id, transaction, part_index, &err.reason, err.line))?;
+
+   if operations.len() as u64 != entry.operations {
+      return Err(reject_part(index_id, transaction, part_index, "part operation count does not match its commit record", None));
+   }
+
+   Ok(operations)
+}
+
 /// Read one part of a transaction by the key its commit record lists, verifying its
 /// length, checksum, and operation count, and every line against the schema.
 pub async fn read_part(
@@ -439,39 +498,9 @@ pub async fn read_part(
    part_index: usize,
    schema: &IndexSchema,
 ) -> Result<std::result::Result<Vec<ParsedOperation>, Rejection>> {
-   let entry = &transaction.record.parts[part_index];
-   let key = get_part_key(index_id, &transaction.record.begin, &entry.key);
-   let reject = |reason: &str, line: Option<u64>| Rejection {
-      commit: transaction.commit.clone(),
-      file: key.clone(),
-      reason: reason.to_string(),
-      line,
-   };
+   let fetched = fetch_part(durable, index_id, transaction, part_index).await?;
 
-   let bytes = match durable.get(&key, None).await {
-      Ok(bytes) => bytes,
-      Err(QuarryError::NotFound(_)) => return Ok(Err(reject("part is missing", None))),
-      Err(err) => return Err(err),
-   };
-
-   if bytes.len() as u64 != entry.bytes {
-      return Ok(Err(reject("part length does not match its commit record", None)));
-   }
-
-   if crc64nvme_base64(&bytes) != entry.crc64nvme {
-      return Ok(Err(reject("part checksum does not match its commit record", None)));
-   }
-
-   let operations = match parse_part(&bytes, schema) {
-      Ok(operations) => operations,
-      Err(err) => return Ok(Err(reject(&err.reason, err.line))),
-   };
-
-   if operations.len() as u64 != entry.operations {
-      return Ok(Err(reject("part operation count does not match its commit record", None)));
-   }
-
-   Ok(Ok(operations))
+   Ok(fetched.and_then(|bytes| parse_fetched_part(index_id, transaction, part_index, &bytes, schema)))
 }
 
 /// Read every part of a transaction, in order.

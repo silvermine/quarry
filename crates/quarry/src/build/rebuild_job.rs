@@ -23,12 +23,12 @@ use crate::build::builder::{BaseContent, EpochSnapshot, JobContext, JobResult};
 use crate::build::corpus_counter::{CorpusCounter, CounterState};
 use crate::build::delete_versions::{DeleteVersions, FilterDelete, IdDelete};
 use crate::build::delta::{
-   apply_filter_deletes, get_units, is_better_operation, is_removed_by_filter, is_removed_by_remembered_filter, read_part, reject_record,
-   store_segment_files, to_filter_delete, write_delete_versions, write_delta_segment, write_tombstones, DeltaContent, DeltaCounts,
-   ParentEpoch, PendingTransaction, Rejection, LOOKUP_BATCH,
+   apply_filter_deletes, fetch_part, get_units, is_better_operation, is_removed_by_filter, is_removed_by_remembered_filter,
+   parse_fetched_part, reject_record, store_segment_files, to_filter_delete, write_delete_versions, write_delta_segment, write_tombstones,
+   DeltaContent, DeltaCounts, ParentEpoch, PendingTransaction, Rejection, LOOKUP_BATCH,
 };
 use crate::build::log::{get_index_prefix, list_all};
-use crate::build::merge::{add_shared_dictionary, read_live_documents};
+use crate::build::merge::{add_shared_dictionary, for_each_live_document};
 use crate::build::quarantine::{REASON_BUILD_FAILURE, REASON_EMPTYING_REPLACE};
 use crate::build::segment_writer::{is_term_key_collision, write_segment, PairWords, SegmentDocument, SegmentWriteOptions, SourceRef};
 use crate::errors::{QuarryError, Result};
@@ -796,16 +796,19 @@ impl<'a> RebuildJob<'a> {
          return Ok(None);
       };
 
-      let mut reads = futures::stream::iter(first..=last)
+      let index_id = self.ctx.index_id;
+      let mut fetches = futures::stream::iter(first..=last)
          .map(|part| async move {
-            let read = read_part(self.ctx.durable.as_ref(), self.ctx.index_id, transaction, part - 1, self.schema).await;
+            let fetched = fetch_part(self.ctx.durable.as_ref(), index_id, transaction, part - 1).await;
 
-            (part, read)
+            (part, fetched)
          })
          .buffered(READ_AHEAD_PARTS);
 
-      while let Some((part, read)) = reads.next().await {
-         match read? {
+      // Only a part's stored bytes are read ahead. A parsed part takes many times those
+      // bytes, so each part is parsed when it is visited and released before the next.
+      while let Some((part, fetched)) = fetches.next().await {
+         match fetched?.and_then(|bytes| parse_fetched_part(index_id, transaction, part - 1, &bytes, self.schema)) {
             Ok(operations) => visit(operations, part)?,
             Err(rejection) => return Ok(Some(rejection)),
          }
@@ -854,20 +857,21 @@ impl<'a> RebuildJob<'a> {
       let (parent, snapshot) = self.get_parent_snapshot()?;
       let part = self.parts + 1 + segment_index;
 
-      for (ordinal, document) in read_live_documents(parent, snapshot, segment_index).await? {
+      let visit = |ordinal: u32, document: SegmentDocument| {
          if !self.is_survivor(&document) {
-            continue;
+            return Ok(());
          }
 
          if self.is_schema_changed && validate_survivor(&document, self.schema).is_err() {
             output.dropped.push(document.id);
-            continue;
+            return Ok(());
          }
 
          output.operations.push((document.id.clone(), document.version, true, part, ordinal as usize, get_units(&document)));
-      }
+         Ok(())
+      };
 
-      Ok(())
+      for_each_live_document(parent, snapshot, segment_index, |_| true, visit).await
    }
 
    fn is_survivor(&self, document: &SegmentDocument) -> bool {
@@ -1105,11 +1109,14 @@ impl<'a> RebuildJob<'a> {
    }
 
    /// Visit the winning upserts of the parts (and survivor segments) from `first` to
-   /// `last`, in part and operation order.
+   /// `last` whose positions `is_wanted` takes, in part and operation order. A survivor
+   /// that is not wanted is never read into a document, so a caller that keeps what it
+   /// visits holds no more than it wants.
    async fn for_each_winner(
       &self,
       first: usize,
       last: usize,
+      is_wanted: impl Fn((usize, usize)) -> bool,
       mut visit: impl FnMut(SegmentDocument, (usize, usize)) -> Result<()>,
    ) -> Result<()> {
       let plan = self.get_plan().await?;
@@ -1123,7 +1130,7 @@ impl<'a> RebuildJob<'a> {
 
             let mut operations: Vec<Option<ParsedOperation>> = operations.into_iter().map(Some).collect();
 
-            for &index in indexes {
+            for &index in indexes.iter().filter(|&&index| is_wanted((part, index))) {
                if let Some(Some(ParsedOperation::Upsert { document, .. })) = operations.get_mut(index).map(Option::take) {
                   visit(document, (part, index))?;
                }
@@ -1141,7 +1148,7 @@ impl<'a> RebuildJob<'a> {
          let segment_index = part - self.parts - 1;
 
          if self.kind == JobKind::Merge {
-            self.for_each_live(segment_index, &mut visit).await?;
+            self.for_each_live(segment_index, &is_wanted, &mut visit).await?;
             continue;
          }
 
@@ -1152,27 +1159,38 @@ impl<'a> RebuildJob<'a> {
          let (parent, snapshot) = self.get_parent_snapshot()?;
          let wanted: HashSet<usize> = indexes.iter().copied().collect();
 
-         for (ordinal, document) in read_live_documents(parent, snapshot, segment_index).await? {
-            if wanted.contains(&(ordinal as usize)) {
-               visit(document, (part, ordinal as usize))?;
-            }
-         }
+         for_each_live_document(
+            parent,
+            snapshot,
+            segment_index,
+            |ordinal| wanted.contains(&(ordinal as usize)) && is_wanted((part, ordinal as usize)),
+            |ordinal, document| visit(document, (part, ordinal as usize)),
+         )
+         .await?;
       }
 
       Ok(())
    }
 
-   /// Visit every live document of one of epoch N's segments, in ordinal order, at its
-   /// virtual part.
-   async fn for_each_live(&self, segment_index: usize, mut visit: impl FnMut(SegmentDocument, (usize, usize)) -> Result<()>) -> Result<()> {
+   /// Visit the live documents of one of epoch N's segments whose positions `is_wanted`
+   /// takes, in ordinal order, at the segment's virtual part.
+   async fn for_each_live(
+      &self,
+      segment_index: usize,
+      is_wanted: impl Fn((usize, usize)) -> bool,
+      mut visit: impl FnMut(SegmentDocument, (usize, usize)) -> Result<()>,
+   ) -> Result<()> {
       let (parent, snapshot) = self.get_parent_snapshot()?;
       let part = self.parts + 1 + segment_index;
 
-      for (ordinal, document) in read_live_documents(parent, snapshot, segment_index).await? {
-         visit(document, (part, ordinal as usize))?;
-      }
-
-      Ok(())
+      for_each_live_document(
+         parent,
+         snapshot,
+         segment_index,
+         |ordinal| is_wanted((part, ordinal as usize)),
+         |ordinal, document| visit(document, (part, ordinal as usize)),
+      )
+      .await
    }
 
    /// The virtual parts one counting task covers: a range of parts, or one survivor
@@ -1209,8 +1227,8 @@ impl<'a> RebuildJob<'a> {
 
       // A merge counts before it plans, so its tasks take every live document.
       match self.kind {
-         JobKind::Merge => self.for_each_live(index, &mut visit).await?,
-         _ => self.for_each_winner(first, last, &mut visit).await?,
+         JobKind::Merge => self.for_each_live(index, |_| true, &mut visit).await?,
+         _ => self.for_each_winner(first, last, |_| true, &mut visit).await?,
       }
 
       let output = CountOutput { attempt, counts: counter.to_state(), live };
@@ -1313,13 +1331,15 @@ impl<'a> RebuildJob<'a> {
       let last = if slice.end.1 == 0 { slice.end.0 - 1 } else { slice.end.0 };
 
       self
-         .for_each_winner(slice.start.0, last, |document, position| {
-            if !is_before(position, slice.start) && is_before(position, slice.end) {
+         .for_each_winner(
+            slice.start.0,
+            last,
+            |position| !is_before(position, slice.start) && is_before(position, slice.end),
+            |document, _| {
                documents.push(document);
-            }
-
-            Ok(())
-         })
+               Ok(())
+            },
+         )
          .await?;
 
       let segment_id = generate_ksuid(self.ctx.clock.as_ref(), self.ctx.random.as_ref())?;
@@ -1348,6 +1368,9 @@ impl<'a> RebuildJob<'a> {
             write_segment(&documents, &options).await
          }
       };
+
+      // The segment's objects are complete, so the slice is not held while they upload.
+      drop(documents);
 
       let output = match written {
          Ok(result) => {

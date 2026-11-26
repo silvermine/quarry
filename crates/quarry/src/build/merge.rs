@@ -4,7 +4,15 @@
 //! again with every impact and statistic and the vector partitions computed from
 //! scratch. `rebuild_job::run_merge` runs the merge itself, as stages of tasks.
 
+use std::collections::HashMap;
+use std::fmt;
+use std::io::Read;
+
+use bytes::Bytes;
+use flate2::read::MultiGzDecoder;
 use indexmap::IndexMap;
+use serde::de::{Error as _, IgnoredAny, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 use crate::build::builder::{EpochSnapshot, JobContext};
@@ -12,66 +20,174 @@ use crate::build::delta::{DeltaContent, ParentEpoch};
 use crate::build::segment_writer::{EncodedVectorRow, SegmentChild, SegmentDocument, SourceRef, Tokens};
 use crate::build::shared_dictionary_writer::build_shared_dictionary;
 use crate::errors::{QuarryError, Result};
-use crate::formats::document_store::decode_row_group;
-use crate::formats::permissions::Audience;
+use crate::formats::permissions::{AccessEntry, Audience};
 use crate::formats::vectors::NO_CHILD;
 use crate::ids::ksuid::generate_ksuid;
-
-/// One vector field's encoded rows, by (ordinal, child index).
-type FieldVectorRows = IndexMap<(u32, u32), EncodedVectorRow>;
 
 fn corrupt(message: impl Into<String>) -> QuarryError {
    QuarryError::CorruptData(message.into())
 }
 
-fn parse_tokens(value: Option<&Value>) -> Result<IndexMap<String, Tokens>> {
-   match value {
-      None => Ok(IndexMap::new()),
-      Some(value) => serde_json::from_value(value.clone()).map_err(|err| corrupt(format!("source row text is invalid: {err}"))),
+/// A source row as a merge reads it: parsed straight into the document's own types, so
+/// a row group is never held as a JSON tree, which takes several times the memory of the
+/// documents themselves. A key the row leaves out reads as empty.
+#[derive(Deserialize)]
+struct SourceRow {
+   #[serde(default)]
+   id: Option<String>,
+   #[serde(default)]
+   version: Option<String>,
+   #[serde(default)]
+   text: IndexMap<String, Tokens>,
+   #[serde(default)]
+   keywords: IndexMap<String, Vec<String>>,
+   #[serde(default)]
+   values: IndexMap<String, f64>,
+   #[serde(default)]
+   children: Option<Vec<SourceRowChild>>,
+   #[serde(default)]
+   stored: Map<String, Value>,
+   #[serde(default)]
+   audiences: Vec<Audience>,
+   #[serde(default)]
+   entries: Vec<AccessEntry>,
+}
+
+#[derive(Deserialize)]
+struct SourceRowChild {
+   #[serde(default)]
+   key: Option<String>,
+   #[serde(default)]
+   anchor: Option<Value>,
+   #[serde(default)]
+   text: IndexMap<String, Tokens>,
+}
+
+/// Release the spare capacity a token list gets while it is read from JSON text of
+/// unknown length, which would otherwise stay for as long as a write holds the document.
+fn shrink_text(mut text: IndexMap<String, Tokens>) -> IndexMap<String, Tokens> {
+   for tokens in text.values_mut() {
+      tokens.values_mut().for_each(Vec::shrink_to_fit);
+      tokens.shrink_to_fit();
+   }
+
+   text.shrink_to_fit();
+   text
+}
+
+impl SourceRowChild {
+   fn into_child(self) -> Result<SegmentChild> {
+      let key = self.key.ok_or_else(|| corrupt("source child has no key"))?;
+      let anchor = match self.anchor {
+         Some(Value::String(anchor)) => Some(anchor),
+         _ => None,
+      };
+
+      Ok(SegmentChild { key, anchor, text: shrink_text(self.text), ..SegmentChild::default() })
    }
 }
 
-fn parse_field<T: serde::de::DeserializeOwned + Default>(row: &Map<String, Value>, key: &str) -> Result<T> {
-   match row.get(key) {
-      None => Ok(T::default()),
-      Some(value) => serde_json::from_value(value.clone()).map_err(|err| corrupt(format!("source row {key} is invalid: {err}"))),
+impl SourceRow {
+   fn into_document(self) -> Result<SegmentDocument> {
+      let id = self.id.ok_or_else(|| corrupt("source row has no id"))?;
+      let version = self
+         .version
+         .and_then(|version| version.parse::<u64>().ok())
+         .ok_or_else(|| corrupt(format!("source row {id} has no valid version")))?;
+      let children = self.children.unwrap_or_default().into_iter().map(SourceRowChild::into_child).collect::<Result<Vec<_>>>()?;
+
+      Ok(SegmentDocument {
+         id,
+         version,
+         text: shrink_text(self.text),
+         keywords: self.keywords,
+         values: self.values,
+         children,
+         stored: self.stored,
+         audiences: self.audiences,
+         entries: self.entries,
+         ..SegmentDocument::default()
+      })
    }
 }
 
 /// Turn a source row back into the document it was written from, without vectors.
 pub fn parse_source_row(row: &Map<String, Value>) -> Result<SegmentDocument> {
-   let id = row.get("id").and_then(Value::as_str).ok_or_else(|| corrupt("source row has no id"))?.to_string();
-   let version = row
-      .get("version")
-      .and_then(Value::as_str)
-      .and_then(|version| version.parse::<u64>().ok())
-      .ok_or_else(|| corrupt(format!("source row {id} has no valid version")))?;
-   let children = match row.get("children") {
-      Some(Value::Array(children)) => children
-         .iter()
-         .map(|child| {
-            let key = child.get("key").and_then(Value::as_str).ok_or_else(|| corrupt("source child has no key"))?.to_string();
-            let anchor = child.get("anchor").and_then(Value::as_str).map(str::to_string);
+   SourceRow::deserialize(row).map_err(|err| corrupt(format!("source row is invalid: {err}")))?.into_document()
+}
 
-            Ok(SegmentChild { key, anchor, text: parse_tokens(child.get("text"))?, ..SegmentChild::default() })
-         })
-         .collect::<Result<Vec<_>>>()?,
-      _ => Vec::new(),
-   };
-   let audiences: Vec<Audience> = parse_field(row, "audiences")?;
+/// Reads a source row group's JSON array one row at a time: a wanted row becomes a
+/// document and is handed on at once, and any other row is skipped without being built.
+struct RowGroupVisitor<'a, W, V> {
+   is_wanted: W,
+   visit: V,
 
-   Ok(SegmentDocument {
-      id,
-      version,
-      text: parse_tokens(row.get("text"))?,
-      keywords: parse_field(row, "keywords")?,
-      values: parse_field(row, "values")?,
-      children,
-      stored: parse_field(row, "stored")?,
-      audiences,
-      entries: parse_field(row, "entries")?,
-      ..SegmentDocument::default()
-   })
+   /// The error that stopped the read, when it was not the JSON's own.
+   failure: &'a mut Option<QuarryError>,
+}
+
+impl<'de, W: FnMut(usize) -> bool, V: FnMut(usize, SegmentDocument) -> Result<()>> RowGroupVisitor<'_, W, V> {
+   /// Read the row at `index`. Returns false at the end of the group.
+   fn read_row<A: SeqAccess<'de>>(&mut self, rows: &mut A, index: usize) -> std::result::Result<bool, A::Error> {
+      if !(self.is_wanted)(index) {
+         return Ok(rows.next_element::<IgnoredAny>()?.is_some());
+      }
+
+      let Some(row) = rows.next_element::<SourceRow>()? else {
+         return Ok(false);
+      };
+
+      match row.into_document().and_then(|document| (self.visit)(index, document)) {
+         Ok(()) => Ok(true),
+         Err(err) => {
+            *self.failure = Some(err);
+            Err(A::Error::custom("a source row was refused"))
+         }
+      }
+   }
+}
+
+impl<'de, W: FnMut(usize) -> bool, V: FnMut(usize, SegmentDocument) -> Result<()>> Visitor<'de> for RowGroupVisitor<'_, W, V> {
+   type Value = ();
+
+   fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+      formatter.write_str("an array of source rows")
+   }
+
+   fn visit_seq<A: SeqAccess<'de>>(mut self, mut rows: A) -> std::result::Result<(), A::Error> {
+      let mut index = 0;
+
+      while self.read_row(&mut rows, index)? {
+         index += 1;
+      }
+
+      Ok(())
+   }
+}
+
+/// Decompress a source row group and visit the document of each row `is_wanted` takes,
+/// by the row's index in the group, in order.
+fn for_each_source_row(
+   bytes: &[u8],
+   is_wanted: impl FnMut(usize) -> bool,
+   visit: impl FnMut(usize, SegmentDocument) -> Result<()>,
+) -> Result<()> {
+   let mut json = Vec::with_capacity(bytes.len() * 4);
+
+   // A gzip stream may hold concatenated members, so read them all.
+   MultiGzDecoder::new(bytes)
+      .read_to_end(&mut json)
+      .map_err(|err| corrupt(format!("source row group is not gzip-compressed JSON: {err}")))?;
+
+   let mut failure = None;
+   let mut deserializer = serde_json::Deserializer::from_slice(&json);
+   let read = deserializer.deserialize_seq(RowGroupVisitor { is_wanted, visit, failure: &mut failure }).and_then(|()| deserializer.end());
+
+   match (failure, read) {
+      (Some(err), _) => Err(err),
+      (None, Err(err)) => Err(corrupt(format!("source row group is invalid: {err}"))),
+      (None, Ok(())) => Ok(()),
+   }
 }
 
 /// Get a parent segment's source row groups from its entry as stored.
@@ -83,6 +199,106 @@ pub fn get_segment_source(snapshot: &EpochSnapshot, segment_id: &str) -> Result<
    serde_json::from_value(raw.clone()).map_err(|err| corrupt(format!("segment {segment_id} has invalid source rows: {err}")))
 }
 
+/// One vector field's stored rows, found by their owner, so a row is copied only for a
+/// document that is read.
+struct FieldVectorRows {
+   field: String,
+
+   /// Each owner's row, by (ordinal, child index).
+   rows: HashMap<(u32, u32), usize>,
+   signatures: Bytes,
+   int8: Bytes,
+   width: usize,
+   i8_width: usize,
+}
+
+impl FieldVectorRows {
+   fn get(&self, ordinal: u32, child_index: u32) -> Option<EncodedVectorRow> {
+      let row = *self.rows.get(&(ordinal, child_index))?;
+      let signature = &self.signatures[row * self.width..(row + 1) * self.width];
+      let components = &self.int8[row * self.i8_width..(row + 1) * self.i8_width];
+
+      Some(EncodedVectorRow { signature: signature.to_vec(), int8: components.iter().map(|&byte| byte as i8).collect() })
+   }
+
+   /// Give a document and its children their stored rows.
+   fn attach(&self, ordinal: u32, document: &mut SegmentDocument) {
+      if let Some(found) = self.get(ordinal, NO_CHILD) {
+         document.vector_rows.insert(self.field.clone(), found);
+      }
+
+      for (child_index, child) in document.children.iter_mut().enumerate() {
+         if let Some(found) = self.get(ordinal, child_index as u32) {
+            child.vector_rows.insert(self.field.clone(), found);
+         }
+      }
+   }
+}
+
+/// Visit a segment's live documents that `is_wanted` takes, by segment-local ordinal, as
+/// read back from the segment's source rows, by ascending ordinal, with their vectors as
+/// stored rows, so a merge rewrites them exactly. Only the row group being read is held,
+/// and only a wanted document is ever built, so a caller that keeps nothing holds one
+/// document at a time, and a caller that keeps a slice holds no more than the slice.
+pub async fn for_each_live_document(
+   parent: &ParentEpoch,
+   snapshot: &EpochSnapshot,
+   segment_index: usize,
+   is_wanted: impl Fn(u32) -> bool,
+   mut visit: impl FnMut(u32, SegmentDocument) -> Result<()>,
+) -> Result<()> {
+   let reader = &parent.readers[segment_index];
+   let entry = &reader.entry;
+   let tombstoned = &parent.tombstones[segment_index];
+   let source = get_segment_source(snapshot, &entry.id)?;
+   let is_read = |ordinal: u32| !tombstoned.contains(&ordinal) && is_wanted(ordinal);
+   let groups: Vec<_> = source.row_groups.iter().filter(|group| (group.from_ord..=group.to_ord).any(&is_read)).collect();
+   let mut vector_rows: Vec<FieldVectorRows> = Vec::with_capacity(entry.vectors.len());
+
+   if groups.is_empty() {
+      return Ok(());
+   }
+
+   for (field, record) in &entry.vectors {
+      let owners = reader.get_row_map(record).await?;
+      let signatures = reader.get_matrix_rows(&record.binary).await?;
+      let int8 = reader.get_matrix_rows(&record.i8).await?;
+      let width = (record.dims / 8) as usize;
+      let i8_width = record.i8_dims as usize;
+
+      if signatures.len() < owners.len() * width {
+         return Err(corrupt("signature matrix is truncated"));
+      }
+
+      if int8.len() < owners.len() * i8_width {
+         return Err(corrupt("rescore matrix is truncated"));
+      }
+
+      let rows = owners.iter().enumerate().map(|(row, owner)| ((owner.document_ordinal, owner.child_index), row)).collect();
+
+      vector_rows.push(FieldVectorRows { field: field.clone(), rows, signatures, int8, width, i8_width });
+   }
+
+   let prefix = format!("indexes/{}/segments/{}/", parent.index_id, entry.id);
+
+   for group in groups {
+      let bytes = parent.durable().get(&format!("{prefix}{}", group.key), None).await?;
+
+      for_each_source_row(
+         &bytes,
+         |index| is_read(group.from_ord + index as u32),
+         |index, mut document| {
+            let ordinal = group.from_ord + index as u32;
+
+            vector_rows.iter().for_each(|rows| rows.attach(ordinal, &mut document));
+            visit(ordinal, document)
+         },
+      )?;
+   }
+
+   Ok(())
+}
+
 /// Read a segment's live documents back from its source rows, by ascending ordinal, with
 /// their vectors as stored rows, so a merge rewrites them exactly. Each comes with its
 /// segment-local ordinal.
@@ -91,63 +307,19 @@ pub async fn read_live_documents(
    snapshot: &EpochSnapshot,
    segment_index: usize,
 ) -> Result<Vec<(u32, SegmentDocument)>> {
-   let reader = &parent.readers[segment_index];
-   let entry = &reader.entry;
-   let tombstoned = &parent.tombstones[segment_index];
-   let source = get_segment_source(snapshot, &entry.id)?;
-   let mut vector_rows: Vec<(String, FieldVectorRows)> = Vec::with_capacity(entry.vectors.len());
-   let mut documents = Vec::with_capacity(entry.doc_count as usize);
+   let mut documents = Vec::new();
 
-   for (field, record) in &entry.vectors {
-      let owners = reader.get_row_map(record).await?;
-      let signatures = reader.get_matrix_rows(&record.binary).await?;
-      let int8 = reader.get_matrix_rows(&record.i8).await?;
-      let width = (record.dims / 8) as usize;
-      let i8_width = record.i8_dims as usize;
-      let mut rows = IndexMap::with_capacity(owners.len());
-
-      for (row, owner) in owners.iter().enumerate() {
-         let signature = signatures.get(row * width..(row + 1) * width).ok_or_else(|| corrupt("signature matrix is truncated"))?;
-         let components = int8.get(row * i8_width..(row + 1) * i8_width).ok_or_else(|| corrupt("rescore matrix is truncated"))?;
-
-         rows.insert(
-            (owner.document_ordinal, owner.child_index),
-            EncodedVectorRow { signature: signature.to_vec(), int8: components.iter().map(|&byte| byte as i8).collect() },
-         );
-      }
-
-      vector_rows.push((field.clone(), rows));
-   }
-
-   let prefix = format!("indexes/{}/segments/{}/", parent.index_id, entry.id);
-
-   for group in &source.row_groups {
-      let bytes = parent.durable().get(&format!("{prefix}{}", group.key), None).await?;
-
-      for (index, row) in decode_row_group(&bytes)?.iter().enumerate() {
-         let ordinal = group.from_ord + index as u32;
-
-         if tombstoned.contains(&ordinal) {
-            continue;
-         }
-
-         let mut document = parse_source_row(row)?;
-
-         for (field, rows) in &vector_rows {
-            if let Some(found) = rows.get(&(ordinal, NO_CHILD)) {
-               document.vector_rows.insert(field.clone(), found.clone());
-            }
-
-            for (child_index, child) in document.children.iter_mut().enumerate() {
-               if let Some(found) = rows.get(&(ordinal, child_index as u32)) {
-                  child.vector_rows.insert(field.clone(), found.clone());
-               }
-            }
-         }
-
+   for_each_live_document(
+      parent,
+      snapshot,
+      segment_index,
+      |_| true,
+      |ordinal, document| {
          documents.push((ordinal, document));
-      }
-   }
+         Ok(())
+      },
+   )
+   .await?;
 
    Ok(documents)
 }
@@ -223,6 +395,91 @@ mod tests {
       .unwrap();
 
       assert_eq!(read_back(&document), (true, document.entries.clone()));
+   }
+
+   fn make_group() -> Vec<u8> {
+      let documents: Vec<SegmentDocument> = (0..4)
+         .map(|index| {
+            let mut text = IndexMap::new();
+            let tokens: Tokens =
+               serde_json::from_value(serde_json::json!({ "exact": [ "x", [ "y", "z" ], format!("t{index}") ] })).unwrap();
+
+            text.insert("title".to_string(), tokens.clone());
+
+            SegmentDocument {
+               id: format!("d{index}"),
+               version: index + 1,
+               text: text.clone(),
+               children: vec![SegmentChild { key: "p1".to_string(), anchor: Some("#p1".to_string()), text, ..SegmentChild::default() }],
+               stored: serde_json::from_value(serde_json::json!({ "title": "T", "nested": { "list": [ 1, 2.5, null ] } })).unwrap(),
+               ..SegmentDocument::default()
+            }
+         })
+         .collect();
+      let rows: Vec<SourceRowView<'_>> = documents.iter().map(SourceRowView).collect();
+
+      crate::formats::document_store::encode_row_group(&rows).unwrap()
+   }
+
+   fn read_group(bytes: &[u8], is_wanted: impl FnMut(usize) -> bool) -> Vec<(usize, String)> {
+      let mut read = Vec::new();
+
+      for_each_source_row(bytes, is_wanted, |index, document| {
+         read.push((index, SourceRowView(&document).to_js_json()));
+         Ok(())
+      })
+      .unwrap();
+
+      read
+   }
+
+   #[test]
+   fn a_row_group_reads_the_documents_its_rows_were_written_from() {
+      let bytes = make_group();
+      let expected: Vec<(usize, String)> = crate::formats::document_store::decode_row_group(&bytes)
+         .unwrap()
+         .iter()
+         .map(|row| serde_json::to_string(row).unwrap())
+         .enumerate()
+         .collect();
+
+      assert_eq!(expected.len(), 4);
+      assert_eq!(read_group(&bytes, |_| true), expected);
+   }
+
+   #[test]
+   fn a_row_group_builds_only_the_wanted_rows() {
+      let bytes = make_group();
+      let all = read_group(&bytes, |_| true);
+
+      assert_eq!(read_group(&bytes, |index| index == 1 || index == 3), vec![all[1].clone(), all[3].clone()]);
+      assert_eq!(read_group(&bytes, |_| false), Vec::new());
+   }
+
+   #[test]
+   fn a_row_group_read_stops_at_the_first_error() {
+      let bytes = make_group();
+      let mut visited = 0;
+      let stopped = for_each_source_row(
+         &bytes,
+         |_| true,
+         |index, _| {
+            visited += 1;
+
+            match index {
+               1 => Err(QuarryError::Other("stop".to_string())),
+               _ => Ok(()),
+            }
+         },
+      );
+
+      assert!(matches!(stopped, Err(QuarryError::Other(message)) if message == "stop"));
+      assert_eq!(visited, 2);
+      assert!(matches!(for_each_source_row(b"not gzip", |_| true, |_, _| Ok(())), Err(QuarryError::CorruptData(_))));
+
+      let object = crate::formats::document_store::gzip(b"{}", flate2::Compression::fast()).unwrap();
+
+      assert!(matches!(for_each_source_row(&object, |_| true, |_, _| Ok(())), Err(QuarryError::CorruptData(_))));
    }
 }
 
