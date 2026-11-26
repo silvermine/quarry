@@ -1,22 +1,27 @@
 # Observability
 
 Every build and every garbage collection returns one structured record of what it did. The
-engine core produces these records but does not decide where they go: the `quarry` command
-prints each one as JSON, and the Lambda build host logs and returns its own.
+engine core produces these records but does not decide where they go. The `quarry` command
+prints each record as JSON, and the Lambda build host logs and returns its own records.
 
-**Planned, not built:** the rest of the contract in this document. That is a record for
-every query, covering its storage reads, the bytes they moved, the segments and files it
-touched, what it skipped or pruned, and how long each phase took; and a
-[`MetricsSink`](storage.md#metricssink) that hosts hand each record to, so that in the
-cloud the records become metrics and searchable logs, and locally they print or land in a
-file. Today a search reports only its [`reads` counts](query.md#response).
+**Planned, not built:** the rest of the contract in this document. That contract has two
+parts:
 
-**Planned, not built:** using the same records for two purposes, [read-budget
-tests](testing.md#read-budget-tests) and production dashboards and alarms. Because the
-field names are fixed, a failing test and a production alarm would describe a regression
-in the same terms: "round 2 made 14 requests instead of 6" would mean the same thing in
-continuous integration and in production, and a budget could be traced from a test
-straight to the metric that watches it.
+   * A record for every query. The record gives the storage reads of the query, the bytes
+     that those reads moved, the segments and files that the query touched, what the query
+     skipped or pruned, and how long each phase took.
+   * A [`MetricsSink`](storage.md#metricssink) to which hosts give each record. Then, in
+     the cloud, the records become metrics and searchable logs. Locally, the records are
+     printed or written to a file.
+
+Today, a search reports only its [`reads` counts](query.md#response).
+
+**Planned, not built:** the use of the same records for two purposes,
+[read-budget tests](testing.md#read-budget-tests) and production dashboards and alarms.
+Because the field names are fixed, a failing test and a production alarm would describe a
+regression in the same terms. For example, "round 2 made 14 requests instead of 6" would
+mean the same thing in continuous integration and in production. A budget could also be
+traced from a test directly to the metric that monitors it.
 
 ## Records
 
@@ -28,8 +33,8 @@ There are three record types:
 | `build` | `build` | One per epoch the builder committed or attempted, so one invocation can return several |
 | `gc` | `gc` | One per collection of one index |
 
-All counts are integers and all times are milliseconds. A field that does not apply to an
-operation, such as `vectors` for a keyword-only query, is present with zero counts.
+All counts are integers, and all times are in milliseconds. A field that does not apply to
+an operation, such as `vectors` for a keyword-only query, is present with zero counts.
 
 ### Common fields
 
@@ -46,17 +51,18 @@ Every record carries:
 | `wallMs` | Elapsed wall time |
 | `cpuMs` | Processor time |
 
-**Planned, not built:** `traceId`, `mode`, `startedAt`, and `cpuMs` on a build record,
-which today has only `type`, `indexId`, `epoch`, and `wallMs` of these. A collection
-record has them all, with `cpuMs` always 0, since it is not measured yet.
+**Planned, not built:** `traceId`, `mode`, `startedAt`, and `cpuMs` on a build record.
+Today, a build record has only `type`, `indexId`, `epoch`, and `wallMs` of the common
+fields. A collection record has all of them, but its `cpuMs` is always 0, because
+processor time is not measured yet.
 
 ### Query records
 
-**Planned, not built:** query records. Nothing in the engine produces this record yet;
+**Planned, not built:** query records. Nothing in the engine produces this record yet.
 `search` returns only its [`reads` counts](query.md#response). This section is the design.
 
-A query runs in dependent storage rounds ([query](query.md)); `rounds` is the record of
-that, round by round.
+A query runs in dependent rounds ([query](query.md)). `rounds` records those rounds, one
+entry per round.
 
 | Field | Meaning |
 | --- | --- |
@@ -87,9 +93,9 @@ that, round by round.
 | `droppedSurvivors` | The IDs of the documents a schema-changing [replace](producers.md#replace) dropped because they do not validate against its schema; omitted when there are none |
 | `reason` | Why the build stopped, for outcomes other than `committed`; omitted otherwise |
 
-A build record also reports a stuck merge: when merges are suspended because merge claims
-keep failing ([builder](builder.md#failed-claims)), the delta records that proceed
-meanwhile carry `merge.triggered` true alongside a delta `kind`.
+A build record also reports a stuck merge. Merges are suspended when merge claims fail
+again and again ([builder](builder.md#failed-claims)). During that suspension, deltas
+continue, and their records have `merge.triggered` true together with a delta `kind`.
 
 ### Collection records
 
@@ -105,8 +111,8 @@ See [garbage collection](garbage-collection.md) for what each deletion means.
 
 ### An example
 
-**Planned, not built:** the query record this example shows. A cold keyword query against
-a local index would produce this record (values illustrative):
+**Planned, not built:** the query record that this example shows. A cold keyword query
+against a local index would produce this record (the values are only examples):
 
 ```json
 {
@@ -139,8 +145,8 @@ a local index would produce this record (values illustrative):
 
 ## Sinks
 
-**Planned, not built:** every sink in this section. Today the `quarry` command prints each
-build and collection record to standard output as JSON, and the Lambda build host writes
+**Planned, not built:** every sink in this section. Today, the `quarry` command prints
+each build and collection record to standard output as JSON. The Lambda build host writes
 its records to its log and returns them.
 
 | Mode | Sink | What it does |
@@ -149,8 +155,8 @@ its records to its log and returns them.
 | Local | Print | Prints each record to standard output |
 | Local | JSON Lines | Appends each record as one line to a JSON Lines file, which is what read-budget tests assert against |
 
-One log line serving as both a metric and a log event means a remote deployment needs no
-metrics agent or separate metrics calls: an alarm on a count can be investigated by
-searching for the records behind it. Locally, a JSON Lines file is the simplest durable
-form a test can read back. A sink never changes the outcome of the operation; a sink that
+One log line is both a metric and a log event. Thus, a remote deployment needs no metrics
+agent and no separate metrics calls: to examine an alarm on a count, an operator searches
+for the records that caused it. Locally, a JSON Lines file is the simplest durable form
+that a test can read again. A sink never changes the outcome of the operation: a sink that
 fails loses the record, not the query or the build.

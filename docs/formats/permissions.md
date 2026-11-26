@@ -1,13 +1,14 @@
 # Permissions
 
-Some documents are not for everyone. Each document can carry permission labels, called
-audiences, that say who may see it: for example "members with the role `editor` in region
-`r1`." Each searcher arrives with labels of their own, called claims, which the
-application derives from the searcher's verified credentials. A document is visible when
-at least one of the searcher's claims satisfies at least one of the document's audiences.
-Quarry applies that rule exactly to every candidate, inside the collector, so a result
-list never includes a document the searcher may not see and never quietly drops one they
-may.
+Some documents are not for everyone. Each document can have permission labels, called
+audiences, that say who can see it: for example "members with the role `editor` in region
+`r1`." Each searcher has labels of their own, called claims. The application derives the
+claims from the verified credentials of the searcher.
+
+A document is visible when at least one of the searcher's claims satisfies at least one of
+the document's audiences. Quarry applies that rule exactly to every candidate, in the
+collector. Thus a result list never includes a document that the searcher cannot see, and
+it never silently omits a document that the searcher can see.
 
 Document-level security is optional. An index whose [schema](../schema.md) declares no
 `permission` field has no audiences, and every document that passes tombstones and filters
@@ -15,57 +16,66 @@ is visible. A schema declares at most one `permission` field.
 
 ## Design
 
-This is attribute-based access control (ABAC): permissions expressed as typed values with
-qualifying attributes, rather than flat role names. An audience has a type, an optional
-value, and attributes. Each attribute has one of two kinds:
+This is attribute-based access control (ABAC): permissions are typed values with
+qualifying attributes, not flat role names. An audience has a type, an optional value, and
+attributes. Each attribute has one of two kinds:
 
-   * **`exact`**: the audience names one string, and the claim must carry the same string.
-   * **`anyOf`**: the audience names a set of strings, and the claim must carry one of
+   * **`exact`**: the audience names one string, and the claim must have the same string.
+   * **`anyOf`**: the audience names a set of strings, and the claim must have one of
      them.
 
-The stock match rule is subset-based: a claim must agree with an audience on type and
-value, and must satisfy every attribute the audience specifies. A claim may carry more
-attributes than an audience requires, never fewer.
+The stock match rule is subset-based. A claim must agree with an audience on type and
+value, and it must satisfy every attribute that the audience specifies. A claim can have
+more attributes than an audience requires, but never fewer.
 
-Quarry has no notion of time in permissions. When a claim should stop working, for example
-because a membership ended, the application stops issuing or sending it.
+Quarry has no concept of time in permissions. When a claim must stop working, for example
+because a membership ended, the application stops issuing it or stops sending it.
 
-Applying the rule to every candidate is affordable because of the storage format. At build
-time each distinct audience in a segment is compiled once into a compact binary record
-with every string dictionary-encoded: each distinct string is mapped to a small integer
-through a per-segment string table. Records are grouped by audience type and value, and
-each record carries a Roaring bitmap of the documents that carry that audience. At query
-time the searcher's claims are translated through the same table once and organized into
-a hash map. The query reads only the groups whose type and value its claims name, checks
-each distinct audience in them once, and unions the bitmaps of the audiences some claim
-satisfies into one bit per document. Checking a candidate is then a single bit test.
+The storage format makes it possible to apply the rule to every candidate at a low cost.
+At build time, each distinct audience in a segment is compiled one time into a compact
+binary record. Every string in the record is dictionary-encoded: a per-segment string
+table maps each distinct string to a small integer. Records are grouped by audience type
+and value, and each record has a Roaring bitmap of the documents that have that audience.
 
-The grouping exists for cold queries. Query workers are stateless and each one serves
-every index, so a worker can never count on an index being cached, and a totally cold
-query must read only what it needs from object storage. A record per document would make
-every cold query read the permission data of the whole segment. The groups a searcher's
-claims name hold only the audiences those claims could satisfy, and how many documents
-carry an audience changes only the size of its bitmap.
+At query time, the query does these steps:
+
+   1. It translates the claims of the searcher through the same table one time and puts
+      them into a hash map.
+   2. It reads only the groups whose type and value its claims name.
+   3. It checks each distinct audience in those groups one time.
+   4. It unions the bitmaps of the audiences that a claim satisfies into one bit per
+      document.
+
+The check of a candidate is then one bit test.
+
+The groups are there for cold queries. Query workers are stateless and each one serves
+every index. Thus a worker can never assume that an index is in its cache, and a fully
+cold query must read only the data that it needs from object storage. With one record per
+document, every cold query would read the permission data of the whole segment. The groups
+that the claims of a searcher name hold only the audiences that those claims can satisfy.
+The number of documents that have an audience changes only the size of its bitmap.
 
 **The predicate is pluggable.** The schema's `predicate` names the implementation, and the
 stock one is `subset-match`, specified below. A deployment with a different permission
-grammar supplies its own predicate, compiled over its own stored format. Whatever
-predicate a deployment uses, it should property-test the engine's predicate against its
-own reference implementation of its permission rules, using that implementation as the
-oracle, so the two can never drift apart silently.
+grammar supplies its own predicate, compiled over its own stored format. For any predicate
+that a deployment uses, the deployment should property-test the predicate of the engine
+against its own reference implementation of its permission rules. The reference
+implementation is the oracle. Then the two can never become different without a test
+failure.
 
 **Claims are trusted input.** The layer that calls Quarry must derive claims from the
-caller's verified credentials, never from request parameters the end user controls. Quarry
-does not authenticate anyone; it enforces exactly the claims it is given.
+verified credentials of the caller, never from request parameters that the end user
+controls. Quarry does not authenticate anyone. It enforces exactly the claims that it
+gets.
 
 ## Access entries
 
-Some documents appear in more than one place, and each place has its own audiences. For
+Some documents are in more than one place, and each place has its own audiences. For
 example, one article can be on a public shelf for members and on a staff shelf for
 editors. A search of the staff shelf must not return the article to a member.
 
-A schema that declares `entryFields` on its permission field ([schema](../schema.md)) lets
-a document hold a list of access entries. Each entry holds:
+A schema can declare `entryFields` on its permission field ([schema](../schema.md)). A
+document of such a schema can hold a list of access entries. Each entry holds:
 
    * Its own audiences.
    * Its own values for the entry fields. An entry field is a keyword field that only
@@ -87,8 +97,8 @@ Other rules:
      `defaultVisibility` decides it. Such an entry fails an `anyOf` or `startsWith` filter
      on an entry field.
    * An entry with no audiences follows `defaultVisibility`.
-   * A document holds at most 65,535 entries, and an entry at most 65,535 audiences.
-   * With entry fields, a document's audiences go in its entries. An upsert with
+   * A document holds at most 65,535 entries, and an entry holds at most 65,535 audiences.
+   * With entry fields, the audiences of a document go in its entries. An upsert with
      `audiences` of its own is refused.
    * A result reports the entries through which the caller reaches each document
      ([query](../query.md#response)).
@@ -106,22 +116,23 @@ document ordinals. Three more things are stored:
      `fast`, with the columns of the document fields.
    * The source row of a document holds its `entries`, so a merge writes them again.
 
-**At query time** the visibility bitset has one bit for each entry. A second bitset, one
-bit for each document, marks the documents that have a visible entry, and a request with
+**At query time** the visibility bitset has one bit for each entry. A second bitset, with
+one bit for each document, marks the documents that have a visible entry. A request with
 no entry filter tests only that bit. With an entry filter, the first test of a document
-looks at each of its entries, and the result is kept for the request.
+examines each of its entries, and the result is kept for the request.
 
 ## String table
 
-`aud/strings.json` is a JSON array of strings in the segment; a string's ID is its index
-in the array. Audience types, values, and attribute values share the table. The table and
-the index below are bundled into the [segment metadata](README.md#segment-metadata).
+`aud/strings.json` is a JSON array of strings in the segment. The ID of a string is its
+index in the array. Audience types, values, and attribute values share the table. The
+table and the index below are bundled into the
+[segment metadata](README.md#segment-metadata).
 
 ## Index (BSPX)
 
-`aud/index.bin` is the directory of a segment's audience groups, small enough that a query
-reads it whole. After the [file header](README.md#file-header) (record count = groups), it
-holds:
+`aud/index.bin` is the directory of the audience groups of a segment. It is small enough
+that a query reads it whole. After the [file header](README.md#file-header) (record count
+= groups), it holds:
 
 | Offset | Size | Type | Field |
 | --- | --- | --- | --- |
@@ -129,8 +140,8 @@ holds:
 | 20 | 4 | u32 | Length of the unlabeled bitmap |
 | 24 | 16 × groups | — | One entry per group, below |
 
-Each group entry is 16 bytes, and entries are sorted by type string ID, then by value
-string ID:
+Each group entry is 16 bytes. Entries are sorted by type string ID, then by value string
+ID:
 
 | Offset | Size | Type | Field |
 | --- | --- | --- | --- |
@@ -139,8 +150,8 @@ string ID:
 | 8 | 4 | u32 | Offset of the group in `aud/groups.bin` |
 | 12 | 4 | u32 | Length of the group in bytes |
 
-A segment has one group per distinct (type, value) among its audiences, counting "no
-value" as a value of its own, and the file is exactly 24 + 16 × groups bytes.
+A segment has one group per distinct (type, value) among its audiences, where "no value"
+counts as a value of its own. The file is exactly 24 + 16 × groups bytes.
 
 ## Groups (BSPG)
 
@@ -150,12 +161,12 @@ each group in index order. Every bitmap is a Roaring bitmap in the portable seri
 ([tombstones](tombstones.md)) of segment-local document ordinals.
 
 The **unlabeled bitmap** holds every document with no audiences. Such a document follows
-the schema's `defaultVisibility`: `public` means everyone may see it, and `none` means no
-one may.
+the schema's `defaultVisibility`: `public` means that everyone can see it, and `none`
+means that no one can see it.
 
 A **group** is a `u32` audience count, then each of its distinct audiences, in ascending
-byte order of their records, then their bitmaps. Each audience is its record followed by
-its bitmap's place:
+byte order of their records, then their bitmaps. Each audience is its record, then the
+location of its bitmap:
 
 | Size | Type | Field |
 | --- | --- | --- |
@@ -163,8 +174,8 @@ its bitmap's place:
 | 4 | u32 | Offset of the audience's bitmap, relative to the start of the group |
 | 4 | u32 | Length of the audience's bitmap |
 
-The bitmap holds every document that carries the audience. Each distinct audience appears
-once in a segment, however many documents carry it. An audience record is:
+The bitmap holds every document that has the audience. Each distinct audience occurs one
+time in a segment, for any number of documents that have it. An audience record is:
 
 | Size | Type | Field |
 | --- | --- | --- |
@@ -173,28 +184,28 @@ once in a segment, however many documents carry it. An audience record is:
 | 2 | u16 | Attribute mask; bit *i* set when attribute ID *i* is present |
 | varies | — | Present attributes in ascending ID order: `exact` is a `u32` string ID; `anyOf` is `u16` *n* (1–65,535) then *n* distinct, ascending `u32` string IDs |
 
-The schema assigns each attribute an ID from 0 to 15 and a kind, so a schema declares at
-most 16 attributes, and the reader takes each present attribute's kind from the schema. A
-document has at most 65,535 audiences, and an `anyOf` attribute at least 1 and at most
-65,535 values. Producer validation enforces these limits
-([producers](../producers.md)): an empty `anyOf` list is rejected, and duplicate `anyOf`
-values are removed before the limit is checked.
+The schema gives each attribute an ID from 0 to 15 and a kind. Thus a schema declares at
+most 16 attributes, and the reader gets the kind of each present attribute from the
+schema. A document has at most 65,535 audiences, and an `anyOf` attribute has at least 1
+and at most 65,535 values. Producer validation enforces these limits
+([producers](../producers.md)): it rejects an empty `anyOf` list, and it removes duplicate
+`anyOf` values before it checks the limit.
 
 ## Claim compilation
 
-Once per query, the engine compiles the caller's claims. Each claim has a `type`, a
-`value`, and `attributes` mapping attribute names to single strings:
+One time per query, the engine compiles the claims of the caller. Each claim has a `type`,
+a `value`, and `attributes` that map attribute names to single strings:
 
 ```json
 { "type": "role", "value": "editor", "attributes": { "region": "r1", "office": "o7" } }
 ```
 
-   1. Map attribute names to IDs through the schema. Attributes the schema does not
-      declare are ignored, since an audience can never require them.
-   2. Translate the type, the value, and each attribute value through each segment's
-      string table. A string missing from the table cannot equal any stored string, so it
-      fails only the audiences that require it; it does not invalidate the claim.
-   3. Put the claims into a hash map keyed by (type ID, value ID), plus a map keyed by
+   1. Map attribute names to IDs through the schema. Ignore attributes that the schema
+      does not declare, because an audience can never require them.
+   2. Translate the type, the value, and each attribute value through the string table of
+      each segment. A string that is not in the table cannot equal any stored string. Thus
+      it fails only the audiences that require it, and it does not make the claim invalid.
+   3. Put the claims into a hash map keyed by (type ID, value ID), and into a map keyed by
       type ID alone, for audiences that name no value.
 
 ## Stock predicate (`subset-match`)
@@ -210,30 +221,32 @@ visible(d) =
 ```
 
 The collector evaluates `visible(d)` in the same step as tombstones and filters, before a
-candidate enters the result ([ranking](../ranking.md#the-collector)), by testing the
-document's bit in the segment's visibility bitset.
+candidate enters the result ([ranking](../ranking.md#the-collector)). To do so, it tests
+the bit of the document in the visibility bitset of the segment.
 
 ## Computing visibility
 
-A query computes each segment's visibility once, as a bitset of one bit per document:
+A query computes the visibility of each segment one time, as a bitset of one bit per
+document:
 
-   1. In round 1, read the segment's index and string table, and compile the claims
-      against the table.
-   2. List the groups the claims could match: for each claim, the group of its type and
-      value and the group of its type with no value. A group the index does not list has
-      no audiences in the segment and is skipped. When `defaultVisibility` is `public`,
+   1. In round 1, read the index and the string table of the segment, and compile the
+      claims against the table.
+   2. List the groups that the claims can match: for each claim, the group of its type and
+      value and the group of its type with no value. A group that the index does not list
+      has no audiences in the segment, so skip it. When `defaultVisibility` is `public`,
       add the unlabeled bitmap.
-   3. In a follow-up read in the same round, read just those byte ranges of the groups
-      file, merging ranges separated by at most 16 KiB into one ranged read.
+   3. In a follow-up read in the same round, read only those byte ranges of the groups
+      file. Merge ranges that at most 16 KiB separate into one ranged read.
    4. In each group, evaluate each audience against the claims for its type and value (or
-      its type alone, for an audience that names no value), and union the bitmaps of the
-      audiences some claim satisfies, and the unlabeled bitmap when it was read, into the
-      bitset.
+      its type alone, for an audience that names no value). Union into the bitset the
+      bitmaps of the audiences that a claim satisfies, and the unlabeled bitmap when it
+      was read.
 
-The bitset equals `visible(d)` for every document. An audience can be satisfied only by a
-claim with the same type and value, or with the same type for an audience that names no
-value, so every audience that could make a document visible is in a group step 2 reads.
+The bitset equals `visible(d)` for every document. Only a claim with the same type and
+value can satisfy an audience, or a claim with the same type for an audience that names no
+value. Thus every audience that can make a document visible is in a group that step 2
+reads.
 
-A worker that serves the same set of claims, compared as a set, on the same segment again
-reuses the bitset it computed, keeping bitsets for at most 16 claim sets per segment.
-Nothing relies on that reuse; it only saves work.
+A worker can serve the same set of claims, compared as a set, on the same segment again.
+The worker then uses the bitset that it computed before. It keeps bitsets for at most 16
+claim sets per segment. Nothing depends on that reuse; it only saves work.

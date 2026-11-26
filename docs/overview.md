@@ -1,100 +1,101 @@
 # Overview
 
-Quarry is a search engine that runs without servers. All of an index's data lives as files
-in object storage. Short-lived compute processes read only the pieces of those files a
-query needs, and cache what they read in memory. When nobody is searching, nothing is
-running and the only cost is storage. When a burst of traffic arrives, as many workers as
-the platform allows can start at once, because none of them has to load or own any data
-before it can answer a query.
+Quarry is a search engine that runs without servers. All the data of an index is in files
+in object storage. Short-lived compute processes read only the parts of those files that a
+query needs, and they cache what they read in memory. When nobody searches, nothing runs
+and the only cost is storage. When a burst of traffic arrives, as many workers as the
+platform permits can start at the same time. This is possible because no worker must load
+or own data before it can answer a query.
 
-This document explains the problem Quarry solves, how its pieces fit together, and what
-happens end to end when a query is answered and when a change is published. The details
-live in the documents it links to; terms are defined in the [glossary](glossary.md).
+This document explains the problem that Quarry solves, how its parts fit together, and
+what occurs from end to end when Quarry answers a query and when it publishes a change.
+The linked documents give the details. The [glossary](glossary.md) defines the terms.
 
 ## The problem
 
-Every traditional search engine copies its index onto the machines that answer queries,
-and then spends enormous effort managing those copies: deciding which machine holds which
-shard, routing each query to the right machine, replicating for availability, and
-re-copying everything when a machine dies or a new one starts. That model has three costs
-that matter for many workloads:
+Every traditional search engine copies its index onto the machines that answer queries. It
+then uses much effort to manage those copies. It must decide which machine holds which
+shard, route each query to the correct machine, replicate for availability, and copy
+everything again when a machine fails or a new machine starts. That model has three costs
+that are important for many workloads:
 
-   * **It cannot scale to zero.** A cluster that holds the index has to keep running to
-     hold it, so an index that is searched a few times an hour costs as much to keep
-     available as one that is searched constantly.
-   * **Scaling up is slow and risky.** A new node is useless until its shards are copied
-     and warmed. When many nodes start at once, they all hammer the same source at the
-     same time: a cold storm.
+   * **It cannot scale to zero.** A cluster that holds the index must continue to run to
+     hold it. Thus an index that is searched a few times an hour costs as much to keep
+     available as an index that is searched constantly.
+   * **Scaling up is slow and risky.** A new node is not useful until its shards are
+     copied and warmed. When many nodes start at the same time, they all put a heavy load
+     on the same source at the same time. This is a cold storm.
    * **The cluster is a system to operate.** Shard placement, replica management,
-     rebalancing, version upgrades, and failover are ongoing work for whoever runs it.
+     rebalancing, version upgrades, and failover are continuous work for the operator of
+     the cluster.
 
-Quarry removes the problem instead of managing it. The index lives in exactly one place,
-object storage, laid out so that answering a query takes only a few quick rounds of small
-reads. Compute owns nothing. Any worker can answer any query for any index, a brand-new
-worker is useful on its first request, and losing a worker loses nothing.
+Quarry removes the problem and does not manage it. The index is in exactly one place,
+object storage. Its layout lets a worker answer a query with only a few quick rounds of
+small reads. Compute owns nothing. Any worker can answer any query for any index. A new
+worker is useful on its first request. When a worker is lost, nothing else is lost.
 
 ## Goals
 
-Quarry's design goals, in priority order:
+The design goals of Quarry, in priority order:
 
-   1. **Scale to zero.** No idle cost beyond storage.
-   2. **Near-instant scale-up with no cold storm.** Many workers can start at once, and
-      each one's first query reads only the blocks that query needs.
+   1. **Scale to zero.** No idle cost other than storage.
+   2. **Near-instant scale-up with no cold storm.** Many workers can start at the same
+      time, and the first query of each worker reads only the blocks that the query needs.
    3. **Warm query latency comparable to a managed search cluster**, on the order of tens
       of milliseconds of engine time.
    4. **Operational simplicity.** No cluster software, no shard management, and no version
       upgrades of a running service.
-   5. **Exact per-document access control.** Every candidate is checked against the
-      searcher's permissions with the exact rule, never an approximation.
+   5. **Exact per-document access control.** Quarry checks every candidate against the
+      permissions of the searcher with the exact rule, never with an approximation.
    6. **Freshness in minutes, and rebuilds cheap enough to be routine.**
 
-Every part of the design exists to serve one of these goals. The
-[principles](principles.md) state the rules that follow from them.
+Every part of the design serves one of these goals. The [principles](principles.md) state
+the rules that follow from them.
 
 ## What Quarry does
 
-Quarry does three things, which are the whole engine:
+Quarry does three things. These three things are the whole engine:
 
-   * **Storage.** It defines the file formats of an index and how they are laid out across
-     two storage tiers ([architecture](architecture.md), [storage](storage.md), and the
+   * **Storage.** It defines the file formats of an index and their layout across two
+     storage tiers ([architecture](architecture.md), [storage](storage.md), and the
      [format documents](formats/README.md)).
-   * **Retrieval.** It finds candidate documents by keyword matching (lexical retrieval
-     over posting lists of precomputed BM25 impacts, with block-max skipping) and by
-     meaning (vector retrieval over 1-bit signatures in IVF partitions, rescored with int8
-     vectors) ([ranking](ranking.md)).
+   * **Retrieval.** It finds candidate documents by keyword matching and by meaning
+     ([ranking](ranking.md)). Keyword matching is lexical retrieval over posting lists of
+     precomputed BM25 impacts, with block-max skipping. Retrieval by meaning is vector
+     retrieval over 1-bit signatures in IVF partitions, rescored with int8 vectors.
    * **Ranking.** It scores candidates, merges the lexical and vector lists with
      reciprocal rank fusion, boosts phrase matches, enforces per-document permissions,
-     folds child entries such as passages into their parent documents, and returns a
-     stably ordered page of results ([ranking](ranking.md)).
+     collapses child entries such as passages into their parent documents, and returns a
+     page of results in a stable order ([ranking](ranking.md)).
 
-Quarry is general-purpose. Every corpus-specific choice (fields, ranking parameters,
-vector settings, and collapse behavior) is per-index configuration in the
-[schema](schema.md), so different teams can run different indexes on the same engine.
+Quarry is general-purpose. Every choice that is specific to a corpus (fields, ranking
+parameters, vector settings, and collapse behavior) is per-index configuration in the
+[schema](schema.md). Thus different teams can run different indexes on the same engine.
 
-Two things are deliberately outside Quarry:
+Two things are intentionally outside Quarry:
 
-   * **Text analysis.** Tokenization, normalization, and stemming happen before Quarry
-     sees any text. Quarry receives finished tokens and treats them as opaque strings.
-   * **Embedding.** The vectors used for meaning-based search are produced by whatever
-     model a deployment chooses. Quarry stores and searches them; a 1,024-dimension
-     float32 vector is a typical example.
+   * **Text analysis.** Tokenization, normalization, and stemming occur before Quarry sees
+     any text. Quarry receives finished tokens and treats them as opaque strings.
+   * **Embedding.** The model that a deployment chooses makes the vectors for search by
+     meaning. Quarry stores and searches them. A 1,024-dimension float32 vector is a
+     typical example.
 
-Both happen in producers on the write side and in the query caller on the read side. This
-keeps the engine free of language-specific and model-specific code, and lets a deployment
-change its analysis or its embedding model without changing Quarry.
+Both occur in producers on the write side and in the query caller on the read side. As a
+result, the engine has no code that is specific to a language or to a model. A deployment
+can also change its analysis or its embedding model without a change to Quarry.
 
 ## How the pieces fit
 
-Quarry has four kinds of participants, connected only through storage:
+Quarry has four kinds of participants. Only storage connects them:
 
 | Participant | What it is | What it holds |
 | --- | --- | --- |
-| Producers (outside Quarry) | A deployment's ingest service, or scripts during development, calling Quarry's producer library | Nothing; they commit transactions |
-| Builders | Workers that turn committed transactions into new index versions | Nothing after they finish |
+| Producers (outside Quarry) | The ingest service of a deployment, or scripts during development, that call the producer library of Quarry | Nothing; they commit transactions |
+| Builders | Workers that make new index versions from committed transactions | Nothing after they finish |
 | Query workers | Stateless processes that answer searches | Only caches, which are safe to lose |
-| Storage | A durable tier and a serving tier: object storage, or two local directories | All index data, immutable, plus transactions' parts and commit records, and the commit log |
+| Storage | A durable tier and a serving tier: object storage, or two local directories | All index data, immutable, plus the parts and commit records of transactions, and the commit log |
 
-A garbage collector also runs on a schedule to delete what no retained index version
+A garbage collector also runs on a schedule. It deletes what no retained index version
 needs. The [architecture](architecture.md) describes each component.
 
 ```text
@@ -118,214 +119,235 @@ needs. The [architecture](architecture.md) describes each component.
    └──────────────┘                                         └──────────────────┘
 ```
 
-*Producers and builders only write to storage, query workers only read from it, and
-nothing connects them directly. Query workers list the commit log on the durable tier once
-per refresh interval and read blocks from the serving tier.*
+*Producers and builders only write to storage, and query workers only read from it.
+Nothing connects them directly. Query workers list the commit log on the durable tier one
+time in each refresh interval, and they read blocks from the serving tier.*
 
-The key ideas, each explained in the [architecture](architecture.md):
+The [architecture](architecture.md) explains each of these key ideas:
 
    * An **index** is a sequence of **epochs**. An epoch is one complete, immutable version
-     of the index, described by its **manifest**: a small JSON file listing every block
-     the epoch uses, plus the statistics and lookup tables queries need.
-   * Epoch *N*'s manifest is entry *N* of the index's **commit log**. Publishing a new
-     epoch means creating the next-numbered entry with create-if-absent, a write that
-     succeeds only if nobody has created that entry yet. That is the only coordination
-     primitive in Quarry.
+     of the index. Its **manifest** describes it: a small JSON file that lists every block
+     that the epoch uses, plus the statistics and lookup tables that queries need.
+   * The manifest of epoch *N* is entry *N* of the **commit log** of the index. To publish
+     a new epoch, a builder creates the next-numbered entry with create-if-absent: a write
+     that succeeds only if nobody has created that entry yet. That is the only
+     coordination primitive in Quarry.
    * An epoch is made of **segments**: self-contained miniature indexes, each with its own
      dictionary, postings, vectors, document store, and permissions. A **base** segment
-     holds most documents; small **delta** segments hold recent changes. Replaced and
-     deleted documents are hidden with **tombstones**.
-   * All index data is cut into immutable **blocks**. Because blocks never change, any
-     copy of a block, in any cache or on either tier, is valid forever.
+     holds most documents. Small **delta** segments hold recent changes. **Tombstones**
+     hide replaced and deleted documents.
+   * All index data is divided into immutable **blocks**. Because blocks never change, any
+     copy of a block, in any cache or on either tier, is always valid.
 
 ## The read path
 
-A search request carries pre-analyzed query tokens, an optional query vector, the caller's
-permission claims, and query-time options such as fields to search, boosts, filters, and
-the result page. The caller derives the claims from the searcher's verified credentials;
-Quarry trusts them. Here is what a query worker does with it. The
-[query execution](query.md) document specifies the request, the reader protocol, and the
-rounds, and the [ranking](ranking.md) document specifies retrieval, collection, and
-scoring.
+A search request holds pre-analyzed query tokens, an optional query vector, the permission
+claims of the caller, and query-time options such as the fields to search, boosts,
+filters, and the result page. The caller derives the claims from the verified credentials
+of the searcher, and Quarry trusts them. The steps below show what a query worker does
+with the request. The [query execution](query.md) document specifies the request, the
+reader protocol, and the rounds. The [ranking](ranking.md) document specifies retrieval,
+collection, and scoring.
 
-   1. **Pick the epoch.** The worker uses the newest epoch it knows about, re-listing the
-      commit log on the durable tier at most once per the index's refresh interval (60
-      seconds by default). If the epoch's manifest is not cached, it fetches it once;
-      manifests never change. The query pins that one epoch for its whole execution, so it
-      never mixes two versions of the index. A request may also pin a specific older
-      epoch, for consistent paging, while that epoch's log entry exists.
-   2. **Plan without reading (round zero).** The worker compiles the caller's claims into
-      a lookup table, packs the query vector into a binary signature and an int8 rescore
-      vector, computes the term key of every (field variant, token) pair, looks each up in
-      the term dictionary, and
-      ranks the vector partitions by distance from the query. On a warm worker all of this
-      is in memory.
-   3. **Round one.** In parallel, it reads every short posting list in full, only the head
-      of each long posting list, the segment's visibility data (the permission index and
-      the permission groups the caller's claims name, filter columns, tombstones, and the
-      child map), and the nearest vector partitions' binary signatures and row map
-      entries. It accumulates impacts into document scores and computes the floor θ: the
-      score a new document must beat to make the results. It scans the probed signatures
-      by Hamming distance and keeps an oversampled set of the nearest.
-   4. **Round two.** In parallel, it reads only the blocks of long posting lists whose
-      stored score ceilings can still lift a document over θ, and the int8 rescore rows of
-      the vector candidates. Everything that cannot change the result is never fetched.
-      (Skipping is used only where it is provably exact: a segment with more than 4,000
-      terms in the query's plan has every one of its posting lists read whole in round
-      one instead.)
-   5. **Collect.** The collector checks each candidate once: not tombstoned, passing every
-      filter, and visible under the exact permission predicate. It folds child entries
-      into their parent documents, so the results are always distinct documents. The
-      lexical and vector lists are each cut to the request's depth (by default the larger
-      of 100 and the end of the requested page; the vector list can keep fewer) and
-      merged with reciprocal rank fusion.
-   6. **Round three, only for queries of two or more tokens with phrase rescore on.** It
-      reads position data for the top candidates in the rescore window and boosts
+   1. **Pick the epoch.** The worker uses the newest epoch that it knows. It lists the
+      commit log on the durable tier again at most one time in each refresh interval of
+      the index (60 seconds by default). If the manifest of the epoch is not cached, the
+      worker fetches it one time, because manifests never change. The query pins that one
+      epoch for its full execution, so it never mixes two versions of the index. A request
+      can also pin a specific older epoch, for consistent paging, while the log entry of
+      that epoch exists.
+   2. **Plan without reading (round zero).** The worker compiles the claims of the caller
+      into a lookup table. It packs the query vector into a binary signature and an int8
+      rescore vector. It computes the term key of every (field variant, token) pair and
+      looks up each term key in the term dictionary. It ranks the vector partitions by
+      distance from the query. On a warm worker, all of this is in memory.
+   3. **Round one.** The worker does all the reads of this round in parallel. It reads
+      every short posting list in full, and only the head of each long posting list. It
+      reads the visibility data of the segment: the permission index and the permission
+      groups that the claims of the caller name, filter columns, tombstones, and the child
+      map. It reads the binary signatures and row map entries of the nearest vector
+      partitions. The worker accumulates impacts into document scores and computes the
+      floor θ: the score that a new document must beat to be in the results. It scans the
+      probed signatures by Hamming distance and keeps an oversampled set of the nearest.
+   4. **Round two.** In parallel, the worker reads only the blocks of long posting lists
+      whose stored score ceilings can still lift a document over θ, and the int8 rescore
+      rows of the vector candidates. It never fetches data that cannot change the result.
+      (The worker uses skipping only where skipping is provably exact. For a segment that
+      has more than 4,000 terms in the plan of the query, round one reads every posting
+      list of that segment whole instead.)
+   5. **Collect.** The collector checks each candidate one time: the candidate must not be
+      tombstoned, must pass every filter, and must be visible under the exact permission
+      predicate. The collector collapses child entries into their parent documents, so the
+      results are always distinct documents. The lexical list and the vector list are each
+      cut to the depth of the request, and then merged with reciprocal rank fusion. By
+      default, the depth is the larger of 100 and the end of the requested page; the
+      vector list can keep fewer.
+   6. **Round three, only for queries of two or more tokens with phrase rescore on.** The
+      worker reads position data for the top candidates in the rescore window. It boosts
       documents whose query tokens appear adjacently in order or, in proximity mode, close
       together in either order.
-   7. **Order.** Recency decay adjusts the scores of dated content, the worker sorts the
-      final list with stable tie-breakers, and only then places pinned results at their
-      fixed ranks.
-   8. **Round four.** It reads the document-store rows for just the one page being
-      returned, and responds with ranked hits, each carrying its absolute rank, its best
-      child for deep-linking, and its stored fields, plus counts of the storage reads it
-      made. **Planned, not built:** a [query record](observability.md#query-records)
-      describing the work done.
+   7. **Order.** Recency decay adjusts the scores of dated content. The worker then sorts
+      the final list with stable tie-breakers. Only after the sort does it put pinned
+      results at their fixed ranks.
+   8. **Round four.** The worker reads the document-store rows for only the one page that
+      it returns. It responds with ranked hits, plus counts of the storage reads that it
+      made. Each hit has its absolute rank, its best child for deep links, and its stored
+      fields. **Planned, not built:** a [query record](observability.md#query-records)
+      that describes the work done.
 
-Every arrow inside a round is issued in parallel, and a round with nothing to fetch costs
-nothing. A query runs a small, fixed number of dependent rounds against storage (the
-bound is in [query execution](query.md#rounds)), and a cold worker adds rounds to list
-the log, fetch the manifest, fetch each segment's metadata (one object holding its
-dictionary index, vector directories, and other small structures), and fetch the
-dictionary blocks. On a warm worker with everything cached, every read except the vector
-ranges is a cache hit, and a query without a vector runs zero storage rounds. A worker
-never downloads anything wholesale, on the query path or in the background: workers are
-stateless and each one serves every index, so none can count on an index being cached, and
-a totally cold query reads only what it needs. That bounded, lazy cold path is what
-prevents cold storms.
+Every arrow inside a round is issued in parallel, and a round that has nothing to fetch
+costs nothing. A query runs a small, fixed number of dependent rounds against storage (the
+bound is in [query execution](query.md#rounds)). A cold worker adds rounds for these
+tasks:
 
-Because every read is idempotent against immutable data, failed reads are simply retried.
-**Planned, not built:** [hedging](query.md#hedged-reads) a slow read by sending a
-duplicate and keeping whichever answers first.
+   * To list the log.
+   * To fetch the manifest.
+   * To fetch the metadata of each segment (one object that holds its dictionary index,
+     vector directories, and other small structures).
+   * To fetch the dictionary blocks.
+
+On a warm worker with everything cached, every read except the vector ranges is a cache
+hit, and a query without a vector runs zero storage rounds.
+
+A worker never downloads data in bulk, on the query path or in the background. Workers are
+stateless and each worker serves every index, so no worker can rely on a cached index. A
+fully cold query reads only what it needs. That bounded, lazy cold path prevents cold
+storms.
+
+Every read is idempotent against immutable data, so a failed read is simply retried.
+**Planned, not built:** [hedging](query.md#hedged-reads) a slow read: the worker sends a
+duplicate and keeps the answer that arrives first.
 
 ## The write path
 
-Producers never touch an index, and never write files into Quarry's storage themselves.
-They call Quarry's typed producer library, which validates every operation and writes the
-files into the index's inbox, a change folder beside the index, and builders turn the
-committed transactions there into new epochs. The [producers](producers.md) and
-[builder](builder.md) documents specify each step.
+Producers never touch an index, and they never write files into the storage of Quarry
+themselves. They call the typed producer library of Quarry. The library validates every
+operation and writes the files into the inbox of the index, which is a change folder
+beside the index. Builders make new epochs from the committed transactions in that folder.
+The [producers](producers.md) and [builder](builder.md) documents specify each step.
 
-   1. **Produce.** A producer runs text analysis and embedding, opens a transaction on the
-      index, adds upserts, deletes by ID, and deletes by filter carrying finished tokens
-      and vectors, and commits it. The library validates each operation against the live
-      schema as it is added, so errors reach the producer at once, and writes the
-      operations into immutable parts as they fill. `commit()` writes a commit record
-      last, with create-if-absent, named with a KSUID (a time-sortable unique identifier)
-      minted at commit time; until it exists, builders ignore the transaction. Every
-      operation carries a version, and the highest version wins.
-   2. **Wake a builder.** A change source (an S3 event notification, a file-system
-      watcher, or a poller, plus a slow scheduled sweep in every mode) tells a builder
-      that the index has a new commit record; parts being written wake nothing.
-      Wake-ups are only hints: a builder always lists the window of commit records behind
-      the current watermark, so a lost notification delays a build but never loses a
-      change, and a duplicate wastes at most one invocation.
-   3. **Decide what to build.** The builder reads the newest manifest, epoch *N*, and
-      chooses a due merge or the pending transactions, in commit order: a replace is
-      built as a rebuild, and other transactions as a delta. If nothing is due or
+   1. **Produce.** A producer runs text analysis and embedding, and opens a transaction on
+      the index. It adds upserts, deletes by ID, and deletes by filter, with finished
+      tokens and vectors, and then commits the transaction. The library validates each
+      operation against the live schema as the producer adds it, so errors reach the
+      producer immediately. The library writes the operations into immutable parts as the
+      parts fill. Last, `commit()` writes a commit record with create-if-absent. The name
+      of the commit record is a KSUID (a time-sortable unique identifier) made at commit
+      time. Until the commit record exists, builders ignore the transaction. Every
+      operation has a version, and the highest version wins.
+   2. **Wake a builder.** A change source tells a builder that the index has a new commit
+      record. A change source is an S3 event notification, a file-system watcher, or a
+      poller, plus a slow scheduled sweep in every mode. Parts that are being written wake
+      nothing. Wake-ups are only hints: a builder always lists the window of commit
+      records behind the current watermark. Thus a lost notification delays a build but
+      never loses a change, and a duplicate notification wastes at most one invocation.
+   3. **Decide what to build.** The builder reads the newest manifest, epoch *N*. It
+      chooses a due merge or the pending transactions, in commit order. It builds a
+      replace as a rebuild, and other transactions as a delta. If nothing is due or
       pending, it exits.
-   4. **Claim.** It claims epoch *N* + 1 by creating a claim file with create-if-absent.
-      If another builder is already working on that epoch, it exits, so a burst of
-      notifications produces one build. (A host that can run a due merge or rebuild waits
-      for a delta in progress instead, so a stream of deltas cannot starve it.)
-   5. **Build.** For a delta, it reads pending commit records in name order and takes
-      whole transactions, up to the epoch's operation and byte caps; a transaction always
-      lands wholly in one epoch. It reads each part by the key its commit record lists,
-      verifies it, and applies each operation only if its version is newer than the
-      document's stored version, so a delayed or repeated change can never overwrite
-      newer data. It finds the old copy of each replaced or deleted document through the
-      segments' document ID maps, writes a new delta segment over the upserted documents,
+   4. **Claim.** The builder claims epoch *N* + 1: it creates a claim file with
+      create-if-absent. If another builder already works on that epoch, this builder
+      exits, so a burst of notifications causes one build. (A host that can run a due
+      merge or rebuild waits for a delta in progress instead. Thus a stream of deltas
+      cannot prevent the merge or rebuild indefinitely.)
+   5. **Build.** For a delta, the builder reads pending commit records in name order and
+      takes whole transactions, up to the operation and byte caps of the epoch. A
+      transaction always goes wholly into one epoch. The builder reads each part by the
+      key that its commit record lists, and verifies the part. It applies each operation
+      only if the version of the operation is newer than the stored version of the
+      document. Thus a delayed or repeated change can never overwrite newer data. The
+      builder finds the old copy of each replaced or deleted document through the document
+      ID maps of the segments. It writes a new delta segment over the upserted documents,
       and writes tombstones for the old copies. An invalid transaction is rejected whole,
-      quarantined with a report, and treated as applied, so a bad transaction never stalls
-      the index.
-   6. **Mirror.** It writes every new object to the durable tier first, then copies the
-      objects queries read to the serving tier and verifies each copy's checksum.
-   7. **Commit.** It creates commit-log entry *N* + 1 with create-if-absent. If another
-      builder already created it, this builder abandons its objects for garbage collection
-      and starts over on top of the winner. Otherwise the new epoch is live, and query
-      workers pick it up within one refresh interval. The builder then loops while newer
-      commit records remain.
+      quarantined with a report, and treated as applied. Thus a bad transaction never
+      stalls the index.
+   6. **Mirror.** The builder writes every new object to the durable tier first. Then it
+      copies the objects that queries read to the serving tier and verifies the checksum
+      of each copy.
+   7. **Commit.** The builder creates commit-log entry *N* + 1 with create-if-absent. If
+      another builder already created that entry, this builder abandons its objects for
+      garbage collection and starts again on top of the winner. If not, the new epoch is
+      live, and query workers start to use it within one refresh interval. The builder
+      then loops while newer commit records remain.
 
-Durability is structural: blocks first, log entry last. A committed transaction is either
-in a committed epoch or still in the change folder; there is no window in which it
-silently vanishes. Readers see epoch *N* or epoch *N* + 1, never a mixture.
+Durability comes from the structure: blocks first, log entry last. A committed transaction
+is in a committed epoch, or it is still in the change folder. There is no time in which it
+disappears silently. Readers see epoch *N* or epoch *N* + 1, never a mixture.
 
-The same loop handles the rest of an index's life:
+The same loop handles the rest of the life of an index:
 
-   * **Merges** consolidate the base and its accumulated deltas into one fresh base, with
-     tombstoned documents actually removed. A merge is just the builder's next epoch,
-     claimed and committed like a delta.
-   * **Rebuilds** replace every segment at once. A producer requests one with a replace:
-     a transaction that replaces every document of the index and, optionally, its schema.
-     Replaces are how an index is created, how its schema changes, and how a deployment
-     reloads it after an analysis or embedding change. Rebuilds are routine operations,
-     not emergencies.
+   * **Merges** combine the base and its accumulated deltas into one new base, and they
+     remove the tombstoned documents. A merge is the next epoch of the builder, claimed
+     and committed like a delta.
+   * **Rebuilds** replace every segment at the same time. A producer requests a rebuild
+     with a replace: a transaction that replaces every document of the index and,
+     optionally, its schema. A replace is how an index is created, how its schema changes,
+     and how a deployment reloads the index after an analysis or embedding change.
+     Rebuilds are routine operations, not emergencies.
    * **Rollbacks** commit a copy of an earlier retained manifest as the next epoch.
-   * **Garbage collection** deletes epochs outside the retention set, objects no retained
-     epoch references, expired commit records and their parts, and the parts of abandoned
-     transactions, after grace periods long enough that no in-flight query or running
-     build can still need them ([garbage collection](garbage-collection.md)).
+   * **Garbage collection** deletes epochs outside the retention set, objects that no
+     retained epoch references, expired commit records and their parts, and the parts of
+     abandoned transactions. It deletes them after grace periods that are long enough that
+     no query in progress and no running build can still need them
+     ([garbage collection](garbage-collection.md)).
 
 ## Serving model
 
-Quarry ships as one library with five entry points: search one index, get documents from
-one index by ID, build one index, collect one index's garbage, and roll an index back to
-an earlier epoch. Search and get are a trusted internal API: the program that calls them
-authenticates its own callers and derives their permission claims and pins itself.
-Because no worker owns data, there is nothing to balance, pin, or warm by hand: the
-platform routes any request to any worker, and a new worker's first query only reads a
-few more blocks than a warm one's. Replacing every worker in the middle of a burst is a
-non-event, because a replacement is just a new worker making the same reads. Caches make
-workers progressively cheaper but never different in capability.
+Quarry is one library with five entry points:
+
+   * Search one index.
+   * Get documents from one index by ID.
+   * Build one index.
+   * Collect the garbage of one index.
+   * Roll an index back to an earlier epoch.
+
+Search and get are a trusted internal API: the program that calls them authenticates its
+own callers, and it derives their permission claims and pins itself. No worker owns data,
+so there is nothing to balance, pin, or warm manually. The platform routes any request to
+any worker, and the first query of a new worker reads only a few more blocks than the
+query of a warm worker. The replacement of every worker in the middle of a burst has no
+effect, because a replacement is a new worker that makes the same reads. Caches make
+workers progressively cheaper, but never different in capability.
 
 The compute platform is a deployment decision, not an architectural commitment.
-Pay-per-request functions fit spiky, scale-to-zero traffic; containers or always-on
-instances become cheaper per unit of compute if traffic turns high and steady. Regional
-failover is traffic arriving at another region's workers, each region owning an
-independent copy of the pipeline and storage.
+Pay-per-request functions are good for traffic that comes in bursts and scales to zero.
+Containers or always-on instances become cheaper for each unit of compute if traffic
+becomes high and steady. In a regional failover, traffic arrives at the workers of another
+region. Each region owns an independent copy of the pipeline and storage.
 
 ## Run modes
 
 Quarry never talks to a cloud service directly. It reads and writes storage through a
-small `BlobStore` interface, and builders are woken through a change-source interface.
-Swapping the implementations runs the same engine three ways ([run modes](run-modes.md)):
+small `BlobStore` interface, and a change-source interface wakes builders. With different
+implementations of these interfaces, the same engine runs in three modes
+([run modes](run-modes.md)):
 
 | Mode | Storage | What wakes builders | Used for |
 | --- | --- | --- | --- |
 | Local | Two directories, `durable/` and `serving/` | File-system watcher, plus the sweep | Development and unit tests. **Planned, not built:** [read-budget tests](testing.md#read-budget-tests) in CI |
-| Local against remote | Real S3 buckets, restricted to an allow list of development buckets | Poller, plus the sweep | Exercising real S3 semantics from a debugger |
+| Local against remote | Real S3 buckets, restricted to an allow list of development buckets | Poller, plus the sweep | Tests of real S3 semantics from a debugger |
 | Remote | S3 Standard and S3 Express One Zone | S3 event notifications, plus the sweep | Production |
 
-The hosts are thin: the `quarry` command-line tool locally, and Lambda functions triggered
-by storage events and schedules, or invoked directly, remotely. Wall-clock latency is
-validated remotely, from the same region as the buckets.
+The hosts are thin. The local host is the `quarry` command-line tool. The remote hosts are
+Lambda functions that storage events and schedules trigger, or that are invoked directly.
+Wall-clock latency is validated remotely, from the same region as the buckets.
 
-**Planned, not built:** guarding performance in local mode, where a counting store records
-every read, so tests can assert read budgets (dependent rounds, requests, and bytes) for
-cold and warm queries ([testing](testing.md#read-budget-tests)).
+**Planned, not built:** a guard on performance in local mode. In that mode, a counting
+store records every read, so tests can assert read budgets (dependent rounds, requests,
+and bytes) for cold and warm queries ([testing](testing.md#read-budget-tests)).
 
 ## Planned, not built
 
-These documents keep the design of some features the code lacks today, so they can be
-built from it later. Each passage is marked **Planned, not built:**, and says what exists
-today in its place, if anything:
+These documents keep the design of some features that the code does not have today, so
+that the features can be built from the design later. Each such passage has the mark
+**Planned, not built:**, and tells what exists today in its place, if anything:
 
    * **`quarry serve`**, an HTTP development server ([hosts](run-modes.md#hosts)).
    * **Hedged reads** ([query execution](query.md#hedged-reads)).
-   * **The re-list and retry** after a block read returns NotFound ([reader
-     protocol](query.md#rules)).
-   * **The pinned-epoch `head` check and HTTP 410** ([pinned
-     epochs](query.md#pinned-epochs)).
+   * **The re-list and retry** after a block read returns NotFound
+     ([reader protocol](query.md#rules)).
+   * **The pinned-epoch `head` check and HTTP 410**
+     ([pinned epochs](query.md#pinned-epochs)).
    * **`reads.cacheHits` and `timingsMs`** in the search response
      ([response](query.md#response)).
    * **`MetricsSink`** ([storage](storage.md#metricssink)), **query records**

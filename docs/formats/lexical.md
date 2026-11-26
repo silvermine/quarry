@@ -1,105 +1,130 @@
 # Lexical formats
 
-Lexical (keyword) search in Quarry reads three structures per segment, the term
-dictionary, posting lists with precomputed impacts, and positions, plus the epoch's shared
-dictionary. This page
-explains what each one is for and why it is shaped the way it is, then specifies its
-bytes.
+Lexical (keyword) search in Quarry reads three structures per segment: the term
+dictionary, posting lists with precomputed impacts, and positions. It also reads the
+shared dictionary of the epoch. This page tells the purpose of each structure and the
+reason for its design, then specifies its bytes.
 
 ## How the pieces fit
 
-**The term dictionary** is the index's phone book. For every distinct token in each field
-variant, it answers three questions: where is this token's list of matching documents, how
-long is that list, and what is the best score this token could ever contribute? A query's
-first lexical step is a handful of dictionary lookups, one per query token and field
-variant, and everything after that is reading exactly the lists those lookups point to.
+**The term dictionary** is the lookup table of the index. For every distinct token in each
+field variant, it answers three questions:
 
-Each dictionary entry is keyed by a [term key](README.md#term-keys), a 64-bit hash of the
-field variant and token. Hashing makes keys fixed-width and uniformly distributed, and
-Quarry never enumerates or prefix-scans terms, so a hashed key loses nothing. Entries are
-sorted by key and split into blocks of 512 fixed-width entries, stored back to back in one
-file. A small dictionary index records each block's first and last key and its byte
-range, so a lookup reads the index once, then fetches at most one block, about 20 KiB, by
-one ranged read, and binary-searches it in place. Small blocks matter because a query
-worker serves every index and can never count on a dictionary being cached: a cold lookup
-should read only the entries near its key. Keeping the block list out of the manifest
-keeps the manifest the same size however many terms a segment has. The entries are flat
-binary records rather than a serialized structure such as JSON because parsing is the
-dominant cost of a cold lookup: a fixed-width record at a computable offset needs no
-parsing at all. The index and recently used blocks stay in the in-process cache
-([architecture](../architecture.md)), so warm lookups do no I/O.
+   * Where is the list of documents that match this token?
+   * How long is that list?
+   * What is the best score that this token can contribute?
 
-**The shared dictionary** answers a lookup for every base segment at once. An epoch has
-many segments, and each has its own dictionary, so a cold query looking up five terms in
-thirty segments would read up to 150 blocks, one from each segment for each term. When the
-builder commits a rebuild or a merge, it merges the segments' dictionaries into one: each
-term's key, then its entry in each segment that holds it. A query then reads one block
-per term for all of those segments together, and a segment missing the term is simply
-not listed. It is the same information the segments' own dictionaries hold, arranged by
-term instead of by segment, so cold queries make fewer requests and read fewer bytes.
-This matters most when the network link is the bottleneck: a query worker's
-transfers share one link, so every byte one read saves goes to the others.
+The first lexical step of a query is a small number of dictionary lookups, one per query
+token and field variant. After that step, the query reads exactly the lists that those
+lookups point to.
 
-Delta segments, written between merges, are not in it; their own small dictionaries
-answer for them until the next merge folds them in. A base segment's own dictionary stays
-in storage for the builder, which reads it to merge segments and to write the next shared
-dictionary, but queries never read it while a shared dictionary covers the segment.
+The key of each dictionary entry is a [term key](README.md#term-keys), a 64-bit hash of
+the field variant and token. A hash makes keys fixed-width and uniformly distributed.
+Quarry never lists terms and never scans them by prefix, so a hashed key loses nothing.
 
-Quarry has no Bloom filters. A filter per segment would let a query skip the dictionary
-read for a term the segment lacks, but the shared dictionary already answers that for
-every base segment in the same read, and a cold worker would have to fetch each filter
-before it saved anything. Delta segments are small, and their dictionary reads are few.
+Entries are sorted by key and divided into blocks of 512 fixed-width entries, stored back
+to back in one file. A small dictionary index records the first key, the last key, and the
+byte range of each block. Thus a lookup reads the index one time, then gets at most one
+block, about 20 KiB, with one ranged read, and binary-searches it in place.
 
-**Posting lists** are the right-hand column of a book index: one token's list of every
-unit (document or child) that contains it. Quarry stores one extra byte with each entry,
-the impact: that token's entire relevance score for that unit, computed once at build time
-and quantized to an integer from 1 to 255. At query time the engine does no scoring
-arithmetic beyond multiplying by a weight; it reads lists, adds small integers per unit,
-and keeps the biggest totals. The expensive part of BM25 (Best Match 25, the standard
-keyword relevance formula) happens at build time.
+Small blocks are important. A query worker serves every index, so it can never assume that
+a dictionary is in its cache. Thus a cold lookup reads only the entries near its key. The
+block list is not in the manifest, so the size of the manifest stays the same for any
+number of terms in a segment.
 
-The impact folds in the whole BM25 contribution for a term-unit pair: term frequency
-saturation (how often the token appears, with diminishing returns), inverse document
-frequency (rare tokens are worth more), and length normalization (a match in a short field
-counts for more). Each segment records its own quantization scale in the manifest. Lists
-are packed into posting files of about 8 MB, and each dictionary entry gives a list's
-file, offset, and length, so a list is one ranged read.
+The entries are flat binary records, not a serialized structure such as JSON. The reason
+is that the largest cost of a cold lookup is the parse step, and a fixed-width record at
+an offset that a reader can calculate needs no parse step. The index and recently used
+blocks stay in the in-process cache ([architecture](../architecture.md)), so warm lookups
+do no I/O.
 
-Two skip mechanisms keep reads proportional to usefulness. The dictionary carries each
-term's maximum impact, so a query can avoid fetching whole terms that cannot change the
-current top results. Inside long lists, a skip table records each block's maximum impact,
-so the query fetches only blocks that can matter (the block-max technique). Impact-ordered
-scoring with block maxima is the established approach in high-performance lexical search;
-Quarry applies it where every skipped block is also a skipped network request. The
-skipping rules are in [ranking](../ranking.md#lexical-retrieval).
+**The shared dictionary** answers a lookup for every base segment at the same time. An
+epoch has many segments, and each segment has its own dictionary. Thus a cold query that
+looks up five terms in thirty segments would read up to 150 blocks, one from each segment
+for each term. When the builder commits a rebuild or a merge, it merges the dictionaries
+of the segments into one. For each term, the shared dictionary holds the term key, then
+the entry of the term in each segment that holds the term.
 
-**Positions** record where in a field value each token occurs (word 0, 1, 2, and so on).
-They exist for one purpose: recognizing phrases. "Solar panel efficiency" as a phrase
-means those three tokens appear next to each other in order, and only positions can prove
-it. Positions are bulky, so they live in separate files and are read only when needed,
-which is only for a shortlist. After fusion produces a ranked list, the phrase rescore
-pass fetches position data for the top candidates (the rescore window, 100 by default) in
-one parallel round of coalesced ranged reads, and boosts documents where query tokens
-occur next to each other or close together. Checking phrases for every match would be
-expensive; checking a shortlist is cheap, and normal scoring never pays for positions at
-all. Positions are stored only for field variants that enable them in the
-[schema](../schema.md).
+A query then reads one block per term for all of those segments together. The block does
+not list a segment that does not hold the term. The shared dictionary holds the same
+information as the dictionaries of the segments, but arranged by term and not by segment.
+Thus cold queries make fewer requests and read fewer bytes. This is most important when
+the network link limits the speed. The transfers of a query worker share one link, so each
+byte that one read saves is available to the other reads.
+
+Delta segments, written between merges, are not in the shared dictionary. Their own small
+dictionaries answer for them until the next merge includes them. The dictionary of a base
+segment stays in storage for the builder. The builder reads it to merge segments and to
+write the next shared dictionary. Queries never read it while a shared dictionary covers
+the segment.
+
+Quarry has no Bloom filters. With a filter per segment, a query could skip the dictionary
+read for a term that the segment does not hold. But the shared dictionary already answers
+that question for every base segment in the same read. A cold worker would also have to
+get each filter before the filter saved a read. Delta segments are small, and their
+dictionary reads are few.
+
+**A posting list** is the list, for one token, of every unit (document or child) that
+contains the token. Quarry stores one extra byte with each entry, the impact. The impact
+is the full relevance score of that token for that unit, calculated one time at build time
+and quantized to an integer from 1 to 255. At query time, the only score arithmetic of the
+engine is a multiplication by a weight. The engine reads lists, adds small integers per
+unit, and keeps the largest totals. The expensive part of BM25 (Best Match 25, the
+standard keyword relevance formula) occurs at build time.
+
+The impact includes the full BM25 contribution for a term-unit pair:
+
+   * Term frequency saturation: how frequently the token occurs, where each additional
+     occurrence adds less.
+   * Inverse document frequency: rare tokens count more.
+   * Length normalization: a match in a short field counts more.
+
+Each segment records its own quantization scale in the manifest. Lists are packed into
+posting files of about 8 MB. Each dictionary entry gives the file, offset, and length of a
+list, so a list is one ranged read.
+
+Two skip mechanisms keep the reads of a query in proportion to their use:
+
+   * The dictionary holds the maximum impact of each term. Thus a query does not get a
+     whole term that cannot change the current top results.
+   * In a long list, a skip table records the maximum impact of each block. Thus the query
+     gets only blocks that can change the results (the block-max technique).
+
+Impact-ordered scoring with block maxima is the established approach in high-performance
+lexical search. Quarry uses it where every skipped block is also a skipped network
+request. The skipping rules are in [ranking](../ranking.md#lexical-retrieval).
+
+**Positions** record where each token occurs in a field value (word 0, 1, 2, and so on).
+They have one purpose: to find phrases. "Solar panel efficiency" as a phrase means that
+those three tokens occur adjacent to each other, in order. Only positions can prove that.
+
+Positions are large. Thus they are in separate files, and a query reads them only when it
+needs them, which is only for a short list of candidates. After fusion makes a ranked
+list, the phrase rescore pass gets position data for the top candidates (the rescore
+window, 100 by default) in one parallel round of coalesced ranged reads. It then boosts
+documents where query tokens occur adjacent to each other or near each other.
+
+A phrase check for every match would be expensive, and a phrase check for a short list is
+cheap. Normal scoring never reads positions. Positions are stored only for field variants
+that enable them in the [schema](../schema.md).
 
 **Pair terms** need no structure of their own. A [pair variant](../ranking.md#pair-terms)
-is an ordinary posting space whose tokens the builder derives: one order-independent token
-for each adjacent pair of distinct source tokens that includes one of the segment's common
-words. Where a source position holds alternatives, every combination across the two
-positions yields a pair, and alternatives at one position never pair with each other. Its
-terms use the same dictionary and posting formats, with impacts computed like any other
-variant's and no positions. A pair token's key input is
-`{fieldVariant}:{first}` followed by U+0000 and `{second}`, where *first* is the one of
-the two tokens that sorts first by UTF-16 code units. The segment's common words are in
-its manifest entry (`pairWords`).
+is an ordinary posting space, and the builder derives its tokens. The builder makes one
+order-independent token for each adjacent pair of distinct source tokens that includes one
+of the common words of the segment. Where a source position holds alternatives, every
+combination across the two positions makes a pair, and alternatives at one position never
+pair with each other.
+
+The terms of a pair variant use the same dictionary and posting formats. Their impacts are
+calculated as for any other variant, and they have no positions. The key input of a pair
+token is `{fieldVariant}:{first}` followed by U+0000 and `{second}`, where *first* is the
+one of the two tokens that sorts first by UTF-16 code units. The common words of the
+segment are in its manifest entry (`pairWords`).
 
 ## Dictionary index (BSDX)
 
-`dict/index.bin` lists the segment's dictionary blocks in ascending key order. After the
-[file header](README.md#file-header) (record count = blocks), entry *b* is 24 bytes at
+`dict/index.bin` lists the dictionary blocks of the segment in ascending key order. After
+the [file header](README.md#file-header) (record count = blocks), entry *b* is 24 bytes at
 byte 16 + 24*b*:
 
 | Offset | Size | Type | Field |
@@ -110,24 +135,30 @@ byte 16 + 24*b*:
 | 20 | 4 | u32 | The block's length in bytes |
 
 `dict/blocks.bin` is the blocks concatenated in index order, with nothing between them.
-Each block is a complete `BSDI` block, header included, so the bytes of one block, read
-by one ranged read, parse on their own.
+Each block is a complete `BSDI` block, with its header. Thus the bytes of one block, read
+by one ranged read, parse without other data.
 
-To look up a key, binary-search the index for the block whose first and last keys bracket
-it, fetch that block by one ranged read of `dict/blocks.bin`, and binary-search its
-entries in place. A key outside every block's range is absent from the segment and needs
-no read. A delta segment's index is bundled into its
-[segment metadata](README.md#segment-metadata), which a cold query reads once. A base
-segment's index is its own object instead, since queries use the
-[shared dictionary](#shared-dictionary-bssd) and only the builder reads it.
+To look up a key:
+
+   1. Binary-search the index for the block whose first and last keys bracket the key.
+   2. Get that block with one ranged read of `dict/blocks.bin`.
+   3. Binary-search the entries of the block in place.
+
+A key outside the range of every block is not in the segment, and it needs no read.
+
+The index of a delta segment is bundled into its
+[segment metadata](README.md#segment-metadata), which a cold query reads one time. The
+index of a base segment is a separate object, because queries use the
+[shared dictionary](#shared-dictionary-bssd) and only the builder reads the index.
 
 ## Term dictionary block (BSDI)
 
 A dictionary block holds up to 8,192 fixed-width entries of 40 bytes after the
 [file header](README.md#file-header), sorted by ascending term key. The builder writes
-blocks of 512 entries, the last holding the remainder, so a full block is 16 + 512 × 40 =
-20,496 bytes; a reader accepts any block of up to 8,192. The header's record count is the
-number of entries. Entry *i* starts at byte 16 + 40*i*, so nothing is parsed.
+blocks of 512 entries, and the last block holds the remainder. Thus a full block is 16 +
+512 × 40 = 20,496 bytes. A reader accepts any block of up to 8,192 entries. The record
+count of the header is the number of entries. Entry *i* starts at byte 16 + 40*i*, so a
+reader parses nothing.
 
 | Offset | Size | Type | Field |
 | --- | --- | --- | --- |
@@ -145,24 +176,27 @@ number of entries. Entry *i* starts at byte 16 + 40*i*, so nothing is parsed.
 | 36 | 4 | u32 | Head length of a blocked list (8 + 16 × blocks); 0 when unblocked |
 
 Offsets in this table are relative to the start of the entry. The posting and position
-offsets the entry holds are absolute offsets in their files.
+offsets that the entry holds are absolute offsets in their files.
 
 ## Shared dictionary (BSSD)
 
-An epoch committed by a rebuild or a merge names a shared dictionary in its manifest
-(`sharedDictionary`): an index, a blocks file, and the list of segment IDs it covers. Both
-files live under `shared/{ksuid}/`, a folder named by a fresh KSUID that the writing
-builder attempt mints, so no two attempts at one epoch ever write the same name, and they
-never change. Epochs that add delta segments keep their parent's shared dictionary, and
-the new segments, which it does not list, use their own dictionaries.
+An epoch that a rebuild or a merge commits names a shared dictionary in its manifest
+(`sharedDictionary`): an index, a blocks file, and the list of segment IDs that it covers.
+The two files are under `shared/{ksuid}/`, and they never change. The name of that folder
+is a new KSUID that the builder attempt that writes the files makes. Thus no two attempts
+at one epoch write the same name.
 
-`dict-index.bin` is a [dictionary index](#dictionary-index-bsdx) of the shared blocks,
-with the same 24-byte entries, its offsets into `dict-blocks.bin`. The u32 offsets limit
-the blocks file to 4 GiB; the builder fails the commit rather than pass it.
+Epochs that add delta segments keep the shared dictionary of their parent. The shared
+dictionary does not list the new segments, and they use their own dictionaries.
 
-`dict-blocks.bin` is `BSSD` blocks back to back. The builder closes a block once it
-reaches about 64 KiB, so a lookup reads one ranged read of about that size. The block's
-header gives the number of terms, *n*. After the header:
+`dict-index.bin` is a [dictionary index](#dictionary-index-bsdx) of the shared blocks. It
+has the same 24-byte entries, and its offsets point into `dict-blocks.bin`. The u32
+offsets limit the blocks file to 4 GiB. If the blocks file would be larger, the builder
+fails the commit.
+
+`dict-blocks.bin` is `BSSD` blocks back to back. The builder closes a block when the block
+reaches about 64 KiB, so a lookup does one ranged read of about that size. The header of
+the block gives the number of terms, *n*. After the header:
 
 | Offset | Size | Type | Field |
 | --- | --- | --- | --- |
@@ -178,7 +212,8 @@ A term record is:
 | 10 | 32 × *s* | entries | One entry per segment, in ascending segment position |
 
 Each 32-byte segment entry is a [dictionary entry](#term-dictionary-block-bsdi) without
-its term key and reserved bytes, after the segment's position in the manifest's list:
+its term key and reserved bytes. These fields come after the position of the segment in
+the list of the manifest:
 
 | Offset | Size | Type | Field |
 | --- | --- | --- | --- |
@@ -194,18 +229,25 @@ its term key and reserved bytes, after the segment's position in the manifest's 
 | 24 | 4 | u32 | Position region length |
 | 28 | 4 | u32 | Head length of a blocked list; 0 when unblocked |
 
-To look a key up, binary-search the index for its block, read the block, and
-binary-search the offset table by the key at each record's start. The record lists the
-term's entry in every covered segment that holds it; a covered segment it does not list
-has no such term. A reader decodes only the record it finds.
+To look up a key:
+
+   1. Binary-search the index for the block of the key.
+   2. Read the block.
+   3. Binary-search the offset table by the key at the start of each record.
+
+The record lists the entry of the term in every covered segment that holds the term. A
+covered segment that the record does not list does not hold the term. A reader decodes
+only the record that it finds.
 
 ## Posting file (BSPO)
 
 Posting lists are packed back to back after the header, without alignment, until the file
-passes about 8 MB; the builder then starts the next file. The header's record count is the
-number of posting lists in the file. The ordinals in a list are segment-local document
-ordinals, or [child ordinals](README.md#ordinals) for a child-unit field, and they are
-strictly ascending. Every posting's impact is between 1 and 255.
+is larger than about 8 MB. The builder then starts the next file. The record count of the
+header is the number of posting lists in the file.
+
+The ordinals in a list are segment-local document ordinals, or
+[child ordinals](README.md#ordinals) for a child-unit field. They are strictly ascending.
+The impact of every posting is between 1 and 255.
 
 ### Unblocked lists
 
@@ -218,9 +260,9 @@ delta[0] = ord[0];  delta[i] = ord[i] − ord[i−1]
 
 ### Blocked lists
 
-A longer list is split into blocks of 128 postings, the last possibly shorter, behind a
-skip table that makes each block independently fetchable. Offsets in this layout are
-relative to the start of the list.
+A longer list is divided into blocks of 128 postings, and the last block can be shorter. A
+skip table comes before the blocks, so a reader can get each block independently. Offsets
+in this layout are relative to the start of the list.
 
 ```text
 offset 0        u32 n                      total postings
@@ -240,9 +282,9 @@ block[j]        varint delta × n_j | u8 impact × n_j
 | 13 | 1 | u8 | Postings in the block (1–128) |
 | 14 | 2 | u16 | Reserved |
 
-Block *j* ends where block *j* + 1 begins, and the last block ends at the list's length
-from the dictionary. The list head (the counts and skip table) is 8 + 16*B* bytes, which
-the dictionary also records as the head length.
+Block *j* ends where block *j* + 1 starts, and the last block ends at the length of the
+list from the dictionary. The list head (the counts and the skip table) is 8 + 16*B*
+bytes. The dictionary also records this value as the head length.
 
 ```text
 Posting list, blocked (df = 300)
@@ -254,20 +296,20 @@ Posting list, blocked (df = 300)
  ◄──────── list head: 8 + 16 × 3 = 56 bytes ─────────►◄──────── fetched only if they can matter ────────────►
 ```
 
-*Figure 1. Anatomy of a blocked posting list. The head is small enough to fetch alone, and
+*Figure 1. Anatomy of a blocked posting list. The head is small enough to get alone, and
 each block is one ranged read.*
 
 ### The whole-read rule
 
-A query reads a list of up to 32 KiB (32,768 bytes) whole, blocked or not: at that size
-one request costs less than a second round trip to read only part of it. For a longer
-list, it first reads only the list head (the dictionary's head length), then fetches the
-blocks it needs with coalesced ranged reads. Which blocks it needs is decided by the
-skipping rules in [ranking](../ranking.md#lexical-retrieval).
+A query reads a list of up to 32 KiB (32,768 bytes) whole, blocked or not. At that size,
+one request costs less than a second round trip that reads only part of the list. For a
+longer list, the query first reads only the list head (the head length from the
+dictionary). It then gets the blocks that it needs with coalesced ranged reads. The
+skipping rules in [ranking](../ranking.md#lexical-retrieval) decide which blocks it needs.
 
 ## Impacts
 
-Impacts are computed once, at build time, per (term, unit, field variant).
+Impacts are calculated one time, at build time, per (term, unit, field variant).
 
 ```latex
 \mathrm{idf}(t) = \ln\left(1 + \frac{N - \mathrm{df}(t) + 0.5}{\mathrm{df}(t) + 0.5}\right)
@@ -289,56 +331,62 @@ The terms are:
    * *N* and df count units: documents for a document-unit field, children for a
      child-unit field. df(*t*) is the number of units with at least one occurrence of *t*
      in the field variant.
-   * tf(*t*, *d*) is the number of positions holding *t* in unit *d*'s field variant.
-   * len(*d*) is unit *d*'s position count in the field variant, so alternatives at one
-     position count once ([Producers](../producers.md#token-positions)), and avgLen is the
-     variant's total positions divided by the number of units in which it is non-empty. A
-     variant with no non-empty units uses avgLen = 1.
+   * tf(*t*, *d*) is the number of positions that hold *t* in the field variant of unit
+     *d*.
+   * len(*d*) is the position count of unit *d* in the field variant, so alternatives at
+     one position count one time ([Producers](../producers.md#token-positions)). avgLen is
+     the total positions of the variant divided by the number of units in which the
+     variant is non-empty. A variant with no non-empty units uses avgLen = 1.
    * *k₁* and *b* are the schema's `bm25` constants.
 
-**Per-segment scale.** Every segment computes its own `impactScale` from its own
-text-field postings (the maximum is over every posting of every term of every `text` field
-variant in the segment) and records it in the manifest, so the largest score in each
-segment maps to 255 and no build ever clamps. A segment with no text-field postings has
-`impactScale` 1. At query time a posting contributes (weight × impact) / impactScale,
-using its own segment's scale, where the weight is the field variant's schema weight or
-the request's boost. Scores from different segments are therefore directly comparable.
+**Per-segment scale.** Every segment calculates its own `impactScale` from its own
+text-field postings and records it in the manifest. The maximum is over every posting of
+every term of every `text` field variant in the segment. Thus the largest score in each
+segment maps to 255, and no build clamps a score. A segment with no text-field postings
+has `impactScale` 1.
+
+At query time, a posting contributes (weight × impact) / impactScale, with the scale of
+its own segment. The weight is the schema weight of the field variant or the boost of the
+request. Thus scores from different segments are directly comparable.
 
 **Engine posting spaces.** The engine's own variant,
 [indexed keywords](fast-values.md#indexed-keywords) (`{field}.kw`), uses the same
-dictionary and posting formats, but every posting in it stores impact 1 and it plays no
-part in `impactScale`. It is never scored. **Planned, not built:** a query reading it as a
-filter ([indexed keywords](fast-values.md#indexed-keywords)).
+dictionary and posting formats. But every posting in it stores impact 1, and it has no
+part in `impactScale`. It is never scored. **Planned, not built:** a query that reads it
+as a filter ([indexed keywords](fast-values.md#indexed-keywords)).
 
-**Base builds.** A base build (a rebuild or a merge) computes *N*, df, and avgLen over its
-own units, and chooses each pair variant's common words from its own units.
+**Base builds.** A base build (a rebuild or a merge) calculates *N*, df, and avgLen over
+its own units. It chooses the common words of each pair variant from its own units.
 
-**The delta rule.** A delta build cannot see the whole index's postings, so it uses
+**The delta rule.** A delta build cannot see the postings of the whole index, so it uses
 index-wide statistics from the parent manifest:
 
    * *N* is the parent's `stats.docCount` (or `stats.childCount` for a child-unit field),
      which counts only live documents.
-   * df is the sum of every existing segment's df for the term plus the delta's.
+   * df is the sum of the df of every existing segment for the term, plus the df of the
+     delta.
    * avgLen comes from the parent's `stats.fieldAvgLen`.
-   * Each pair variant's common words are those of the epoch's first base segment, so
-     the delta's pair tokens are the same terms as the base's.
+   * The common words of each pair variant are those of the first base segment of the
+     epoch. Thus the pair tokens of the delta are the same terms as the pair tokens of the
+     base.
 
-Because the summed df counts tombstoned units and the delta's own units while *N* counts
-neither, a delta uses min(df, *N*) so that idf never goes negative. The next merge
-recomputes every statistic and impact exactly.
+The summed df counts tombstoned units and the units of the delta, but *N* counts neither.
+Thus a delta uses min(df, *N*), so that idf is never negative. The next merge calculates
+every statistic and impact again, exactly.
 
 ## Positions (BSPS)
 
-Positions are stored only for field variants with `positions: true`. The header's record
-count is the number of term regions in the file. Each such term has a region in a position
-file, located by its dictionary entry, holding one group per posting block (one group in
-total for an unblocked list, starting at the region's offset 0). For a blocked list, group
-*j* starts at skip[*j*]'s position group offset and ends where group *j* + 1 starts, or at
-the region's end.
+Positions are stored only for field variants with `positions: true`. The record count of
+the header is the number of term regions in the file. Each term of such a variant has a
+region in a position file, and the dictionary entry of the term gives its location. The
+region holds one group per posting block. For an unblocked list, the region holds one
+group in total, which starts at offset 0 of the region. For a blocked list, group *j*
+starts at the position group offset of skip[*j*]. It ends where group *j* + 1 starts, or
+at the end of the region.
 
-A group holds, for each posting in its block, in posting order: a varint count *c*, then
-*c* varint position deltas, where the first is the position itself and the rest are gaps
-from the previous position. Positions are 0-based
+For each posting in its block, in posting order, a group holds a varint count *c*, then
+*c* varint position deltas. The first delta is the position itself, and each other delta
+is the gap from the previous position. Positions are 0-based
 [token position](../producers.md#token-positions) indexes within one field value, or, for
 a child-unit field, within one child.
 
@@ -347,10 +395,15 @@ group[j]   for each posting in block j:
               varint c | varint p[0] | varint p[1] − p[0] | … | varint p[c−1] − p[c−2]
 ```
 
-To check a candidate of a document-unit field, find its posting block from the skip table
-(the first block whose last ordinal is at least the candidate's ordinal), fetch that one
-group, and walk it to the candidate's posting. For a child-unit field, the candidate
-document's children are child ordinals firstChild[*d*] to firstChild[*d* + 1] − 1, and
-they can span several blocks: fetch the group of every block whose ordinal range (after
-the previous block's last ordinal, up to and including its own) intersects that child
-range.
+To check a candidate of a document-unit field:
+
+   1. Find its posting block from the skip table: the first block whose last ordinal is at
+      least the ordinal of the candidate.
+   2. Get that one group.
+   3. Read through the group to the posting of the candidate.
+
+For a child-unit field, the children of the candidate document are child ordinals
+firstChild[*d*] to firstChild[*d* + 1] − 1, and they can be in more than one block. Get
+the group of every block whose ordinal range intersects that child range. The ordinal
+range of a block starts after the last ordinal of the previous block and ends at its own
+last ordinal, inclusive.

@@ -1,41 +1,56 @@
 # Document store
 
-Everything else in a segment finds and ranks ordinals. The document store turns the
-winning ordinals back into something a person can see: the document's identifier, its
-stored fields (such as a title, a URL, a content type, and an excerpt for the result
-snippet), and the keys and anchors of its children for deep linking. It is read only for
-the page of results being returned, typically ten or so documents, so however large it
-grows it never weighs on the hot path.
+All the other structures in a segment find and rank ordinals. The document store changes
+the ordinals of the results back into data that a person can see:
 
-Two companion structures serve the builder rather than queries. The document ID map lets a
-builder find the ordinal an update or delete replaces, and the document's current version.
-The delete-versions file remembers recent deletes, so a delayed, older upsert cannot bring
-a deleted document back.
+   * The identifier of the document.
+   * Its stored fields, such as a title, a URL, a content type, and an excerpt for the
+     result snippet.
+   * The keys and anchors of its children, for deep linking.
+
+A query reads the document store only for the page of results that it returns, typically
+about ten documents. Thus the size of the document store never affects the hot path.
+
+Two related structures are for the builder, not for queries. With the document ID map, a
+builder finds the ordinal that an update or delete replaces, and the current version of
+the document. The delete-versions file remembers recent deletes, so a delayed, older
+upsert cannot bring a deleted document back.
 
 ## Design
 
-Documents are assigned dense ordinals at build time ([ordinals](README.md#ordinals)), and
-display rows are packed in ordinal order into row groups of 128 rows, each compressed
-with gzip. Every group of a segment is stored in one object, one after another, and a
-small table of offsets gives each group's byte range. Looking up a page of results means
-mapping each winning ordinal to its row group (the ordinal divided by 128, rounded down),
-fetching the distinct groups with one ranged read each, decompressing them, and picking
-the rows. Groups are small because a query worker can never count on them being cached: a
-cold query reads a whole group for each row it returns, so a small group keeps those
-reads small. Keeping every group in one object means a segment has two document store
-objects however many groups it holds, so the manifest, which every query reads, stays the
-same size however large the segment grows; the offsets table is small enough to travel in
-the [segment metadata](README.md#segment-metadata) every cold query already reads.
-Decompressed groups stay in the in-process cache as parsed objects, so repeat queries pay
-nothing.
+Documents get dense ordinals at build time ([ordinals](README.md#ordinals)). Display rows
+are packed in ordinal order into row groups of 128 rows, and each row group is compressed
+with gzip. Every group of a segment is stored in one object, one after the other, and a
+small table of offsets gives the byte range of each group.
 
-The store deliberately holds only what the schema lists as `stored`, which is normally a
-bounded excerpt rather than full document text. Rendering highlights is the caller's job:
-the caller analyzed the text, so it can map the token positions a query's
-[highlights](../query.md#highlights) report back to its own text and mark them. Anything
-that needs a document's full text belongs to the systems the content came from. Keeping
-postings hot and display data lazy is a large part of why a warm instance's working set
-stays small.
+To look up a page of results, a reader does these steps:
+
+   1. It maps the ordinal of each result to its row group (the ordinal divided by 128,
+      rounded down).
+   2. It gets the distinct groups with one ranged read each.
+   3. It decompresses the groups.
+   4. It picks the rows.
+
+Groups are small because a query worker can never assume that they are in its cache. A
+cold query reads a whole group for each row that it returns, so a small group keeps those
+reads small.
+
+Every group is in one object, so a segment has two document store objects for any number
+of groups. Thus the manifest, which every query reads, stays the same size for any size of
+the segment. The offsets table is small enough to go in the
+[segment metadata](README.md#segment-metadata), which every cold query already reads.
+Decompressed groups stay in the in-process cache as parsed objects, so repeat queries do
+not read or decompress them again.
+
+By design, the store holds only what the schema lists as `stored`. That is usually a
+bounded excerpt, not the full text of the document. The caller renders highlights. The
+caller analyzed the text, so it can map the token positions that the
+[highlights](../query.md#highlights) of a query report back to its own text and mark them.
+Anything that needs the full text of a document belongs to the systems that the content
+came from.
+
+Postings stay in memory, and display data is read only when it is necessary. This is a
+large part of the reason that the working set of a warm instance stays small.
 
 ## Row groups
 
@@ -63,37 +78,44 @@ order, one per document. A row holds:
 ]
 ```
 
-The segment entry's `docstore` gives `rowsPerGroup` (128); `groups`, the number of
-groups; `rows`, the object `doc/rows.bin` that holds every group's bytes, concatenated in
-group order; and `offsets`, the [row group offsets](#row-group-offsets-bsro),
-`doc/offsets.bin`. Group *i* holds segment-local ordinals *i* × `rowsPerGroup` to
-min(`docCount`, (*i* + 1) × `rowsPerGroup`) − 1. Groups are contiguous and cover every
-ordinal in the segment. A row group holds at most 2,000 rows.
+The `docstore` of the segment entry gives:
+
+   * `rowsPerGroup` (128).
+   * `groups`, the number of groups.
+   * `rows`, the object `doc/rows.bin` that holds the bytes of every group, concatenated
+     in group order.
+   * `offsets`, the [row group offsets](#row-group-offsets-bsro), `doc/offsets.bin`.
+
+Group *i* holds segment-local ordinals *i* × `rowsPerGroup` to min(`docCount`, (*i* + 1) ×
+`rowsPerGroup`) − 1. Groups are contiguous and cover every ordinal in the segment. A row
+group holds at most 2,000 rows.
 
 ## Row group offsets (BSRO)
 
 After the [file header](README.md#file-header) (record count = row groups), the offsets
 file holds `groups` + 1 `u32` values: the byte offset of each group within `doc/rows.bin`,
 in group order, then the length of `doc/rows.bin`. Group *i* is the bytes from
-offsets[*i*] up to offsets[*i* + 1], so a reader fetches it with one ranged read. The file
-is bundled into the [segment metadata](README.md#segment-metadata), so a reader finds it
+offsets[*i*] up to offsets[*i* + 1], so a reader gets it with one ranged read. The file is
+bundled into the [segment metadata](README.md#segment-metadata), so a reader finds it
 there.
 
 ## Source rows
 
-A segment's postings hold quantized impacts under hashed term keys, so the segment cannot
-be re-scored from its own index: it records neither term frequencies nor the tokens
-themselves. A merge must recompute every impact against the merged corpus's statistics, so
-each segment also keeps its documents' **source rows**: each document as the builder read
-it from its transaction's parts, minus its vectors. A merge reads the live documents'
-source rows and writes the new base with the same segment writer a rebuild uses.
+The postings of a segment hold quantized impacts under hashed term keys. Thus the segment
+cannot be scored again from its own index: it records neither term frequencies nor the
+tokens themselves. A merge must calculate every impact again against the statistics of the
+merged corpus. Thus each segment also keeps the **source rows** of its documents: each
+document as the builder read it from the parts of its transaction, without its vectors. A
+merge reads the source rows of the live documents and writes the new base with the same
+segment writer that a rebuild uses.
 
 Source rows are gzip-compressed JSON arrays of up to 2,000 rows in ordinal order, stored
-at `src/{nnnn}.json.gz` and listed in the segment entry's `source.rowGroups`, each with
-`key`, and `fromOrd` and `toOrd`, the inclusive range of segment-local ordinals it holds.
-Only merges read them, a whole segment at a time, so their groups are large. They live on
-the durable tier only: builders mirror every other segment object to the serving tier, but
-never these, and query workers never read them. A row holds:
+at `src/{nnnn}.json.gz`. The `source.rowGroups` of the segment entry lists them. Each one
+has `key`, and `fromOrd` and `toOrd`, the inclusive range of segment-local ordinals that
+it holds. Only merges read source rows, a whole segment at a time, so their groups are
+large. Source rows are on the durable tier only: builders mirror every other segment
+object to the serving tier, but never these, and query workers never read them. A row
+holds:
 
 | Key | Contents |
 | --- | --- |
@@ -106,12 +128,12 @@ never these, and query workers never read them. A row holds:
 | `stored` | The operation's `stored` object |
 | `audiences` | The operation's audiences, with `anyOf` values deduplicated |
 
-Vectors are left out on purpose. A merge copies each vector row's sign signature and int8
-rescore components from the old segment, through its [row map](vectors.md#row-map-bsvm);
-both depend only on the row's own vector, never on the rest of the corpus, so the copy is
-exact. Keeping full-precision vectors would cost 4 bytes per dimension per row (4,096
-bytes for a 1,024-dimension vector), many times the size of the rows the index actually
-uses.
+Source rows do not hold vectors, by design. A merge copies the sign signature and the int8
+rescore components of each vector row from the old segment, through its
+[row map](vectors.md#row-map-bsvm). The two depend only on the vector of the row itself,
+never on the other data of the corpus, so the copy is exact. Full-precision vectors would
+use 4 bytes per dimension per row (4,096 bytes for a 1,024-dimension vector). That is many
+times the size of the rows that the index uses.
 
 ## Document ID map (BSIM)
 
@@ -125,17 +147,22 @@ the map holds one 24-byte entry per document, sorted by ID hash and then ordinal
 | 16 | 4 | u32 | Segment-local ordinal |
 | 20 | 4 | u32 | Reserved |
 
-Entry *i* starts at byte 16 + 24*i*. To find the ordinal an update or delete replaces, a
-builder binary-searches each segment's map for the ID hash, skips ordinals that are
-tombstoned, and confirms each match against the document store row's `id`, because two IDs
-can share a hash. The live entry's version is the document's stored version for the
+Entry *i* starts at byte 16 + 24*i*. To find the ordinal that an update or delete
+replaces, a builder does these steps:
+
+   1. It binary-searches the map of each segment for the ID hash.
+   2. It skips ordinals that are tombstoned.
+   3. It confirms each match against the `id` of the document store row, because two IDs
+      can share a hash.
+
+The version of the live entry is the stored version of the document for the
 [version rule](../builder.md#the-version-rule).
 
 ## Delete versions (BSDV)
 
-`deletes/{ksuid}.bin` lives outside any segment and is referenced by the manifest's
-`deletes` key. After the header (record count = entries), it holds 32-byte entries sorted
-by ID hash, followed by a string region:
+`deletes/{ksuid}.bin` is outside any segment, and the `deletes` key of the manifest refers
+to it. After the header (record count = entries), it holds 32-byte entries sorted by ID
+hash, then a string region:
 
 | Offset | Size | Type | Field |
 | --- | --- | --- | --- |
@@ -145,12 +172,13 @@ by ID hash, followed by a string region:
 | 24 | 4 | u32 | Offset of the document ID's UTF-8 bytes, relative to the start of the string region |
 | 28 | 4 | u32 | Length of the document ID in bytes |
 
-The string region begins immediately after the last entry, at byte 16 + 32 × entries. A
-lookup binary-searches by hash and confirms the ID itself, not just the hash.
+The string region starts immediately after the last entry, at byte 16 + 32 × entries. A
+lookup binary-searches by hash and confirms the ID itself, not only the hash.
 
-**Filter deletes.** Header flag bit 0 set means the file also holds filter deletes; a file
-without them has flags 0 and ends at its string region. With the flag set, a filter-delete
-region follows the string region, and the file's last 8 bytes locate it:
+**Filter deletes.** When header flag bit 0 is set, the file also holds filter deletes. A
+file without filter deletes has flags 0 and ends at its string region. With the flag set,
+a filter-delete region follows the string region, and the last 8 bytes of the file give
+its location:
 
 | Offset | Size | Type | Field |
 | --- | --- | --- | --- |
@@ -167,14 +195,19 @@ Each entry in the region, back to back:
 | length | UTF-8 | The filters, as the canonical JSON of the commit record's `filters` array |
 
 Entries are sorted by version, then by their filter bytes. Filter deletes are few (about
-one per replace or scoped replacement), so a builder evaluates every entry against each
-upserted document rather than indexing them.
+one per replace or scoped replacement). Thus a builder evaluates every entry against each
+upserted document and does not index the entries.
 
-Every epoch whose recorded deletes changed writes a new file under a fresh KSUID, keeping
-only entries younger than `changeRetentionDays`; a rebuild always writes one, carrying
-the parent's entries forward and adding the replace's own deletes. Other epochs, such as
-merges, carry the parent's file over, and a rollback keeps the file of the epoch it
-restores. The deletion time comes from the builder's clock and decides only how long a
-delete is remembered, so minutes of clock skew against a retention of days do not matter.
-How builders use these versions is specified in
-[the builder](../builder.md#the-version-rule).
+These rules decide which file an epoch has:
+
+   * Every epoch whose recorded deletes changed writes a new file under a new KSUID. The
+     new file keeps only entries younger than `changeRetentionDays`.
+   * A rebuild always writes a new file. That file keeps the entries of the parent and
+     adds the deletes of the replace itself.
+   * Other epochs, such as merges, keep the file of the parent.
+   * A rollback keeps the file of the epoch that it restores.
+
+The deletion time comes from the clock of the builder, and it decides only how long a
+delete is remembered. Thus minutes of clock skew against a retention of days are not
+important. [The builder](../builder.md#the-version-rule) specifies how builders use these
+versions.

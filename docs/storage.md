@@ -1,46 +1,56 @@
 # Storage
 
-Quarry keeps everything in storage: the transactions producers commit, the commit log that
-says which index version is live, the claims builders use to take turns, and the immutable
-blocks queries read. There is no database, lock service, or queue. This document specifies
-where every object lives, the small storage interface the engine reaches it through, and
-the two adapters that implement that interface: one for Amazon S3 and one for a local file
-system.
+Quarry keeps everything in storage:
 
-The design rests on three choices:
+   * The transactions that producers commit.
+   * The commit log, which tells which index version is live.
+   * The claims that builders use to decide which builder builds an epoch.
+   * The immutable blocks that queries read.
 
-   * **Every object is immutable.** Nothing is ever overwritten, so the storage interface
-     has no overwrite operation, and caches never need invalidating. A new index version
-     is a new commit-log entry that names new and existing segments.
-   * **Create-if-absent is the only coordination primitive.** Builders coordinate by
-     creating objects only when the name is free. Exactly one writer can create commit-log
-     entry N + 1, so exactly one builder publishes epoch N + 1. Every storage backend
-     worth targeting provides an atomic create-if-absent, which is why Quarry runs the
-     same way on a laptop and in the cloud.
+There is no database, lock service, or queue. This document specifies where every object
+is, the small storage interface through which the engine gets to it, and the two adapters
+that implement that interface: one for Amazon S3 and one for a local file system.
+
+The design has three primary decisions:
+
+   * **Every object is immutable.** Nothing is ever overwritten. Thus, the storage
+     interface has no overwrite operation, and no cache ever needs to be invalidated. A
+     new index version is a new commit-log entry that names new and existing segments.
+   * **Create-if-absent is the only coordination primitive.** To coordinate, builders
+     create objects only when the name is free. Exactly one writer can create commit-log
+     entry N + 1, so exactly one builder publishes epoch N + 1. Every storage backend that
+     Quarry could usefully support gives an atomic create-if-absent. For that reason,
+     Quarry runs the same way on a laptop and in the cloud.
    * **Two tiers, one truth.** The **durable tier** (S3 Standard, or a local `durable/`
-     directory) holds every object and is the source of truth. The **serving tier** (S3
+     directory) holds every object and is the master copy. The **serving tier** (S3
      Express One Zone, or a local `serving/` directory) holds a copy of only the objects
-     queries read, for low-latency ranged reads. A builder copies new objects to the
-     serving tier and verifies them before it commits, so a reader never sees an epoch
+     that queries read, for low-latency ranged reads. Before a builder commits, it copies
+     new objects to the serving tier and verifies them. Thus, a reader never sees an epoch
      whose blocks are missing there.
 
-See the [architecture](architecture.md) for how the tiers and caches fit together, the
-[builder](builder.md) for the protocol that writes these objects, and the
-[glossary](glossary.md) for terms such as epoch, segment, and tombstone.
+See these documents:
+
+   * The [architecture](architecture.md), for how the tiers and caches work together.
+   * The [builder](builder.md), for the protocol that writes these objects.
+   * The [glossary](glossary.md), for terms such as epoch, segment, and tombstone.
 
 ## Object layout
 
 ### Keys
 
 Keys use `/` as the separator and compare as UTF-8 byte strings. Storage has two top-level
-trees: `changes/`, the transient input the producer library writes, and `indexes/`, the
-indexes themselves. Keeping changes out of the index tree means change notifications
-filter on one prefix, retention of transactions is one rule, and permissions split
-cleanly: producers write only `changes/`, builders read `changes/` and write
-`indexes/`, and query workers read only `indexes/`. Producers also need read access to
-two folders of the index tree: `indexes/{indexId}/log/`, to read the live manifest's
-schema and settings, and `indexes/{indexId}/quarantine/`, to read the reports on their
-rejected transactions.
+trees: `changes/`, the transient input that the producer library writes, and `indexes/`,
+the indexes themselves. Because changes are not in the index tree:
+
+   * Change notifications filter on one prefix.
+   * Retention of transactions is one rule.
+   * Permissions divide by tree: producers write only `changes/`, builders read `changes/`
+     and write `indexes/`, and query workers read only `indexes/`.
+
+Producers also need read access to two folders of the index tree:
+
+   * `indexes/{indexId}/log/`, to read the schema and settings of the live manifest.
+   * `indexes/{indexId}/quarantine/`, to read the reports on their rejected transactions.
 
 The placeholders in keys are:
 
@@ -49,20 +59,23 @@ The placeholders in keys are:
 | `{indexId}` | An index identifier, matching `[a-z0-9-]{1,64}` |
 | `{epoch}` | The epoch number as 12 zero-padded decimal digits, so key order is numeric order (epoch 42 is `000000000042`) |
 | `{attempt}` | The claim attempt as 3 zero-padded decimal digits, from `000` |
-| `{ksuid}`, `{segmentId}`, `{beginKsuid}`, `{commitKsuid}` | A KSUID: 27 base62 characters whose byte order is creation-time order to the second ([formats](formats/README.md)). `{beginKsuid}` is minted when a transaction begins and `{commitKsuid}`, the commit ID, when it commits |
+| `{ksuid}`, `{segmentId}`, `{beginKsuid}`, `{commitKsuid}` | A KSUID: 27 base62 characters whose byte order is creation-time order to the second ([formats](formats/README.md)). `{beginKsuid}` is minted when a transaction begins. `{commitKsuid}`, the commit ID, is minted when the transaction commits |
 | `{nnnn}` | A 4-digit zero-padded decimal sequence number within a segment, from `0000` |
 | `{field}` | A schema field name ([schema](schema.md)) |
 | `{part}` | A part number within a transaction, 5 zero-padded digits from `00001` |
 | `{sha256}` | The lowercase hexadecimal SHA-256 digest of a synonym set's canonical JSON bytes ([synonyms](synonyms.md#configuring-an-index)) |
 
-Every object a builder writes outside a segment is named by a fresh KSUID (a shared
-dictionary's two objects share one fresh folder), and every segment has a fresh KSUID as
-its identifier, so two builder attempts at the same epoch never write the same name. Only
-the names whose uniqueness *is* the coordination use sequential numbers: commit-log
-entries and claims. A create of any other builder object that still reports `exists`
-after [confirmation](#create-with-confirmation), so that the name holds bytes the builder
-did not write, abandons the epoch: the builder never adopts another writer's object, and
-never publishes a manifest whose checksum names bytes it did not write.
+A fresh KSUID names every object that a builder writes outside a segment (the two objects
+of a shared dictionary share one fresh folder). Every segment has a fresh KSUID as its
+identifier. Thus, two builder attempts at the same epoch never write the same name.
+Sequential numbers are used only for the names whose uniqueness *is* the coordination:
+commit-log entries and claims.
+
+A create of any other builder object can still report `exists` after
+[confirmation](#create-with-confirmation), which means that the name holds bytes that the
+builder did not write. In that case, the builder abandons the epoch. The builder never
+adopts the object of another writer, and it never publishes a manifest whose checksum
+names bytes that it did not write.
 
 ### The tree
 
@@ -109,12 +122,12 @@ indexes/{indexId}/
 ```
 
 The four-letter codes are the file magic numbers of the binary formats
-([formats](formats/README.md)). Keys marked * are not objects of their own: the builder
+([formats](formats/README.md)). Keys marked * are not objects of their own. The builder
 writes them as sections of the segment's `meta.bin`, and readers find them there
-([segment metadata](formats/README.md#segment-metadata)). A base segment's dictionary
-index is the exception, an object of its own, because queries use the epoch's
-[shared dictionary](formats/lexical.md#shared-dictionary-bssd) for base segments. Where
-each object is specified:
+([segment metadata](formats/README.md#segment-metadata)). The dictionary index of a base
+segment is the exception: it is an object of its own, because queries use the epoch's
+[shared dictionary](formats/lexical.md#shared-dictionary-bssd) for base segments. This
+table tells where each object is specified:
 
 | Objects | Specified in |
 | --- | --- |
@@ -149,19 +162,22 @@ each object is specified:
 | `indexes/{indexId}/synonyms/` | Yes | Yes | Query workers, builders |
 | `indexes/{indexId}/segments/` | Yes | Yes | Query workers, builders |
 
-The durable tier holds every key. The serving tier holds only what queries read: segments
-(minus their source rows, which only merges read) and the epochs'
-[objects outside segments](formats/manifest.md#objects-outside-segments) marked for it,
-which are the tombstones, the shared dictionaries, and the synonym sets.
-Query workers read the commit log and manifests from the durable tier: a reader lists the
-log at most once per refresh interval and caches each manifest forever, because manifests
-never change ([query](query.md)). If the serving tier is unavailable, the same reads can
-go to the durable tier, which holds identical bytes under identical keys; queries get
-slower, not wrong.
+The durable tier holds every key. The serving tier holds only what queries read:
 
-Segments are shared between epochs. An epoch that adds one delta segment references the
-existing base segment by identifier, so publishing an update never copies the base. An
-epoch is nothing but a commit-log entry listing segments and tombstones:
+   * Segments, without their source rows, which only merges read.
+   * The epochs' [objects outside segments](formats/manifest.md#objects-outside-segments)
+     that are marked for the serving tier: the tombstones, the shared dictionaries, and
+     the synonym sets.
+
+Query workers read the commit log and manifests from the durable tier. A reader lists the
+log at most one time per refresh interval. It caches each manifest forever, because
+manifests never change ([query](query.md)). If the serving tier is unavailable, the same
+reads can go to the durable tier, which holds identical bytes under identical keys.
+Queries then become slower, but their results stay correct.
+
+Epochs share segments. An epoch that adds one delta segment references the existing base
+segment by identifier, so an update never copies the base. An epoch is only a commit-log
+entry that lists segments and tombstones:
 
 ```text
 log/000000000041.json  (epoch 41, kept for rollback) ──┬──► segment B1 (base)
@@ -173,66 +189,76 @@ log/000000000042.json  (epoch 42, live)  ─────────────
 log/000000000043.json  (epoch 43, a later merge)  ─────────► segment B2 (new base)
 ```
 
-A merge commits an epoch over a single new base. Old segments are deleted only when no
+A merge commits an epoch that has a single new base. Old segments are deleted only when no
 retained epoch references them ([garbage collection](garbage-collection.md)).
 
 ### Why listing happens only on the durable tier
 
-Three protocols depend on listing keys in order: readers find the newest commit-log entry
-by listing `log/` after the epoch they hold, builders count claims by listing
-`claims/{epoch}-`, and builders find pending commit records by listing
-`changes/{indexId}/commits/` from a point behind the watermark. Each needs entries in
-ascending key order, paged from a starting key. S3 general-purpose buckets list that way.
-S3 directory buckets, which Express One Zone uses, do not return listings in key order. So
-every protocol listing happens on the durable tier. The one listing of the serving tier is
-garbage collection's daily sweep for stray copies, which needs every key but no order
+Three protocols depend on a listing of keys in order:
+
+   * Readers find the newest commit-log entry: they list `log/` after the epoch that they
+     hold.
+   * Builders count claims: they list `claims/{epoch}-`.
+   * Builders find pending commit records: they list `changes/{indexId}/commits/` from a
+     point behind the watermark.
+
+Each protocol needs entries in ascending key order, paged from a start key. S3
+general-purpose buckets list that way. S3 directory buckets, which Express One Zone uses,
+do not return listings in key order. Thus, every protocol listing is on the durable tier.
+
+The only listing of the serving tier is the daily sweep of garbage collection for stray
+copies. That sweep needs every key but no order
 ([garbage collection](garbage-collection.md#step-3-data-objects)). Conditional writes and
-change notifications are also only needed on the durable tier, which is why everything
-except the objects queries read lives there alone.
+change notifications are also necessary only on the durable tier. For these reasons,
+everything except the objects that queries read is on the durable tier only.
 
 ## Integrity
 
-Every object Quarry writes carries a checksum, and every read is checked, so a corrupt or
-truncated block is detected rather than served.
+Every object that Quarry writes has a checksum, and Quarry checks every read. Thus, Quarry
+detects a corrupt or truncated block and does not serve it.
 
    * **Algorithm.** The checksum is a full-object CRC64NVME, the 64-bit CRC that S3
      computes by default for new uploads. Its parameters are those of the CRC-64/NVME
      catalog entry: polynomial `0xAD93D23594C93659`, initial value and final XOR all ones,
-     input and output reflected; the checksum of the ASCII bytes `123456789` is
+     input and output reflected. The checksum of the ASCII bytes `123456789` is
      `0xAE8B14860A799888`.
    * **Encoding.** A checksum is written as standard base64 (with padding) of the
-     big-endian 8-byte value, the form S3 reports, so it is always 12 characters, such as
-     `wdLj9KW2x9g=`.
-   * **Recorded.** The engine computes every object's checksum and passes it to the store
-     on create. The manifest's object tables record each object's byte length and
-     checksum: one table per segment for the segment's files, and one top-level table for
-     the epoch's [objects outside segments](formats/manifest.md#objects-outside-segments)
-     (its delete versions, state object, tombstone files, shared dictionary index and
-     blocks, and synonym set).
+     big-endian 8-byte value, which is the form that S3 reports. Thus, it is always 12
+     characters, such as `wdLj9KW2x9g=`.
+   * **Recorded.** The engine computes the checksum of every object and gives it to the
+     store on create. The object tables of the manifest record the byte length and
+     checksum of each object. There is one table per segment for the files of the segment.
+     There is one top-level table for the epoch's
+     [objects outside segments](formats/manifest.md#objects-outside-segments) (its delete
+     versions, state object, tombstone files, shared dictionary index and blocks, and
+     synonym set).
    * **Whole reads.** A reader that fetches a whole object verifies its length and
-     checksum against the manifest's object table and rejects a mismatch as corruption.
+     checksum against the object table of the manifest. The reader rejects a mismatch as
+     corruption.
    * **Ranged reads.** A checksum cannot cover part of an object, so a ranged reader
-     verifies structure instead: the range must lie inside the recorded length, and the
-     bytes must decode to exactly their stated size. For example, a posting list that does
-     not end where its dictionary entry says it ends is corrupt.
-   * **Mirror verification.** When the builder copies segment objects and the serving-tier
-     objects outside segments to the serving tier, it compares each serving copy's
-     checksum, from `head`, with the durable original's before it commits the epoch. A
-     mismatch fails the build; nothing is published.
+     verifies structure instead. The range must be inside the recorded length, and the
+     bytes must decode to exactly their stated size. For example, a posting list is
+     corrupt if it does not end where its dictionary entry says that it ends.
+   * **Mirror verification.** The builder copies segment objects and the serving-tier
+     objects outside segments to the serving tier. Before it commits the epoch, it
+     compares the checksum of each serving copy, from `head`, with the checksum of the
+     durable original. A mismatch fails the build, and nothing is published.
 
-A transaction's commit record lists each of its parts with its length and checksum, and
-the builder verifies every part against that entry as it reads it; a missing or truncated
-part rejects the transaction ([producers](producers.md#integrity)). Objects that no object
-table or commit record lists (commit records, claims, quarantine reports,
-garbage-collection markers, and the manifests themselves) are protected by the store's
-checksum check on create. Their readers parse them as JSON and reject malformed content.
+The commit record of a transaction lists each of its parts with its length and checksum.
+As the builder reads each part, it verifies the part against that entry. A missing or
+truncated part rejects the transaction ([producers](producers.md#integrity)).
+
+Some objects are in no object table and no commit record: commit records, claims,
+quarantine reports, garbage-collection markers, and the manifests themselves. The checksum
+check of the store on create protects these objects. Their readers parse them as JSON and
+reject malformed content.
 
 ## The interfaces the core depends on
 
-The engine core reaches the outside world through two traits, `BlobStore` and `Clock`, and
-nothing else. Swapping their implementations is what gives Quarry its [run
-modes](run-modes.md). **Planned, not built:** `ChangeSource` and `MetricsSink`, two more
-interfaces this document specifies. Neither exists as a trait.
+The engine core connects to everything outside it through two traits only, `BlobStore` and
+`Clock`. Different implementations of these traits give Quarry its
+[run modes](run-modes.md). **Planned, not built:** `ChangeSource` and `MetricsSink`, two
+more interfaces that this document specifies. Neither exists as a trait.
 
 | Interface | What it provides | Who uses it |
 | --- | --- | --- |
@@ -241,14 +267,14 @@ interfaces this document specifies. Neither exists as a trait.
 | `MetricsSink` | A destination for the records every operation produces | **Planned, not built:** the trait, and hosts passing records to it. Hosts print or return records today |
 | `Clock` | Wall time | The core |
 
-The core is constructed from a durable `BlobStore`, a serving `BlobStore`, and a `Clock`.
-Waking builders belongs to the build host, which turns wake-ups into calls to the core's
-build entry point.
+The core is made from a durable `BlobStore`, a serving `BlobStore`, and a `Clock`. The
+build host, not the core, wakes builders: it changes each wake-up into a call to the build
+entry point of the core.
 
 ### BlobStore
 
-A `BlobStore` is a flat namespace of immutable objects addressed by key. It has five
-operations.
+A `BlobStore` is a flat namespace of immutable objects that are addressed by key. It has
+five operations.
 
 | Operation | Inputs | Result |
 | --- | --- | --- |
@@ -259,55 +285,56 @@ operations.
 | `delete` | A key | Success, including when the key does not exist |
 
 There is no overwrite, append, rename, or copy. A copy between tiers is a `get` from one
-store and a `put_if_absent` on the other.
+store and a `put_if_absent` on the other store.
 
 Every `BlobStore` must guarantee:
 
    * **Atomic create-if-absent.** Of any number of concurrent `put_if_absent` calls for
-     one key, exactly one returns `created`. No reader ever observes a partial object: an
+     one key, exactly one returns `created`. No reader ever sees a partial object: an
      object is either absent or complete.
    * **Strong consistency.** A completed write is immediately visible to `get`, `head`,
-     and `list`, from every client. A completed delete is immediately visible too.
+     and `list`, from every client. A completed delete is also immediately visible.
    * **Ordered, paged listing.** `list` returns entries in ascending UTF-8 byte order of
-     the full key, starting strictly after `start_after`, with at most `limit` items
-     (default 1,000) counting entries and prefixes together. With a `delimiter`, every key
-     that contains the delimiter after the prefix is rolled up into one entry in
-     `prefixes`: the key up to and including the first such delimiter. A prefix appears
-     only when at least one object exists beneath it. When more items remain, `list` sets
-     `truncated` and returns `next_start_after`, and the caller continues by passing it as
-     the next `start_after`. `next_start_after` is the last item's key when the page ends
-     on an entry; when the page ends on a rolled-up prefix, it is that prefix with its
-     trailing delimiter replaced by the next byte value (for `/`, the character `0`), so
-     the next page starts after every key beneath the prefix instead of listing them
-     again. This guarantee is required only of the durable tier.
+     the full key. The listing starts strictly after `start_after`. It has at most `limit`
+     items (default 1,000), where entries and prefixes are counted together. With a
+     `delimiter`, every key that contains the delimiter after the prefix is rolled up into
+     one entry in `prefixes`: the key up to and including the first such delimiter. A
+     prefix appears only when at least one object exists below it. When more items remain,
+     `list` sets `truncated` and returns `next_start_after`. To continue, the caller gives
+     `next_start_after` as the next `start_after`. When the page ends on an entry,
+     `next_start_after` is the key of the last item. When the page ends on a rolled-up
+     prefix, `next_start_after` is that prefix with its trailing delimiter replaced by the
+     next byte value (for `/`, the character `0`). Thus, the next page starts after every
+     key below the prefix and does not list those keys again. This guarantee is required
+     only of the durable tier.
    * **Complete, unordered listing.** A store that cannot list in key order, such as the
-     serving tier, still returns every key under the prefix exactly once across its pages,
-     in any order, without `delimiter`; a truncated page carries an opaque `continuation`
-     that the caller passes back.
-   * **Checksums.** The store records the checksum passed to `put_if_absent` and returns
-     it from `head`. A store must reject a body that does not match its checksum rather
-     than record it.
-   * **Storage time.** Last-modified times come from the storage system (S3's clock, or
-     the local file system's modification time), never from a writer's clock. An object's
-     last-modified time is when its upload started, not when it completed, so it can show
-     that a write began late but never that it finished late. Every age in Quarry is a
-     worker's own clock minus a storage last-modified time (claim ages, build deadlines,
-     and garbage-collection ages), so no two workers ever compare their clocks with each
-     other. Each worker's skew from the storage clock is absorbed by a margin: the 300
-     seconds in every builder lease, and, for the collector, the grace period and
-     `orphanSeconds`, which tolerate minutes of skew.
+     serving tier, still returns every key under the prefix exactly one time across its
+     pages. The keys are in any order, and the listing has no `delimiter`. A truncated
+     page has an opaque `continuation` that the caller gives back to get the next page.
+   * **Checksums.** The store records the checksum that `put_if_absent` receives and
+     returns it from `head`. A store must reject a body that does not match its checksum,
+     and must not record that body.
+   * **Storage time.** Last-modified times come from the storage system (the clock of S3,
+     or the modification time of the local file system), never from the clock of a writer.
+     The last-modified time of an object is when its upload started, not when it
+     completed. Thus, it can show that a write began late but never that it finished late.
+     Every age in Quarry is a worker's own clock minus a storage last-modified time (claim
+     ages, build deadlines, and garbage-collection ages). Thus, no two workers ever
+     compare their clocks with each other. A margin absorbs the skew of each worker from
+     the storage clock: the 300 seconds in every builder lease, and, for the collector,
+     the grace period and `orphanSeconds`, which tolerate minutes of skew.
    * **Exact ranges.** A ranged `get` returns exactly the requested bytes or fails. A
-     range that extends past the end of the object fails; it never returns fewer bytes.
+     range that extends past the end of the object fails. It never returns fewer bytes.
 
-The serving tier needs `get`, `head`, `put_if_absent`, and `delete`, plus a complete,
-unordered `list` for garbage collection's daily sweep. No protocol depends on its key
-order.
+The serving tier needs `get`, `head`, `put_if_absent`, and `delete`. It also needs a
+complete, unordered `list` for the daily sweep of garbage collection. No protocol depends
+on the key order of the serving tier.
 
 ### Create with confirmation
 
-A create can succeed while its response is lost, and the writer's retry then reports
-`exists` for an object the writer itself created. Every engine write therefore goes
-through one rule:
+A create can succeed while its response is lost. The retry of the writer then reports
+`exists` for an object that the writer itself created. For this reason, every engine write
+uses one rule:
 
 ```text
 create_with_confirmation(store, key, body, checksum):
@@ -319,69 +346,76 @@ create_with_confirmation(store, key, body, checksum):
    return exists              # another writer's object holds the name
 ```
 
-A builder's deadline (see [claims](builder.md#claims)) bounds every retry, so a create
-never outlives the build it belongs to. Two different writers never produce matching
-bodies by accident where it matters: a claim carries a random nonce, and every other
-builder-written name is a fresh KSUID or a sequential name whose content names its
-builder. A matching body under a sequential name, such as a commit-log entry, can only be
-the writer's own.
+The deadline of a builder (see [claims](builder.md#claims)) limits every retry, so a
+create never continues after the build that it belongs to. Where it is important, two
+different writers never make matching bodies by accident. A claim carries a random nonce.
+Every other name that a builder writes is a fresh KSUID, or a sequential name whose
+content names its builder. Thus, a matching body under a sequential name, such as a
+commit-log entry, can only be the writer's own.
 
 The producer library writes every part and commit record through the same rule. It mints
-a commit record's KSUID once per `commit()` call and retries only that key, and each part
-lies under the transaction's own begin KSUID, so a retry that finds the object already
-there with its own bytes has succeeded, and a retried commit can never apply a
-transaction twice. The commit deadline bounds the retries of a commit record
+the KSUID of a commit record one time per `commit()` call and retries only that key. Each
+part is under the transaction's own begin KSUID. Thus, a retry that finds the object
+already there with its own bytes has succeeded, and a retried commit can never apply a
+transaction two times. The commit deadline limits the retries of a commit record
 ([producers](producers.md#retrying-a-write)).
 
 ### ChangeSource
 
-**Planned, not built:** `ChangeSource` as a trait with the two operations below. Today
-each host has its own code and they share no interface: `quarry build --watch` in
-`quarry-cli` runs the file-system watcher, the poller, and the sweep, and the Lambda build
-host treats its [event](run-modes.md#the-build-host) as the wake-up. The contract below,
-that wake-ups are only hints, already holds for all of them.
+**Planned, not built:** `ChangeSource` as a trait with the two operations below. Today,
+each host has its own code, and the hosts share no interface. `quarry build --watch` in
+`quarry-cli` runs the file-system watcher, the poller, and the sweep. The Lambda build
+host uses its [event](run-modes.md#the-build-host) as the wake-up. The contract below,
+that wake-ups are only hints, already applies to all of them.
 
-A `ChangeSource` tells a build host that an index may have new work. It has two
+A `ChangeSource` tells a build host that an index possibly has new work. It has two
 operations: `start`, which takes a callback that receives an index identifier, and `stop`,
 which ends delivery. The [run modes](run-modes.md#change-sources) document lists the
 implementations.
 
-The contract is deliberately weak. Wake-ups are hints:
+The contract is weak by design. Wake-ups are hints:
 
-   * A source may deliver a wake-up more than once, for an index with nothing pending, or
-     late.
-   * A source may miss a wake-up entirely. A slow scheduled sweep, which wakes every
+   * A source can deliver a wake-up more than one time, for an index with nothing pending,
+     or late.
+   * A source can fail to deliver a wake-up. A slow scheduled sweep, which wakes every
      index, runs in every mode as a safety net.
-   * Correctness never depends on a wake-up. A builder always finds its work by listing
-     the window behind the watermark ([builder](builder.md#the-window)), so a duplicated
-     wake-up costs at most a wasted invocation, and a lost one at most a delayed build.
+   * Correctness never depends on a wake-up. A builder always finds its work from a
+     listing of the window behind the watermark ([builder](builder.md#the-window)). Thus,
+     a duplicated wake-up costs at most a wasted invocation, and a lost wake-up costs at
+     most a delayed build.
 
-Only commit records wake builders: a source watches `changes/{indexId}/commits/`, and
-parts being written trigger nothing.
+Only commit records wake builders. A source watches `changes/{indexId}/commits/`, and the
+write of a part triggers nothing.
 
 ### MetricsSink
 
-**Planned, not built:** this trait and everything in this section. Today `Engine::build`,
-`rollback`, and `gc` return their records to the caller, `search` produces no record, and
-each host prints or returns what it gets ([observability](observability.md)).
+**Planned, not built:** this trait and everything in this section. Today, `Engine::build`,
+`rollback`, and `gc` return their records to the caller, and `search` produces no record.
+Each host prints or returns what it gets ([observability](observability.md)).
 
 A `MetricsSink` receives the structured record that every search, build, and garbage
 collection produces ([observability](observability.md)). It has one operation, `emit`,
-which takes a query, build, or collection record. A sink decides where records go; the
-core never does. Emitting must not change the outcome of the operation that produced the
+which takes a query, build, or collection record. A sink decides where records go, and the
+core never does. `emit` must not change the outcome of the operation that produced the
 record: a sink that fails loses the record, not the query or the build.
 
 ### Clock
 
 A `Clock` has one operation, `now`, which returns the current time in milliseconds since
-the Unix epoch. It is the core's only source of wall time. The core uses it for the time
-component of the KSUIDs it mints, for a manifest's `createdAt`, for the deletion time in
-delete-versions entries, and as the local side of every age, which it measures against a
-storage last-modified time (above). The check that a commit record is not named too far
-in the future compares the record's name with its own last-modified time, and the check
-that a transaction stayed open no longer than `maxTransactionSeconds` compares its commit
-and begin KSUIDs, so neither uses a worker's clock. A fixed clock makes builds
-reproducible in tests ([testing](testing.md)).
+the Unix epoch. It is the only source of wall time for the core. The core uses it for
+these:
+
+   * The time component of the KSUIDs that the core mints.
+   * The `createdAt` of a manifest.
+   * The deletion time in delete-versions entries.
+   * The local side of every age, which the core measures against a storage last-modified
+     time (above).
+
+Two checks do not use the clock of a worker. The check that a commit record is not named
+too far in the future compares the name of the record with its own last-modified time. The
+check that a transaction stayed open no longer than `maxTransactionSeconds` compares its
+commit and begin KSUIDs. A fixed clock makes builds reproducible in tests
+([testing](testing.md)).
 
 ## S3 adapter
 
@@ -396,24 +430,25 @@ Amazon S3. Only that feature depends on the AWS SDK.
 | `list` | `ListObjectsV2` with `Prefix`, `StartAfter`, `Delimiter`, and `MaxKeys` | Each entry carries its `LastModified`; `CommonPrefixes` become `prefixes`; `IsTruncated` sets `truncated`, and the adapter computes `next_start_after` from the page's last item. On a directory bucket, which neither orders its listings nor supports `StartAfter`, it lists every key under the prefix with `ContinuationToken`, sorts them, and pages the sorted list by `start_after` itself |
 | `delete` | `DeleteObject` | Idempotent: deleting a missing key succeeds |
 
-**Single-request writes.** Every engine object is written with a single `PutObject`, so
+**Single-request writes.** The engine writes every object with a single `PutObject`. Thus,
 each create is one atomic, checksummed request, and its last-modified time is when that
-one request started (a multipart upload's is when the upload was initiated). The formats
-keep every object far below `PutObject`'s 5 GB limit: posting files are about 8 MB,
-transaction parts at most 64 MB, and a builder splits a segment whose single vector
-matrix would exceed 4 GB ([the builder](builder.md#the-builder-loop), step 5).
+one request started. (The last-modified time of a multipart upload is when the upload was
+initiated.) The formats keep every object far below the 5 GB limit of `PutObject`: posting
+files are about 8 MB, and transaction parts are at most 64 MB. A builder splits a segment
+whose single vector matrix would exceed 4 GB ([the builder](builder.md#the-builder-loop),
+step 5).
 
 **Bucket types.** The durable tier is an S3 general-purpose bucket, which lists in key
 order, supports conditional writes, and sends event notifications. The serving tier is an
 S3 Express One Zone directory bucket in the same region as the query workers, which gives
-single-digit-millisecond reads. Directory buckets do not list in key order, which is why
-no protocol lists the serving tier. The data in the serving tier lives in one Availability
-Zone; that is acceptable because every serving object has a durable copy and can be copied
-again.
+single-digit-millisecond reads. Directory buckets do not list in key order. For that
+reason, no protocol lists the serving tier. The data in the serving tier is in one
+Availability Zone. That is acceptable, because every serving object has a durable copy and
+can be copied again.
 
-**Bucket policy.** Because no engine object is ever overwritten, the durable bucket's
-policy should deny any `PutObject` that lacks `If-None-Match`, so no program, engine or
-otherwise, can overwrite an object by mistake:
+**Bucket policy.** No engine object is ever overwritten. Thus, the policy of the durable
+bucket should deny any `PutObject` that has no `If-None-Match`. Then no program, the
+engine or any other, can overwrite an object by mistake:
 
 ```json
 {
@@ -431,20 +466,20 @@ otherwise, can overwrite an object by mistake:
 }
 ```
 
-With this policy in place S3 refuses `CopyObject` into the bucket, which is why the mirror
-step copies with `get` and `put_if_absent` rather than a server-side copy. Apply the same
-rule to the serving bucket where its bucket type supports an equivalent condition, and in
-any case grant write access to the serving bucket only to builders.
+With this policy, S3 refuses `CopyObject` into the bucket. For that reason, the mirror
+step copies with `get` and `put_if_absent` and not with a server-side copy. If the bucket
+type of the serving bucket supports an equivalent condition, apply the same rule to the
+serving bucket. In all cases, give write access to the serving bucket only to builders.
 
 ## File-system adapter
 
-The file-system adapter, in the `quarry` crate's `storage` module, implements
-`BlobStore` on a local directory. Each tier has its own root directory, and a key maps to
-the path `{root}/{key}`. It exists so the whole engine, including its coordination, runs
-on one machine with the same guarantees as S3.
+The file-system adapter, in the `quarry` crate's `storage` module, implements `BlobStore`
+on a local directory. Each tier has its own root directory, and a key maps to the path
+`{root}/{key}`. The purpose of the adapter is that the whole engine, including its
+coordination, runs on one machine with the same guarantees as S3.
 
-**`put_if_absent`** writes a new object in steps that make the final name appear
-atomically and only ever point at a complete file:
+**`put_if_absent`** writes a new object in steps. The steps make the final name appear
+atomically, and the final name always points at a complete file:
 
 ```text
 put_if_absent(key, body, checksum):
@@ -463,53 +498,55 @@ put_if_absent(key, body, checksum):
    return created
 ```
 
-Every directory the adapter creates is flushed, together with its parent, before
-`put_if_absent` returns `created`, so a crash can never leave a durable object under a
-directory entry that was lost. The `link` alone decides the outcome. Unlike a rename,
-`link(2)` never replaces an existing name, so of two concurrent writers exactly one
-succeeds and the other gets `EEXIST`. Readers never see a partial file, because the final
-name is created only after the body is flushed. On macOS, `fsync` does not force data
-through the drive's cache, so the adapter uses `fcntl(F_FULLFSYNC)` there.
+Before `put_if_absent` returns `created`, the adapter flushes every directory that it
+created, together with the parent of that directory. Thus, a crash can never leave a
+durable object under a directory entry that was lost. The `link` alone decides the
+outcome. Unlike a rename, `link(2)` never replaces an existing name. Thus, of two
+concurrent writers, exactly one succeeds and the other gets `EEXIST`. Readers never see a
+partial file, because the final name is created only after the body is flushed. On macOS,
+`fsync` does not force data through the cache of the drive, so the adapter uses
+`fcntl(F_FULLFSYNC)` there.
 
-**The checksum sidecar.** A local file system stores no checksum, so the adapter keeps it
-in a sidecar file, `{name}.crc`, holding the base64 checksum. The sidecar is written only
-after a successful link of the body, so a sidecar never exists for an object this writer
-did not create. An `EEXIST` on the sidecar is ignored, because `head` may have written it
-first (below).
+**The checksum sidecar.** A local file system stores no checksum. Thus, the adapter keeps
+the base64 checksum in a sidecar file, `{name}.crc`. The adapter writes the sidecar only
+after a successful link of the body, so a sidecar never exists for an object that this
+writer did not create. The adapter ignores an `EEXIST` on the sidecar, because it is
+possible that `head` wrote the sidecar first (below).
 
 **Operations.**
 
-   * `get` reads the file, or the requested byte range of it, and fails if the file holds
+   * `get` reads the file, or the requested byte range of it. It fails if the file holds
      fewer bytes than the range requires. A missing file is NotFound.
    * `head` stats the file for its size and modification time and reads the checksum from
-     the sidecar. If the sidecar is missing, because a writer crashed between linking the
-     body and linking the sidecar, `head` computes the checksum from the body and writes
-     the sidecar itself.
-   * `list` walks the directory tree under the prefix, skips temporary files (names
-     beginning `.tmp-`) and `.crc` sidecars, reports each file's modification time, sorts
-     the full keys by UTF-8 bytes, and then applies `start_after`, `delimiter`, and
-     `limit`, computing `next_start_after` by the same rule. A directory with no objects
-     beneath it produces no entry and no prefix, matching S3.
-   * `delete` unlinks the file, then its sidecar, and ignores either being missing. Empty
-     directories left behind are harmless, because listing ignores them.
+     the sidecar. The sidecar is missing when a writer crashed after it linked the body
+     and before it linked the sidecar. In that case, `head` computes the checksum from the
+     body and writes the sidecar itself.
+   * `list` does these steps in order. It walks the directory tree under the prefix. It
+     skips temporary files (names that begin with `.tmp-`) and `.crc` sidecars. It reports
+     the modification time of each file. It sorts the full keys by UTF-8 bytes. Then it
+     applies `start_after`, `delimiter`, and `limit`, and computes `next_start_after` by
+     the same rule. A directory with no objects below it gives no entry and no prefix, as
+     in S3.
+   * `delete` unlinks the file, then its sidecar, and ignores a missing file or sidecar.
+     Empty directories that stay are harmless, because a listing ignores them.
 
-**Cleanup.** A crash can leave a temporary file behind, or a sidecar whose body was
-deleted before the sidecar was. [Garbage collection](garbage-collection.md) deletes
-temporary files more than an hour old, and sidecars more than an hour old whose body is
-missing, and counts them in its record's `tempFiles`.
+**Cleanup.** A crash can leave a temporary file, or a sidecar whose body was deleted
+before the sidecar was deleted. [Garbage collection](garbage-collection.md) deletes
+temporary files that are more than an hour old, and sidecars that are more than an hour
+old and whose body is missing. It counts them in the `tempFiles` of its record.
 
 **Requirements.**
 
    * The adapter requires a local POSIX file system with hard links, exclusive `link(2)`,
      and directory `fsync`. Windows file systems are not supported.
-   * Network file systems, and container bind mounts of host directories (such as Docker
-     Desktop's on macOS), do not reliably provide an atomic, exclusive `link`. Do not use
-     them. A container should keep its store on a volume inside the container.
+   * Network file systems, and container bind mounts of host directories (such as those of
+     Docker Desktop on macOS), do not reliably give an atomic, exclusive `link`. Do not
+     use them. A container should keep its store on a volume inside the container.
    * Every process that shares a store must run on the same machine and see the same file
      system.
    * macOS file systems are case-insensitive by default, so two keys that differ only in
-     case would name the same file. Quarry prevents that by construction: field names,
-     which appear in keys, must be unique regardless of case ([schema](schema.md)), and
-     index identifiers are lowercase. KSUIDs mix upper and lower case, but two distinct
-     KSUIDs that differ only in case are vanishingly unlikely, and if it ever happened the
-     second create would report `exists` and fail safely; it could never overwrite.
+     case would name the same file. The design of Quarry prevents that: field names, which
+     appear in keys, must be unique regardless of case ([schema](schema.md)), and index
+     identifiers are lowercase. KSUIDs mix upper and lower case, but two distinct KSUIDs
+     that differ only in case are extremely unlikely. If that occurred, the second create
+     would report `exists` and fail safely. It could never overwrite.

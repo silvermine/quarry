@@ -107,18 +107,20 @@ program learns that an index has a new name.
    * `vectors`: the small objects that every search reads, and the vector objects. This is
      enough to make each search with a vector read from local disk, and it is a small part
      of an index.
-   * `all` (the default): every object that a search can read. Then a search of the
-     index reads nothing from storage, also when its words are new to the instance. Use
-     it only when the replica has room for the whole of each warm index.
-   * `none`: nothing. `warm` with it makes an index warm no more and removes its copies.
-     Use it for an index that another replaced.
+   * `all` (the default): every object that a search can read. A search of the index
+     then reads nothing from storage, even when the instance did not read its words
+     before. Use this value only when the replica has room for all of each warm index.
+   * `none`: no objects. A call to `warm` with this value stops the copies for an index
+     and removes the copies that the replica has. Use this value for an index that a
+     different index replaced.
 
-`warm` can give each index its own value, so a function can copy the whole of its
-busiest indexes and only the vectors of the others.
+Each call to `warm` gives a value for its indexes. Thus a function can copy all objects
+of its busiest indexes and only the vector objects of its other indexes.
 
 A warm index stays warm. Each new epoch of an index has new objects, and a merge replaces
 all of them. When a search reads a new epoch of a warm index, the binding copies the
-objects of that epoch and removes the copies of the objects that the epoch no longer has.
+objects of that epoch. It also removes the copies of the objects that the epoch does not
+have.
 
 ## Many indexes in one function
 

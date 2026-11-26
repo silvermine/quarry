@@ -1,30 +1,31 @@
 # Manifest
 
-The manifest is an index's table of contents for one version of the index. It lists every
-segment and object that version uses, and carries everything a query needs before it can
-read a single block: the schema, ranking statistics, each segment's impact scale, block
-key ranges, vector partition counts, tombstones, and object checksums. A complete set of
-immutable blocks plus the manifest that lists them is an epoch.
+The manifest is the table of contents for one version of an index. It lists every segment
+and object that the version uses. It also holds everything that a query needs before it
+can read a block: the schema, ranking statistics, each segment's impact scale, block key
+ranges, vector partition counts, tombstones, and object checksums. An epoch is a complete
+set of immutable blocks plus the manifest that lists them.
 
-Manifests are stored as the entries of the index's commit log: epoch *N*'s manifest is the
-log entry `indexes/{indexId}/log/{epoch}.json`, written once with create-if-absent and
-never changed. The newest entry is the live epoch; there is no separate head pointer.
-Because a manifest never changes, a reader that has cached one can use it for as long as
-its log entry exists, and because a query pins one manifest for its whole run, it never
-mixes two versions of the index.
+Manifests are stored as the entries of the index's commit log. Epoch *N*'s manifest is the
+log entry `indexes/{indexId}/log/{epoch}.json`, written one time with create-if-absent and
+never changed. The newest entry is the live epoch. There is no separate head pointer. A
+manifest never changes, so a reader that has a manifest in its cache can use it while its
+log entry exists. A query pins one manifest for its whole run, so it never mixes two
+versions of the index.
 
-This page specifies the manifest's format and the rules for its contents, and the format
-of the builder's [state object](#the-state-object), which the manifest names. The
-protocols around them (how builders claim and commit an epoch, the settings table and its
-ranges, the commit-record watermark, the builder loop, the version rule, rollback, and how
-readers find the newest epoch) are specified in [the builder](../builder.md) and
-[the reader protocol](../query.md#reader-protocol). Garbage collection of old entries is
-in [garbage collection](../garbage-collection.md).
+This page specifies the manifest's format and the rules for its contents. It also
+specifies the format of the builder's [state object](#the-state-object), which the
+manifest names. [The builder](../builder.md) and
+[the reader protocol](../query.md#reader-protocol) specify the protocols around them: how
+builders claim and commit an epoch, the settings table and its ranges, the commit-record
+watermark, the builder loop, the version rule, rollback, and how readers find the newest
+epoch. [Garbage collection](../garbage-collection.md) specifies the garbage collection of
+old entries.
 
 ## Annotated example
 
-Paths inside a segment entry are relative to `indexes/{indexId}/segments/{segmentId}/`;
-every other path is relative to `indexes/{indexId}/` (see [storage](../storage.md) for the
+Paths inside a segment entry are relative to `indexes/{indexId}/segments/{segmentId}/`.
+Every other path is relative to `indexes/{indexId}/` (see [storage](../storage.md) for the
 object layout). This example shows an epoch with one base segment and one delta segment,
 for a hypothetical index of news articles.
 
@@ -123,8 +124,8 @@ for a hypothetical index of news articles.
 ```
 
 The example abbreviates lists and the segments' tables, and shows the delta segment with
-only its required keys; a real manifest lists every object. Its top-level `objects` table
-is complete: one entry for each of the epoch's
+only its required keys. A real manifest lists every object. The top-level `objects` table
+of the example is complete: it has one entry for each of the epoch's
 [objects outside segments](#objects-outside-segments).
 
 ## Keys
@@ -138,21 +139,21 @@ is complete: one entry for each of the epoch's
 | `epoch` | This epoch's number; equal to the log entry's number |
 | `parentEpoch` | The epoch this one was built on, normally `epoch` − 1; `null` for epoch 1 |
 | `kind` | How this epoch was produced; see [epoch kinds](#epoch-kinds) |
-| `createdAt` | The committing builder's clock when it wrote the manifest, as an ISO 8601 UTC timestamp to whole seconds (`YYYY-MM-DDThh:mm:ssZ`). It sets the age that [recency](../ranking.md) measures; no safety rule uses it, since every age the protocols use is measured against storage timestamps |
+| `createdAt` | The committing builder's clock when it wrote the manifest, as an ISO 8601 UTC timestamp to whole seconds (`YYYY-MM-DDThh:mm:ssZ`). It sets the age that [recency](../ranking.md) measures. No safety rule uses it, because every age that the protocols use is measured against storage timestamps |
 | `builder` | The identifier of the builder whose claim committed this epoch (for a rollback, the rolling-back builder) |
 | `schema` | The full index [schema](../schema.md) |
-| `schemaHash` | `sha256:` followed by the lowercase hexadecimal SHA-256 digest of the schema's canonical JSON, in the JSON Canonicalization Scheme of [RFC 8785][rfc8785]; a transaction's commit record carries the same value |
-| `settings` | Index settings that differ from their defaults; the settings, defaults, and ranges are in [the builder](../builder.md#settings) |
-| `termKeySalt` | The salt for [term keys](README.md#term-keys). A rebuild sets it to the smallest salt under which its base has no collision; deltas and merges carry it unchanged ([the builder](../builder.md#the-builder-loop), step 5) |
+| `schemaHash` | `sha256:` followed by the lowercase hexadecimal SHA-256 digest of the schema's canonical JSON, in the JSON Canonicalization Scheme of [RFC 8785][rfc8785]. A transaction's commit record carries the same value |
+| `settings` | Index settings that differ from their defaults. The settings, defaults, and ranges are in [the builder](../builder.md#settings) |
+| `termKeySalt` | The salt for [term keys](README.md#term-keys). A rebuild sets it to the smallest salt under which its base has no collision. Deltas and merges carry it unchanged ([the builder](../builder.md#the-builder-loop), step 5) |
 | `state` | The key of this epoch's [state object](#the-state-object) |
-| `analysis` | Opaque analysis fingerprints supplied by producers, keyed by field variant; set only by a rebuild |
+| `analysis` | Opaque analysis fingerprints that producers supply, keyed by field variant. Only a rebuild sets it |
 | `stats` | Index-wide ranking statistics, recomputed on every commit |
-| `synonyms` | The content hash of the [synonym set](../synonyms.md) queries use, absent when there is none; its object, `synonyms/{hex}.json`, is listed in `objects` |
+| `synonyms` | The content hash of the [synonym set](../synonyms.md) that queries use. Absent when there is none. Its object, `synonyms/{hex}.json`, is listed in `objects` |
 | `deletes` | The [delete versions](document-store.md#delete-versions-bsdv) file for this epoch, which remembers recent ID deletes and filter deletes |
 | `segments` | Segment entries in ascending `ordBase` order |
 | `tombstones` | Tombstone files, keyed by segment identifier |
 | `objects` | Length (`bytes`) and checksum (`crc64nvme`) of each of the epoch's [objects outside segments](#objects-outside-segments), keyed by its path, and of nothing else |
-| `sharedDictionary` | The epoch's [shared dictionary](lexical.md#shared-dictionary-bssd): `index` and `blocks`, the keys of its two objects (listed in `objects`), which lie in one `shared/{ksuid}/` folder named by a fresh KSUID, and `segments`, the IDs of the segments it covers, which number its entries. A rebuild or merge writes one for its segments; any other epoch keeps its parent's. Absent when the epoch has no segments |
+| `sharedDictionary` | The epoch's [shared dictionary](lexical.md#shared-dictionary-bssd). `index` and `blocks` are the keys of its two objects (listed in `objects`). The two objects are in one `shared/{ksuid}/` folder named by a fresh KSUID. `segments` is the IDs of the segments that it covers, which number its entries. A rebuild or merge writes one for its segments. Any other epoch keeps its parent's. Absent when the epoch has no segments |
 
 ### `stats`
 
@@ -173,34 +174,37 @@ is complete: one entry for each of the epoch's
 | `childCount` | Children in the segment, tombstoned or not |
 | `impactScale` | The segment's impact quantization scale ([impacts](lexical.md#impacts)) |
 | `fieldStats` | Per field variant: `tokens` (total tokens across the segment's units) and `units` (units in which the variant is non-empty) |
-| `pairWords` | The common words each [pair variant](../ranking.md#pair-terms) was built with, keyed by field variant, each list sorted. A base segment derives its own; a delta records its base's. Queries form a segment's pair tokens from its own list |
+| `pairWords` | The common words each [pair variant](../ranking.md#pair-terms) was built with, keyed by field variant, each list sorted. A base segment derives its own list. A delta records the list of its base. Queries form a segment's pair tokens from its own list |
 | `words` | The segment's [word list](word-list.md), present only when the schema has `wordList` |
-| `meta` | The [segment metadata](README.md#segment-metadata) bundle, which holds the objects the builder bundles; the keys below still name those objects by their own keys, and a reader resolves them from the bundle |
+| `meta` | The [segment metadata](README.md#segment-metadata) bundle, which holds the objects that the builder bundles. The keys below still name those objects by their own keys, and a reader resolves them from the bundle |
 | `children` | The [child map](README.md#the-child-map-bscm) |
 | `idmap` | The [document ID map](document-store.md#document-id-map-bsim) |
 | `dict` | The [dictionary](lexical.md#dictionary-index-bsdx): `index` (the dictionary index object, bundled in a delta segment and its own object in a base segment), `blocks` (the object holding every block), and `terms` (the number of entries across all blocks) |
-| `postings` | Posting files; a dictionary entry's posting file index is an index into this list |
-| `positions` | Position files; a dictionary entry's position file index is an index into this list |
+| `postings` | Posting files. A dictionary entry's posting file index is an index into this list |
+| `positions` | Position files. A dictionary entry's position file index is an index into this list |
 | `fast` | [Fast-value columns](fast-values.md), keyed by field |
 | `vectors` | Per vector field: `rows`, `dims`, `i8Dims`, `partitions`, and the `binary`, `i8`, `rowmap`, and `partitionDir` objects ([vectors](vectors.md)) |
 | `docstore` | The [document store](document-store.md#row-groups): `rowsPerGroup`; `groups`, the number of row groups; `rows`, the object holding every group; and `offsets`, the [row group offsets](document-store.md#row-group-offsets-bsro) giving each group's byte range in `rows`. Each group's ordinal range follows from its number |
 | `audiences` | The [permission](permissions.md) `index`, `groups`, and `strings` objects, and `entries`, the [entry map](permissions.md#access-entries), when the index has access entries |
-| `source` | The [source rows](document-store.md#source-rows) in ordinal order: `rowGroups`, each with `key`, `fromOrd`, and `toOrd`; on the durable tier only |
+| `source` | The [source rows](document-store.md#source-rows) in ordinal order: `rowGroups`, each with `key`, `fromOrd`, and `toOrd`. They are on the durable tier only |
 | `objects` | Length (`bytes`) and checksum (`crc64nvme`) of every object in the segment, keyed by its path. Bundled keys are sections of `meta.bin`, not objects, so the table lists `meta.bin` in their place |
 
 ### Tombstone entries
 
-Each entry in `tombstones` is keyed by a segment identifier and holds `key` (the
-[tombstone file](tombstones.md)), `count` (the number of tombstoned documents in that
-segment), and `childCount` (the number of children those documents have). A segment
-without an entry has no tombstones.
+The key of each entry in `tombstones` is a segment identifier. Each entry holds:
+
+   * `key`: the [tombstone file](tombstones.md).
+   * `count`: the number of tombstoned documents in that segment.
+   * `childCount`: the number of children that those documents have.
+
+A segment without an entry has no tombstones.
 
 ### Objects outside segments
 
-An epoch references objects of two kinds: the files of its segments, each listed in its
-segment entry's `objects` table, and the objects below, which belong to no segment. This
-table is the one list of the second kind. An epoch has each object the manifest key in
-its row names, and no others:
+An epoch references objects of two kinds. The first kind is the files of its segments,
+each listed in its segment entry's `objects` table. The second kind is the objects below,
+which belong to no segment. This table is the one list of the second kind. An epoch has
+each object that the manifest key in its row names, and no others:
 
 | Object | Key | Named by | Serving tier |
 | --- | --- | --- | --- |
@@ -211,18 +215,18 @@ its row names, and no others:
 | Shared dictionary blocks | `shared/{ksuid}/dict-blocks.bin` | `sharedDictionary.blocks` | Yes |
 | Synonym set | `synonyms/{hex}.json` | `synonyms` | Yes |
 
-This list, together with the segments' tables, is what every protocol means by the
-epoch's objects:
+This list, together with the segments' tables, is what every protocol means by the epoch's
+objects:
 
    * The top-level `objects` table records the length and checksum of every object in the
      list, and readers verify against it ([integrity](README.md#integrity)).
-   * The builder writes the list's new objects to the durable tier, and copies those
-     marked for the serving tier there, with the segments' objects
+   * The builder writes the list's new objects to the durable tier. It copies those marked
+     for the serving tier to the serving tier, with the segments' objects
      ([the builder loop](../builder.md#the-builder-loop), step 7). The serving-tier
-     objects are the ones queries read; only builders and garbage collection read the
-     others.
+     objects are the objects that queries read. Only builders and garbage collection read
+     the others.
    * Garbage collection treats exactly these objects, with every segment's files, as what
-     an epoch references, and a gc marker records the same set
+     an epoch references. A gc marker records the same set
      ([garbage collection](../garbage-collection.md#step-2-log-entries)).
 
 ## Manifest rules
@@ -231,27 +235,27 @@ epoch's objects:
      `deletes`, and `tombstones`.
    * A segment entry requires `id`, `kind`, `ordBase`, `docCount`, `childCount`,
      `impactScale`, `idmap`, and `objects`. Every other segment key names a structure, and
-     a segment entry that omits one has none of it: a segment with no child-unit fields
-     omits `children`, one with no vector fields omits `vectors`, one with no text
-     postings omits `postings` and `positions`, and so on. The builder writes
-     `meta`, `dict`, and `docstore` for every segment; a segment with no terms has a
-     `dict` of 0 `terms`. A reader reads every key of a segment entry without `meta` as an
-     object of its own.
+     a segment entry that omits a key has none of that structure. For example, a segment
+     with no child-unit fields omits `children`, a segment with no vector fields omits
+     `vectors`, and a segment with no text postings omits `postings` and `positions`. The
+     builder writes `meta`, `dict`, and `docstore` for every segment. A segment with no
+     terms has a `dict` of 0 `terms`. If a segment entry has no `meta`, a reader reads
+     every key of that entry as an object of its own.
    * An omitted map or list means empty.
    * An epoch normally has one segment of kind `base`, listed first. A rebuild or merge
-     lists several base segments when it split a base whose vector matrix would exceed
-     4 GB ([the builder](../builder.md#the-builder-loop), step 5), or when a rebuild
-     exceeded the builder's memory bound
-     ([bounded memory](../builder.md#bounded-memory)); they come first, before any delta.
+     lists several base segments when it split a base whose vector matrix would exceed 4
+     GB ([the builder](../builder.md#the-builder-loop), step 5), or when a rebuild
+     exceeded the builder's memory bound ([bounded memory](../builder.md#bounded-memory)).
+     The base segments come first, before any delta.
    * The top-level `objects` table covers exactly the epoch's
      [objects outside segments](#objects-outside-segments). Each segment's `objects` table
      covers that segment's files. Together they record the length and checksum of every
      object the epoch references ([integrity](README.md#integrity)).
-   * Whenever a reader reads a binary file's header, it checks the header against the
-     manifest: the magic must be the code for the structure the manifest names, the format
-     version must be one the reader supports, and the record count must equal the count
-     the manifest implies for that file (for example, a segment's `docCount` for its
-     document ID map, or a vector field's `rows` for its matrices;
+   * When a reader reads a binary file's header, it always checks the header against the
+     manifest. The magic must be the code for the structure that the manifest names. The
+     format version must be one that the reader supports. The record count must equal the
+     count that the manifest implies for that file (for example, a segment's `docCount`
+     for its document ID map, or a vector field's `rows` for its matrices;
      [file header](README.md#file-header) gives each file type's count). A mismatch is
      corruption.
    * Index-wide ordinals are unique: each segment's `ordBase` is the sum of the `docCount`
@@ -275,8 +279,8 @@ approximation affects only the impacts of later deltas (see the
 
 ## Epoch kinds
 
-`kind` says how an epoch was produced. Every kind commits the same way, as the next log
-entry; they differ in what changes between the parent and the new epoch.
+`kind` tells how an epoch was produced. Every kind commits the same way, as the next log
+entry. The kinds differ in what changes between the parent and the new epoch.
 
 | Kind | Produced by | Segments and tombstones |
 | --- | --- | --- |
@@ -286,21 +290,22 @@ entry; they differ in what changes between the parent and the new epoch.
 | `rollback` | Restoring an earlier epoch *M* | A copy of *M*'s manifest with `epoch`, `parentEpoch`, `kind`, `builder`, `createdAt`, and `state` replaced. The new state object copies *M*'s, with `rebuildFloor` raised so a rolled-back rebuild is never re-applied |
 | `advance` | Transactions that changed nothing, or a rejected replace | The parent's segments and tombstones, unchanged. A new state object moves the watermark past transactions that were all stale, rejected, deletes of unknown documents, or settings-only, and a new delete-versions file is written if the batch recorded any deletes. A rejected replace is recorded in `recent` like any other rejected transaction |
 
-The builder's choice between these kinds, the merge triggers, and the exact rollback rules
-are in [the builder](../builder.md).
+[The builder](../builder.md) specifies how the builder chooses between these kinds, the
+merge triggers, and the exact rollback rules.
 
 ## The state object
 
 The state object holds the builder's bookkeeping about commit records: the watermark, the
-commit records already handled near it, and the replace the epoch's base descends from.
-It is the object `indexes/{indexId}/state/{ksuid}.json`, named by a fresh KSUID, written
-once with create-if-absent, and named by the manifest's `state` key. Only builders and
-garbage collection read it; query workers never do, and it lives on the durable tier only.
+commit records already handled near the watermark, and the replace that the epoch's base
+descends from. It is the object `indexes/{indexId}/state/{ksuid}.json`. It is named by a
+fresh KSUID, written one time with create-if-absent, and named by the manifest's `state`
+key. Only builders and garbage collection read it. Query workers never read it, and it is
+on the durable tier only.
 
-It is separate from the manifest because `recent` names every commit record handled in
-the window behind the watermark, which on a busy index can be thousands of names, and
-every query worker reads every manifest. Keeping the list out of the manifest keeps the
-manifest's size independent of write traffic.
+The state object is separate from the manifest for one reason. `recent` names every commit
+record handled in the window behind the watermark, which on a busy index can be thousands
+of names, and every query worker reads every manifest. With the list outside the manifest,
+the manifest's size does not depend on write traffic.
 
 ```jsonc
 {
@@ -323,12 +328,12 @@ manifest's size independent of write traffic.
 | `settingsThrough` | The last commit record whose settings were applied. A transaction's settings apply only when its commit record's name sorts after this |
 | `dropped` | **Planned, not built:** this field. The state object has no `dropped` today; a [build record](../observability.md#build-records)'s `droppedSurvivors` lists these IDs. As designed, only in a `rebuild` epoch's state object, and only when the replace changed the schema and some survivors did not validate against it: their document IDs, in ascending UTF-8 byte order. Optional, empty when omitted; never carried to a later state object ([the builder loop](../builder.md#the-builder-loop), step 5) |
 
-Every kind of epoch except a merge writes a new state object; a merge names its parent's.
-The window predicate, and so which commit records `recent` and `futureDated` keep, is
-specified once in [the window](../builder.md#the-window); the other rules are in
-[the builder](../builder.md#the-watermark) and
+Every kind of epoch except a merge writes a new state object. A merge names the state
+object of its parent. The window predicate, and thus which commit records `recent` and
+`futureDated` keep, is specified in one place, [the window](../builder.md#the-window). The
+other rules are in [the builder](../builder.md#the-watermark) and
 [settings order](../builder.md#settings-order). Garbage collection removes a state object
-once no remaining epoch names it, as it does delete-versions files
+when no remaining epoch names it, as it does for delete-versions files
 ([data objects](../garbage-collection.md#step-3-data-objects)).
 
 [rfc8785]: https://www.rfc-editor.org/rfc/rfc8785
