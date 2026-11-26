@@ -3,9 +3,8 @@
 A serverless hybrid search engine that keeps its index as immutable blocks in object
 storage.
 
-**Quarry is alpha software.** The file formats, the API, and the settings can change
-without notice, and there is no release yet. Do not use it for data that you cannot build
-again.
+**Quarry is alpha software.** The file formats, the API, and the settings can change in
+each release, without notice. Do not use it for data that you cannot build again.
 
 ## What Quarry is
 
@@ -40,6 +39,13 @@ in.
 The documentation specifies the engine, and the Rust workspace in `crates/` implements it.
 What the documents specify but the code does not do yet is marked **Planned, not built:**
 and listed in the [overview](docs/overview.md#planned-not-built).
+
+## Install
+
+```bash
+cargo add silvermine-quarry      # Rust
+npm install @silvermine/quarry   # Node.js
+```
 
 ## Developing
 

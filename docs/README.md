@@ -45,6 +45,12 @@ them all.
 | [Observability](observability.md) | Build and collection records, and the planned query records and metrics sinks |
 | [Testing](testing.md) | The test helpers, what the suite covers, golden tests, and the planned read-budget and other tests |
 
+### Maintaining Quarry
+
+| Document | What it covers |
+| --- | --- |
+| [Releasing](releasing.md) | The two packages of a release, the accounts that a release needs, and the steps to publish a version |
+
 ### File formats
 
 | Document | What it covers |
