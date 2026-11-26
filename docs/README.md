@@ -24,6 +24,7 @@ Some of what these documents specify is not built yet. Each such passage is mark
 | [Overview](overview.md) | What Quarry is, the problem it solves, how the pieces fit, and the read and write paths end to end |
 | [Principles](principles.md) | The project principles, the reasoning behind each, and what each one rules out |
 | [Architecture](architecture.md) | Components, the two storage tiers, the in-process caches, the block model, and the crate layout |
+| [Security model](security.md) | What Quarry enforces, what the program that calls Quarry must do, and what access to storage means |
 | [Glossary](glossary.md) | Every term used across the documents, alphabetized |
 
 ### Operating Quarry
