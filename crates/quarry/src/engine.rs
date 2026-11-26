@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::future::join_all;
 use indexmap::IndexMap;
 
 use crate::build::builder::{BuildRecord, Builder, BuilderHost, BuilderOptions};
@@ -231,6 +232,30 @@ impl Engine {
       });
 
       Ok(shared.chain(segments).collect())
+   }
+
+   /// The objects to copy to a local replica for the indexes a host expects to be busy,
+   /// most wanted index first, in the order to copy them
+   /// (docs/query.md#warming-a-new-worker): every index's small objects first, since every
+   /// query reads them; then whole indexes, so the copies that run out of room are the
+   /// least wanted index's. `roles` limits the copies to objects of those roles; every
+   /// role when `None`. An index that cannot be listed is left out and reported.
+   pub async fn list_warm_objects(&self, indexes: &[String], roles: Option<&[ObjectRole]>) -> (Vec<(String, Option<u64>)>, Vec<String>) {
+      let listings = join_all(indexes.iter().map(|index| self.list_query_objects(index))).await;
+      let mut objects = Vec::new();
+      let mut failures = Vec::new();
+
+      for (rank, (index, listing)) in indexes.iter().zip(listings).enumerate() {
+         match listing {
+            Ok(listed) => objects.extend(listed.into_iter().map(|object| (rank, object))),
+            Err(err) => failures.push(format!("cannot warm {index}: {err}")),
+         }
+      }
+
+      objects.retain(|(_, object)| roles.is_none_or(|roles| roles.contains(&object.role)));
+      objects.sort_by_key(|(rank, object)| (object.role != ObjectRole::Small, *rank, object.role));
+
+      (objects.into_iter().map(|(_, object)| (object.key, object.bytes)).collect(), failures)
    }
 
    /// Fetch documents by ID (docs/query.md#get-by-id): the stored fields and version of

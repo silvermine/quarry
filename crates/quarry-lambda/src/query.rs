@@ -13,11 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use futures::stream::{self, StreamExt};
 use lambda_runtime::Diagnostic;
 use quarry::cache::index_heat::IndexHeat;
 use quarry::engine::{Engine, EngineOptions};
-use quarry::manifest::segment_entry::ObjectRole;
 use quarry::query::request::{Claim, SearchRequest};
 use quarry::storage::blob_store::BlobStore;
 use quarry::storage::disk_cache::{DiskCache, DiskCacheOptions, DEFAULT_MAX_OBJECT_BYTES};
@@ -69,9 +67,6 @@ struct Tiers {
 /// Where the query host keeps whole copies of vector matrices: ephemeral storage, which
 /// lasts as long as the execution environment.
 const REPLICA_DIRECTORY: &str = "/tmp/quarry-replica";
-
-/// Warm indexes listed at once as an environment starts.
-const WARM_LISTINGS: usize = 8;
 
 /// Where the query host keeps small reads, also on ephemeral storage.
 const DISK_CACHE_DIRECTORY: &str = "/tmp/quarry-disk-cache";
@@ -173,33 +168,13 @@ impl QueryHost {
 
       seeding.store(true, Ordering::SeqCst);
       tokio::spawn(async move {
-         let listings: Vec<_> = stream::iter(indexes.into_iter().enumerate())
-            .map(|(rank, index)| {
-               let engine = engine.clone();
+         let (objects, failures) = engine.list_warm_objects(&indexes, None).await;
 
-               async move {
-                  let listing = engine.list_query_objects(&index).await;
-
-                  (rank, index, listing)
-               }
-            })
-            .buffered(WARM_LISTINGS)
-            .collect()
-            .await;
-         let mut objects = Vec::new();
-
-         for (rank, index, listing) in listings {
-            match listing {
-               Ok(listed) => objects.extend(listed.into_iter().map(|object| (rank, object))),
-               Err(err) => eprintln!("cannot warm {index}: {err}"),
-            }
+         for failure in failures {
+            eprintln!("{failure}");
          }
 
-         // Every warm index's small objects first, since every query reads them; then whole
-         // indexes, most searched first, so the copies that run out of room are the least
-         // searched index's.
-         objects.sort_by_key(|(rank, object)| (object.role != ObjectRole::Small, *rank, object.role));
-         replica.seed(objects.into_iter().map(|(_, object)| (object.key, object.bytes)));
+         replica.seed(objects);
          seeding.store(false, Ordering::SeqCst);
       });
    }

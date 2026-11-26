@@ -69,10 +69,30 @@ const response = await quarry.search({ index: 'articles', tokens: { exact: [ 'ha
      function host with a time limit uses the build host in `lambda/bootstrap` for
      rebuilds and merges.
 
+## The local replica
+
+Vector reads are never cached in memory, so a host with local disk gives `open` a
+`replicaDirectory` and a `replicaMb`, and the binding keeps a
+[local replica](../../docs/query.md#the-local-replica) of the vector objects it reads.
+`warm` copies every object of an index before its first query, and `replicaStats` tells
+what the replica holds.
+
 ## Not included
 
-The binding does not have the Lambda query host's
-[local replica](../../docs/query.md#the-local-replica), its
-[warm indexes](../../docs/query.md#warming-a-new-worker), or its work after each response.
-It also does not count queries for each index. A host that needs these uses the query host
-in `lambda/bootstrap`.
+Quarry has a second way to run searches on AWS Lambda: the function whose executable is in
+`lambda/bootstrap`, started with `QUARRY_HOST=query`
+([run modes](../../docs/run-modes.md)). That function does three things for its local
+replica that the binding does not do. A program that uses the binding on Lambda does them
+itself, or lives without them:
+
+   * **Copies after each response.** Lambda stops a function between requests, so the
+     copies to the replica run only while a request runs. The function keeps each request
+     open for a few seconds after it sends the response, so that copies go on
+     ([warming a new worker](../../docs/query.md#warming-a-new-worker)). With the binding,
+     a replica fills more slowly on Lambda.
+   * **A list of indexes to copy at start.** The function reads the list from its
+     configuration. With the binding, the program calls `warm` for each index.
+   * **Query counts for each index.** The function counts the queries of each index, and
+     copies only the indexes that are busy. The binding copies the vector objects of each
+     index that a query with a vector reads, and removes the copies that were read least
+     recently when the replica is full.

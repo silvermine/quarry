@@ -5,7 +5,8 @@ const assert = require('node:assert/strict'),
       os = require('node:os'),
       path = require('node:path'),
       { after, before, test } = require('node:test'),
-      { open } = require('..');
+      { setTimeout: delay } = require('node:timers/promises'),
+      { open, startAfterResponse, wrapHandler } = require('..');
 
 const INDEX = 'articles',
       KSUID = /^[0-9A-Za-z]{27}$/;
@@ -152,4 +153,47 @@ test('commits changes to the index, and maintains it', async () => {
 
    assert.equal(collection.indexId, INDEX);
    assert.equal(collection.mode, 'local');
+});
+
+test('copies the objects of an index to a local replica, at open and on request', async () => {
+   const replicaDirectory = await mkdtemp(path.join(os.tmpdir(), 'quarry-node-replica-'));
+
+   try {
+      const warmed = await open({ dataDirectory, replicaDirectory, replicaMb: 64, warmIndexes: [ INDEX ], warmObjects: 'vectors', hotIndexes: 4 }),
+            all = await warmed.warm([ INDEX ], { objects: 'all' }),
+            small = await warmed.warm([ INDEX ]),
+            stats = await warmed.stats();
+
+      assert.ok(all.objects > 0);
+      assert.ok(small.objects > 0 && small.objects < all.objects);
+      assert.equal((await warmed.warm([ 'no-such-index' ])).objects, 0);
+      assert.equal(typeof stats.replica.readyObjects, 'number');
+      assert.equal(stats.isAfterResponseStarted, false);
+
+      // A new engine reads the newest epoch, which one that is open can lag behind.
+      const plain = await open({ dataDirectory });
+
+      assert.deepEqual(await listHitIds(warmed, 'harbor'), await listHitIds(plain, 'harbor'));
+      assert.equal((await quarry.stats()).replica, null);
+      await assert.rejects(open({ dataDirectory, replicaDirectory }), hasCode('InvalidArg'));
+      await assert.rejects(warmed.warm([ INDEX ], { objects: 'most' }), hasCode('InvalidArg'));
+
+      // The copies run in the background, and the folder cannot go while they write.
+      for (let tries = 0; tries < 100 && (await warmed.stats()).replica.pendingObjects > 0; tries += 1) {
+         await delay(50);
+      }
+   } finally {
+      await rm(replicaDirectory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+   }
+});
+
+test('does not register for work after a response outside Lambda, and wraps a handler', async () => {
+   const handler = wrapHandler(async (event) => { return { echoed: event }; }),
+         failing = wrapHandler(async () => { throw new Error('no'); });
+
+   assert.equal(startAfterResponse(), false);
+   assert.equal(startAfterResponse({ budgetMs: 100 }), false);
+   assert.throws(() => { startAfterResponse({ budgetMs: 'soon' }); }, hasCode('InvalidArg'));
+   assert.deepEqual(await handler('x'), { echoed: 'x' });
+   await assert.rejects(failing(), /no/);
 });

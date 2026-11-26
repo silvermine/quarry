@@ -1897,6 +1897,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "quarry-after-response"
+version = "0.0.0"
+dependencies = [
+ "http-body-util",
+ "lambda_runtime_api_client",
+ "serde",
+ "serde_json",
+ "silvermine-quarry",
+ "tokio",
+]
+
+[[package]]
 name = "quarry-bench"
 version = "0.0.0"
 dependencies = [
@@ -1937,6 +1949,7 @@ dependencies = [
  "lambda_runtime",
  "lambda_runtime_api_client",
  "libc",
+ "quarry-after-response",
  "rustls 0.23.46",
  "serde",
  "serde_json",
@@ -1954,6 +1967,7 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
+ "quarry-after-response",
  "rustls 0.23.46",
  "serde",
  "serde_json",

@@ -5,12 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aws_sdk_s3::config::ResponseChecksumValidation;
+use quarry::cache::index_heat::IndexHeat;
 use quarry::engine::{Engine, EngineOptions, GcOptions};
+use quarry::manifest::segment_entry::ObjectRole;
 use quarry::producer::producer::Producer;
 use quarry::storage::blob_store::BlobStore;
 use quarry::storage::disk_cache::{DiskCache, DiskCacheOptions, DEFAULT_MAX_OBJECT_BYTES};
 use quarry::storage::express_store::ExpressStore;
 use quarry::storage::fs_blob_store::FsBlobStore;
+use quarry::storage::replica_store::{ReplicaOptions, ReplicaStore};
 use quarry::storage::s3_blob_store::S3BlobStore;
 use serde::Deserialize;
 
@@ -18,6 +21,19 @@ use crate::outcome::{invalid_arg, Failure};
 
 const MIB: u64 = 1024 * 1024;
 const DEFAULT_MAX_SOCKETS: usize = 64;
+const DEFAULT_REPLICA_STREAMS: usize = 4;
+
+/// With `hotIndexes`, the decayed query count an index needs before the replica copies
+/// its objects, as the Lambda query host's `REPLICA_MIN_QUERIES`.
+const DEFAULT_REPLICA_MIN_QUERIES: f64 = 4.0;
+
+/// Bytes per ranged read while copying a matrix, as the Lambda query host uses.
+const REPLICA_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The vector objects to copy, the signatures and row maps that every probe scans first.
+fn list_replica_suffixes() -> Vec<String> {
+   ["/binary.bin", "/rowmap.bin", "/i8.bin"].iter().map(|suffix| suffix.to_string()).collect()
+}
 
 /// `QuarryOptions` in `index.d.ts`.
 #[derive(Deserialize)]
@@ -29,8 +45,37 @@ pub struct Options {
    cache_mb: Option<u64>,
    disk_cache_directory: Option<PathBuf>,
    disk_cache_mb: Option<u64>,
+   replica_directory: Option<PathBuf>,
+   replica_mb: Option<u64>,
+   replica_streams: Option<usize>,
+   replica_min_queries: Option<f64>,
+   hot_indexes: Option<usize>,
+   warm_indexes: Option<Vec<String>>,
+   warm_objects: Option<WarmObjects>,
    max_sockets: Option<usize>,
    compress_parts: Option<bool>,
+}
+
+/// Which objects of a warm index to copy: `WarmObjects` in `index.d.ts`.
+#[derive(Deserialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum WarmObjects {
+   /// Every object a query may read.
+   #[default]
+   All,
+
+   /// The small objects that every query reads, and the vector objects, which are the
+   /// only reads that the memory cache never keeps.
+   Vectors,
+}
+
+impl WarmObjects {
+   pub fn list_roles(self) -> Option<&'static [ObjectRole]> {
+      match self {
+         WarmObjects::All => None,
+         WarmObjects::Vectors => Some(&[ObjectRole::Small, ObjectRole::VectorSignatures, ObjectRole::VectorRows]),
+      }
+   }
 }
 
 struct Tiers {
@@ -45,11 +90,38 @@ struct Tiers {
 pub struct Opened {
    pub engine: Engine,
    pub producer: Producer,
+
+   /// The local replica of the serving tier's vector objects, when the options give one.
+   pub replica: Option<Arc<ReplicaStore>>,
+
+   /// The indexes to copy to the replica as the process starts, and which of their objects.
+   pub warm_indexes: Vec<String>,
+   pub warm_objects: WarmObjects,
    local_roots: Vec<PathBuf>,
    mode: &'static str,
 }
 
 impl Opened {
+   /// Queues copies of the objects of these indexes to the local replica, and pins them
+   /// (docs/query.md#warming-a-new-worker). Returns the count of objects; 0 without a
+   /// replica.
+   pub async fn warm(&self, indexes: &[String], objects: WarmObjects) -> usize {
+      let Some(replica) = self.replica.clone() else {
+         return 0;
+      };
+      let _seeding = crate::after::Seeding::begin();
+      let (listed, failures) = self.engine.list_warm_objects(indexes, objects.list_roles()).await;
+
+      for failure in failures {
+         eprintln!("{failure}");
+      }
+
+      let count = listed.len();
+
+      replica.seed(listed);
+      count
+   }
+
    /// A full collection run's options, serving-tier sweep included.
    pub fn gc_options(&self) -> GcOptions {
       GcOptions { local_roots: self.local_roots.clone(), mode: self.mode.to_string(), ..GcOptions::default() }
@@ -123,14 +195,56 @@ fn with_disk_cache(serving: Arc<dyn BlobStore>, options: &Options) -> Result<Arc
    }
 }
 
+/// A local replica over the serving tier, when the options give one a folder and a size.
+/// Vector reads are never cached in memory, so without it every vector query reads its
+/// matrices from storage (docs/query.md#the-local-replica).
+fn make_replica(
+   serving: Arc<dyn BlobStore>,
+   options: &Options,
+   heat: Option<Arc<IndexHeat>>,
+) -> Result<Option<Arc<ReplicaStore>>, Failure> {
+   match (&options.replica_directory, options.replica_mb) {
+      (None, None) => Ok(None),
+      (Some(directory), Some(mb)) => {
+         let replica_options = ReplicaOptions {
+            directory: directory.clone(),
+            max_bytes: mb.saturating_mul(MIB),
+            chunk_bytes: REPLICA_CHUNK_BYTES,
+            streams: options.replica_streams.unwrap_or(DEFAULT_REPLICA_STREAMS).max(1),
+            suffixes: list_replica_suffixes(),
+            heat,
+            min_queries: options.replica_min_queries.unwrap_or(DEFAULT_REPLICA_MIN_QUERIES),
+         };
+
+         let replica = Arc::new(ReplicaStore::new(serving, replica_options)?);
+
+         crate::after::watch(&replica);
+         Ok(Some(replica))
+      }
+      _ => Err(invalid_arg("replicaDirectory and replicaMb must be given together")),
+   }
+}
+
 pub async fn open(options: Options) -> Result<Opened, Failure> {
    let tiers = open_tiers(&options).await?;
    let serving = with_disk_cache(tiers.serving, &options)?;
+   let heat = options.hot_indexes.map(|count| Arc::new(IndexHeat::new(count)));
+   let replica = make_replica(serving.clone(), &options, heat.clone())?;
+   let serving = replica.clone().map_or(serving, |replica| replica as Arc<dyn BlobStore>);
    let producer = Producer::new(tiers.durable.clone()).with_compressed_parts(options.compress_parts.unwrap_or(false));
    let engine = Engine::new(EngineOptions {
       cache_bytes: options.cache_mb.map(|mb| mb.saturating_mul(MIB)),
+      index_heat: heat,
       ..EngineOptions::new(tiers.durable, serving)
    });
 
-   Ok(Opened { engine, producer, local_roots: tiers.local_roots, mode: tiers.mode })
+   Ok(Opened {
+      engine,
+      producer,
+      replica,
+      warm_indexes: options.warm_indexes.unwrap_or_default(),
+      warm_objects: options.warm_objects.unwrap_or_default(),
+      local_roots: tiers.local_roots,
+      mode: tiers.mode,
+   })
 }

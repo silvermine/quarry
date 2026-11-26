@@ -18,6 +18,7 @@ indexmap = { version = "2", features = [ "serde" ] }
 napi = { version = "2.16.17", default-features = false, features = [ "napi4", "tokio_rt" ] }
 napi-derive = "2.16.13"
 quarry = { path = "../quarry", package = "silvermine-quarry" }
+quarry-after-response = { path = "../quarry-after-response" }
 rustls = { version = "0.23", default-features = false, features = [ "ring", "std", "tls12" ] }
 serde = { version = "1", features = [ "derive" ] }
 serde_json = { version = "1", features = [ "preserve_order", "float_roundtrip" ] }

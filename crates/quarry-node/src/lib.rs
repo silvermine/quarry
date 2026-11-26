@@ -4,6 +4,7 @@
 //! resolves with a [`JsOutcome`]. `index.js` wraps these classes in the API that
 //! `index.d.ts` declares: it writes and parses the JSON, and rejects with Quarry's error.
 
+mod after;
 mod outcome;
 mod stores;
 
@@ -47,6 +48,32 @@ struct GetOptions {
    claims: Option<Vec<Claim>>,
 }
 
+/// `warm`'s options.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WarmOptions {
+   objects: Option<stores::WarmObjects>,
+}
+
+/// Registers the extension that keeps each Lambda invocation open after its response
+/// while copies to a local replica remain, for up to `budget_ms`. It blocks until Lambda
+/// answers, because Lambda takes the registration only while the function starts.
+/// Returns false outside Lambda.
+#[napi]
+pub fn start_after_response(budget_ms: f64) -> Result<bool> {
+   if !budget_ms.is_finite() || budget_ms < 0.0 {
+      return Err(Error::new(Status::InvalidArg, "budgetMs must be a number of milliseconds, 0 or more"));
+   }
+
+   after::start(std::time::Duration::from_millis(budget_ms as u64)).map_err(|message| Error::new(Status::GenericFailure, message))
+}
+
+/// Tells the extension that the handler's response has gone.
+#[napi]
+pub fn record_response() {
+   after::record_response();
+}
+
 fn optional_options<T: serde::de::DeserializeOwned + Default>(text: Option<String>, what: &str) -> std::result::Result<T, Failure> {
    text.map_or_else(|| Ok(T::default()), |text| options_from_json(&text, what))
 }
@@ -80,6 +107,15 @@ impl Quarry {
       let opened = stores::open(options_from_json(&options, "open's options")?).await?;
 
       self.opened.set(opened).map_err(|_| invalid_arg("this Quarry is already open"))?;
+
+      // The copies of the warm indexes start now and go on in the background.
+      let opened = self.opened.clone();
+
+      tokio::spawn(async move {
+         if let Some(opened) = opened.get().filter(|opened| !opened.warm_indexes.is_empty()) {
+            opened.warm(&opened.warm_indexes, opened.warm_objects).await;
+         }
+      });
       Ok(None)
    }
 
@@ -125,6 +161,21 @@ impl Quarry {
       let runtime = tokio::runtime::Handle::current();
 
       tokio::task::spawn_blocking(move || runtime.block_on(run(opened))).await.map_err(QuarryError::other)?
+   }
+
+   async fn try_warm(&self, indexes: Vec<String>, options: Option<String>) -> Settled {
+      let options: WarmOptions = optional_options(options, "warm's options")?;
+      let opened = self.get_opened()?;
+
+      to_json(&json!({ "objects": opened.warm(&indexes, options.objects.unwrap_or(opened.warm_objects)).await }))
+   }
+
+   fn try_stats(&self) -> Settled {
+      let replica = self.get_opened()?.replica.as_ref().map(|replica| replica.get_stats()).map(
+         |stats| json!({ "readyObjects": stats.ready_objects, "readyBytes": stats.ready_bytes, "pendingObjects": stats.pending_objects }),
+      );
+
+      to_json(&json!({ "replica": replica, "isAfterResponseStarted": after::is_started() }))
    }
 
    async fn try_build(&self, index_id: String) -> Settled {
@@ -187,6 +238,16 @@ impl Quarry {
    #[napi]
    pub async fn get(&self, index_id: String, ids: Vec<String>, options: Option<String>) -> Result<JsOutcome> {
       settle(self.try_get(index_id, ids, options).await)
+   }
+
+   #[napi]
+   pub async fn warm(&self, indexes: Vec<String>, options: Option<String>) -> Result<JsOutcome> {
+      settle(self.try_warm(indexes, options).await)
+   }
+
+   #[napi]
+   pub async fn stats(&self) -> Result<JsOutcome> {
+      settle(self.try_stats())
    }
 
    #[napi]

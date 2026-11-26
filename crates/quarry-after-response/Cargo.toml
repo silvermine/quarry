@@ -1,0 +1,17 @@
+[package]
+name = "quarry-after-response"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Time after each response of an AWS Lambda function for background work"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+http-body-util = "0.1"
+lambda_runtime_api_client = "0.11"
+quarry = { path = "../quarry", package = "silvermine-quarry" }
+serde = { version = "1", features = [ "derive" ] }
+serde_json = { version = "1", features = [ "preserve_order", "float_roundtrip" ] }
+tokio = { version = "1", features = [ "macros", "rt", "sync", "time" ] }

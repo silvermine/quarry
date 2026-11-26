@@ -12,7 +12,6 @@
 //! most wanted first), and `WARM_AFTER_MS` (how long after each response background
 //! copies may run), and the build host `TASK_FUNCTION`.
 
-mod after_response;
 mod build;
 mod query;
 mod task;
@@ -22,6 +21,7 @@ use std::time::Instant;
 
 use aws_sdk_s3::config::ResponseChecksumValidation;
 use lambda_runtime::{service_fn, Diagnostic, Error, LambdaEvent};
+use quarry_after_response as after_response;
 use serde_json::Value;
 
 static LOADED_AT: OnceLock<Instant> = OnceLock::new();

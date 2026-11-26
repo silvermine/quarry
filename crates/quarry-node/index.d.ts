@@ -52,11 +52,66 @@ export interface QuarryOptions {
    diskCacheDirectory?: string;
    diskCacheMb?: number;
 
+   /**
+    * Local replica of the serving tier's vector objects: a folder, for example under
+    * `/tmp`, and its size in MiB (the Lambda query host's `REPLICA_MB`). Give both or
+    * neither. Vector reads are never cached in memory, so without a replica every vector
+    * query reads its matrices from storage. `open` empties the folder.
+    */
+   replicaDirectory?: string;
+   replicaMb?: number;
+
+   /** Ranged reads in flight while copying to the replica; 4 when omitted. */
+   replicaStreams?: number;
+
+   /**
+    * For a process that serves many indexes: count the queries of each index, keep only
+    * the objects of this many most queried indexes in the memory cache, and copy an index
+    * to the replica only when it is queried (the Lambda query host's `HOT_INDEXES`).
+    * Without it, the replica copies the vector objects of each index on their first read.
+    */
+   hotIndexes?: number;
+
+   /**
+    * With `hotIndexes`, the query count an index needs before the replica copies its
+    * objects; 4 when omitted.
+    */
+   replicaMinQueries?: number;
+
+   /**
+    * Indexes to copy to the replica as soon as `open` resolves, most wanted first, for the
+    * indexes that the process expects to be busy. `Quarry.warm` copies more later.
+    */
+   warmIndexes?: string[];
+
+   /** Which objects of a warm index to copy; `all` when omitted. */
+   warmObjects?: WarmObjects;
+
    /** Connections to the serving bucket (the Lambda hosts' `MAX_SOCKETS`); 64 when omitted. */
    maxSockets?: number;
 
    /** Compress the parts a transaction writes with gzip, for a slow link to storage. */
    compressParts?: boolean;
+}
+
+/**
+ * `all`: every object a query may read. `vectors`: the small objects that every query
+ * reads and the vector objects, which are the only reads that the memory cache never
+ * keeps.
+ */
+export type WarmObjects = 'all' | 'vectors';
+
+export interface ReplicaStats {
+   readyObjects: number;
+   readyBytes: number;
+   pendingObjects: number;
+}
+
+export interface QuarryStats {
+
+   /** What the local replica holds, or `null` without one. */
+   replica: ReplicaStats | null;
+   isAfterResponseStarted: boolean;
 }
 
 export interface ReplaceOptions {
@@ -93,6 +148,21 @@ export interface QuarantineReport {
 }
 
 /**
+ * On AWS Lambda, keeps each invocation open after its response while copies to a local
+ * replica remain, for up to `budgetMs` (5,000 when omitted), so that a replica fills
+ * between requests (docs/lambda.md). Call it while the module of the handler loads: Lambda
+ * refuses it later. It blocks until Lambda answers. Returns false outside Lambda. The
+ * handler must then record each response, which `wrapHandler` does.
+ */
+export function startAfterResponse(options?: { budgetMs?: number }): boolean;
+
+/** Tells the binding that the handler has its response. `wrapHandler` calls it. */
+export function recordResponse(): void;
+
+/** A handler that records its response when it resolves or rejects. */
+export function wrapHandler<T extends (...args: any[]) => Promise<unknown>>(handler: T): T;
+
+/**
  * Opens the stores and makes the engine and the producer that the returned `Quarry`
  * shares for its lifetime. Call it once per process and keep the result.
  */
@@ -126,6 +196,17 @@ export class Quarry {
 
    /** Reads documents by ID: `{ index, epoch, documents, reads }`. */
    get(indexId: string, ids: string[], options?: GetOptions): Promise<object>;
+
+   /**
+    * Queues copies of the objects of these indexes to the local replica, most wanted
+    * index first, and pins them. The copies run in the background. Resolves with the
+    * count of objects; 0 without a replica. `options.objects` is `warmObjects` of `open`
+    * when omitted.
+    */
+   warm(indexIds: string[], options?: { objects?: WarmObjects }): Promise<{ objects: number }>;
+
+   /** What the local replica holds, and whether `startAfterResponse` registered. */
+   stats(): Promise<QuarryStats>;
 
    /**
     * Runs the builder loop for one index until nothing is due. Resolves with one build

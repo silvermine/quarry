@@ -135,6 +135,14 @@ class Quarry {
       return settle(this.#native.get(indexId, ids, toOptionalJson(options, 'options')));
    }
 
+   async warm(indexIds, options) {
+      return settle(this.#native.warm(indexIds, toOptionalJson(options, 'options')));
+   }
+
+   async stats() {
+      return settle(this.#native.stats());
+   }
+
    async build(indexId) {
       return settle(this.#native.build(indexId));
    }
@@ -152,8 +160,39 @@ async function open(options) {
    return new Quarry(quarry);
 }
 
+// Lambda takes the registration of an extension only while the function starts, and a
+// module that loads cannot wait for a promise, so this call blocks until Lambda answers.
+function startAfterResponse(options) {
+   const budgetMs = options === undefined ? 5000 : options.budgetMs;
+
+   if (typeof budgetMs !== 'number') {
+      throw invalidArg('budgetMs must be a number of milliseconds');
+   }
+
+   return native.startAfterResponse(budgetMs);
+}
+
+function recordResponse() {
+   native.recordResponse();
+}
+
+// The extension waits for each handler call to end before it lets background work go on,
+// so a handler that never records its response holds its invocation open.
+function wrapHandler(handler) {
+   return async function(...args) {
+      try {
+         return await handler.apply(this, args);
+      } finally {
+         recordResponse();
+      }
+   };
+}
+
 module.exports = {
    open,
+   startAfterResponse,
+   recordResponse,
+   wrapHandler,
    Quarry,
    Transaction,
 };
