@@ -32,6 +32,7 @@ Some of what these documents specify is not built yet. Each such passage is mark
 | --- | --- |
 | [Storage](storage.md) | Object layout, the `BlobStore` contract, create with confirmation, and the S3 and file-system adapters |
 | [Run modes](run-modes.md) | Local, local against remote, and remote modes; change sources; hosts; the `quarry` command-line tool; and the Lambda hosts' events, settings, and responses |
+| [Quarry on AWS Lambda](lambda.md) | How a Lambda function searches with the Node.js binding or the query function: the caches and the local replica on temporary storage, work after each response, indexes to copy at start, and many indexes in one function |
 | [Schema](schema.md) | The index schema, field kinds, query defaults, and which settings need a rebuild |
 | [Producers](producers.md) | What producers own, the producer API, transactions and replaces, parts and commit records, and quarantine |
 | [Builder](builder.md) | The commit log, epochs, the settings table, the watermark and its window, claims, the builder loop, the version rule, merging, and rollback |

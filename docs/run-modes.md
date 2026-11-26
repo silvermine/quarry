@@ -340,7 +340,8 @@ The `quarry-node` crate is a host for Node.js programs: the npm package
 JavaScript program the producer API and the `search`, `suggest`, `get`, `build`, and `gc`
 entry points in its own process. The package also contains the Lambda hosts' `bootstrap`
 for Linux x64. The [binding's README](../crates/quarry-node/README.md) describes its
-options, how to build it, and what it does not include.
+options and how to build it, and [Quarry on AWS Lambda](lambda.md) tells how a function
+uses it.
 
 ## The safety allow list
 

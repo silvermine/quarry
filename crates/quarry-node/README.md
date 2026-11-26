@@ -69,30 +69,8 @@ const response = await quarry.search({ index: 'articles', tokens: { exact: [ 'ha
      function host with a time limit uses the build host in `lambda/bootstrap` for
      rebuilds and merges.
 
-## The local replica
+## On AWS Lambda
 
-Vector reads are never cached in memory, so a host with local disk gives `open` a
-`replicaDirectory` and a `replicaMb`, and the binding keeps a
-[local replica](../../docs/query.md#the-local-replica) of the vector objects it reads.
-`warm` copies every object of an index before its first query, and `replicaStats` tells
-what the replica holds.
-
-## Not included
-
-Quarry has a second way to run searches on AWS Lambda: the function whose executable is in
-`lambda/bootstrap`, started with `QUARRY_HOST=query`
-([run modes](../../docs/run-modes.md)). That function does three things for its local
-replica that the binding does not do. A program that uses the binding on Lambda does them
-itself, or lives without them:
-
-   * **Copies after each response.** Lambda stops a function between requests, so the
-     copies to the replica run only while a request runs. The function keeps each request
-     open for a few seconds after it sends the response, so that copies go on
-     ([warming a new worker](../../docs/query.md#warming-a-new-worker)). With the binding,
-     a replica fills more slowly on Lambda.
-   * **A list of indexes to copy at start.** The function reads the list from its
-     configuration. With the binding, the program calls `warm` for each index.
-   * **Query counts for each index.** The function counts the queries of each index, and
-     copies only the indexes that are busy. The binding copies the vector objects of each
-     index that a query with a vector reads, and removes the copies that were read least
-     recently when the replica is full.
+[Quarry on AWS Lambda](../../docs/lambda.md) tells how a function sets up the memory
+cache, the disk cache, and the local replica, how it keeps copies running after each
+response, and which indexes it copies at start.
