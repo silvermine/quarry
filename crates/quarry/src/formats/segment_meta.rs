@@ -74,7 +74,9 @@ where
 pub fn parse_segment_meta(bytes: &Bytes) -> Result<HashMap<String, Bytes>> {
    let header = read_header(bytes, Magic::SegmentMeta)?;
    let mut reader = ByteReader::at(bytes, HEADER_SIZE);
-   let mut sections = HashMap::with_capacity(header.record_count as usize);
+   // A section's table entry is at least 10 bytes, so a count the bytes cannot hold
+   // reserves no memory and fails at the first missing entry.
+   let mut sections = HashMap::with_capacity((header.record_count as usize).min(reader.remaining() / 10));
 
    for _ in 0..header.record_count {
       let name_length = reader.read_u16()? as usize;
@@ -95,6 +97,18 @@ pub fn parse_segment_meta(bytes: &Bytes) -> Result<HashMap<String, Bytes>> {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn refuses_a_count_the_bytes_cannot_hold() {
+      let mut bytes = b"BSMB".to_vec();
+
+      bytes.extend_from_slice(&1u16.to_le_bytes());
+      bytes.extend_from_slice(&0u16.to_le_bytes());
+      bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+      bytes.extend_from_slice(&0u32.to_le_bytes());
+
+      assert!(parse_segment_meta(&Bytes::from(bytes)).is_err());
+   }
 
    #[test]
    fn splits_sections() {

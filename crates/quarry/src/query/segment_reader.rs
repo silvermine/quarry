@@ -14,7 +14,7 @@ use crate::build::log::get_segment_prefix;
 use crate::cache::lru_cache::LruCache;
 use crate::errors::{QuarryError, Result};
 use crate::formats::byte_reader::ByteReader;
-use crate::formats::document_store::{decode_row_group, DocumentRow, IDMap};
+use crate::formats::document_store::{decode_child_map, decode_row_group, DocumentRow, IDMap};
 use crate::formats::fast_values::{FastValueColumn, FastValueKind};
 use crate::formats::header::{read_header, Magic, HEADER_SIZE};
 use crate::formats::lexical::dictionary::{
@@ -564,26 +564,7 @@ impl SegmentReader {
          return Ok(None);
       };
 
-      let map = self
-         .load(key, |bytes| {
-            let header = read_header(&bytes, Magic::ChildMap)?;
-            let count = header.record_count as usize;
-            let mut reader = ByteReader::at(&bytes, HEADER_SIZE);
-            let mut first_child = vec![0u32; count + 1];
-
-            // Counts are one byte each, except 255, which introduces a u32 count.
-            for document in 0..count {
-               let byte = reader.read_u8()?;
-               let children = if byte == 255 { reader.read_u32()? } else { byte as u32 };
-
-               first_child[document + 1] = first_child[document].wrapping_add(children);
-            }
-
-            Ok(first_child)
-         })
-         .await?;
-
-      Ok(Some(map))
+      Ok(Some(self.load(key, |bytes| decode_child_map(&bytes)).await?))
    }
 
    pub async fn get_id_map(&self) -> Result<Arc<IDMap>> {

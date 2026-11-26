@@ -14,6 +14,7 @@ use md5::{Digest, Md5};
 use serde_json::{Map, Value};
 
 use crate::errors::{QuarryError, Result};
+use crate::formats::byte_reader::ByteReader;
 use crate::formats::byte_writer::ByteWriter;
 use crate::formats::header::{read_header, write_header, Magic, HEADER_SIZE};
 use crate::formats::permissions::{AccessEntry, Audience};
@@ -247,6 +248,31 @@ pub fn encode_row_groups(rows: &[DocumentRow]) -> Result<EncodedRowGroups> {
    offsets.write_u32(bytes.len() as u32);
 
    Ok(EncodedRowGroups { groups: groups.len(), rows: bytes, offsets: offsets.into_bytes() })
+}
+
+/// Decode a child map, or an object of the same format, into running totals: each
+/// document's first child, then the total count.
+pub fn decode_child_map(bytes: &[u8]) -> Result<Vec<u32>> {
+   let header = read_header(bytes, Magic::ChildMap)?;
+   let count = header.record_count as usize;
+   let mut reader = ByteReader::at(bytes, HEADER_SIZE);
+
+   // Each document takes at least one byte, so a count the bytes cannot hold is corrupt.
+   if count > reader.remaining() {
+      return Err(QuarryError::CorruptData("a child map is shorter than its document count".to_string()));
+   }
+
+   let mut first_child = vec![0u32; count + 1];
+
+   // Counts are one byte each, except 255, which introduces a u32 count.
+   for document in 0..count {
+      let byte = reader.read_u8()?;
+      let children = if byte == 255 { reader.read_u32()? } else { byte as u32 };
+
+      first_child[document + 1] = first_child[document].wrapping_add(children);
+   }
+
+   Ok(first_child)
 }
 
 /// Encode the child map from each document's first child ordinal (`child_base`, with the
@@ -612,6 +638,17 @@ mod tests {
    use super::*;
    use flate2::write::GzEncoder;
    use flate2::Compression;
+
+   #[test]
+   fn child_maps_round_trip_and_refuse_a_count_the_bytes_cannot_hold() {
+      let first_child = vec![0, 2, 2, 302, 303];
+      let mut bytes = encode_child_map(&first_child);
+
+      assert_eq!(decode_child_map(&bytes).unwrap(), first_child);
+
+      bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+      assert!(decode_child_map(&bytes).is_err());
+   }
    use std::io::Write;
 
    #[test]

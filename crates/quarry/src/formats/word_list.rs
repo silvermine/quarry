@@ -107,7 +107,10 @@ pub fn decode_word_list(bytes: &[u8]) -> Result<WordList> {
    for _ in 0..header.record_count {
       let name = read_string(&mut reader)?;
       let word_count = reader.read_varint()? as usize;
-      let mut variant = VariantWords { words: Vec::with_capacity(word_count), counts: Vec::with_capacity(word_count) };
+      // A word takes at least 4 bytes and a facet count at least 2, so a count the bytes
+      // cannot hold reserves no memory and fails at the first missing record.
+      let word_capacity = word_count.min(reader.remaining() / 4);
+      let mut variant = VariantWords { words: Vec::with_capacity(word_capacity), counts: Vec::with_capacity(word_capacity) };
 
       for _ in 0..word_count {
          let shared = reader.read_varint()? as usize;
@@ -120,7 +123,7 @@ pub fn decode_word_list(bytes: &[u8]) -> Result<WordList> {
          let word = format!("{}{}", &previous[..shared], read_string(&mut reader)?);
          let documents = reader.read_varint()?;
          let facet_count = reader.read_varint()? as usize;
-         let mut facets = Vec::with_capacity(facet_count);
+         let mut facets = Vec::with_capacity(facet_count.min(reader.remaining() / 2));
 
          for _ in 0..facet_count {
             let key = reader.read_varint()?;
@@ -223,6 +226,28 @@ pub fn merge_word_lists(lists: &[&WordList]) -> WordList {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn refuses_counts_the_bytes_cannot_hold() {
+      let make = |fill: &dyn Fn(&mut ByteWriter)| {
+         let mut writer = ByteWriter::new();
+
+         write_header(&mut writer, Magic::WordList, 1, 0);
+         writer.write_varint(0).write_varint(1).write_bytes(b"v");
+         fill(&mut writer);
+         writer.into_bytes()
+      };
+
+      // A variant that says it has 2^32 - 1 words, and a word that says it has as many facets.
+      assert!(decode_word_list(&make(&|writer| {
+         writer.write_varint(u32::MAX);
+      }))
+      .is_err());
+      assert!(decode_word_list(&make(&|writer| {
+         writer.write_varint(1).write_varint(0).write_varint(1).write_bytes(b"a").write_varint(1).write_varint(u32::MAX);
+      }))
+      .is_err());
+   }
 
    fn counts(documents: u32, facets: &[(u32, u32)]) -> WordCounts {
       WordCounts { documents, facets: facets.to_vec() }
