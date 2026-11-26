@@ -678,6 +678,30 @@ async fn keyword_match_adds_exact_values_and_their_bonus() {
    assert!(engine.search(serde_json::from_value(body).unwrap()).await.is_err());
 }
 
+#[tokio::test]
+async fn keyword_match_adds_only_its_depth_but_boosts_every_candidate() {
+   let mut documents: Vec<Value> = (0..5).map(|i| make_document(&format!("tagged{i}"), "unrelated", &["w24"], &[7], &[7])).collect();
+
+   documents.push(make_document("both", "harbor", &["w24"], &[7], &[7]));
+   documents.push(make_document("word", "harbor light harbor", &[], &[7], &[7]));
+
+   let engine = build_engine(&documents).await;
+   let ids = list_ids(
+      &engine,
+      json!({
+         "tokens": { "exact": [ "harbor" ] },
+         "keywordMatch": [ { "field": "tag", "anyOf": [ "w24" ], "weight": 1.0 } ],
+         "depth": 2,
+         "k": 2,
+      }),
+   )
+   .await;
+
+   // `both` has its bonus though it is the sixth document with the value, past the two
+   // that the clause adds.
+   assert_eq!(ids, vec!["both", "tagged0"]);
+}
+
 fn get_paired_schema() -> Value {
    let mut schema = get_schema();
 

@@ -719,8 +719,9 @@ Some values should match whole or not at all: a product code, a citation, a refe
 keyword field with `indexed: true` keeps postings for its exact values, and each entry of
 the request's `keywordMatch` reads them. A document holding any value in `anyOf` becomes a
 candidate if it is not one already, and gains `weight` once, however many of the values it
-holds. Each entry adds at most `depth` documents, in index order. Values match exactly, so
-the caller normalizes them the same way when writing and querying.
+holds. Each entry gives its weight to every candidate that holds a value, and adds at most
+`depth` documents that nothing else found, in index order. Values match exactly, so the
+caller normalizes them the same way when writing and querying.
 
 ## Exact words first
 

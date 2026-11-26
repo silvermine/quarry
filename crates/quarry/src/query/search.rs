@@ -25,7 +25,7 @@ use crate::query::exact::{list_exact_matches, ExactCandidate};
 use crate::query::facets::{count_facets, FacetCounts};
 use crate::query::field_match::list_field_match_bonuses;
 use crate::query::highlight::{list_highlights, Highlight};
-use crate::query::keyword_match::{list_keyword_hits, KeywordHit};
+use crate::query::keyword_match::{list_keyword_clauses, KeywordClause};
 use crate::query::lexical::{plan_terms, plan_typed_terms, LexicalScore, PlannedTerm};
 use crate::query::maxscore::{retrieve_lexical, LexicalContext};
 use crate::query::phrase::{join_synonym_tokens, list_phrase_bonuses, list_phrase_pairs, list_phrase_tokens, PhraseCandidate};
@@ -998,12 +998,39 @@ async fn rank_words_first(
    Ok(ordered)
 }
 
-/// Add each keyword match's bonus to the candidates, adding the documents only it found.
-fn add_keyword_hits(candidates: &mut Vec<Candidate>, by_key: &mut HashMap<u64, usize>, hits: &[KeywordHit], view: &EpochView) {
-   for hit in hits {
-      let key = get_key(&view.segments, hit.segment_index, hit.ordinal);
+/// Add each keyword match's bonus to the candidates. A clause gives its bonus to each
+/// candidate that holds a value, and adds at most `depth` documents that only it found.
+fn add_keyword_hits(
+   candidates: &mut Vec<Candidate>,
+   by_key: &mut HashMap<u64, usize>,
+   clauses: &[KeywordClause],
+   segments: &[Arc<SegmentState>],
+   view: &EpochView,
+   depth: usize,
+) {
+   for clause in clauses {
+      // The documents that have the bonus of this clause. It holds candidates only, so a
+      // value that many documents hold does not make it large.
+      let mut given: HashSet<u64> = HashSet::new();
+      let mut added = 0;
 
-      find_or_add_candidate(candidates, by_key, key, hit.segment_index, hit.ordinal).score += hit.bonus;
+      let eligible = clause.lists.iter().flat_map(|(segment_index, postings)| {
+         let ordinals = postings.ordinals().iter().filter(|&&ordinal| segments[*segment_index].is_eligible(ordinal));
+
+         ordinals.map(|&ordinal| (*segment_index, ordinal))
+      });
+
+      for (segment_index, ordinal) in eligible {
+         let key = get_key(&view.segments, segment_index, ordinal);
+         let is_candidate = by_key.contains_key(&key);
+
+         if (!is_candidate && added == depth) || !given.insert(key) {
+            continue;
+         }
+
+         added += usize::from(!is_candidate);
+         find_or_add_candidate(candidates, by_key, key, segment_index, ordinal).score += clause.weight;
+      }
    }
 }
 
@@ -1117,7 +1144,7 @@ async fn search_in_scope(
          get_vector_list(&segments, view, request, &vector.query, Breadth { decay: request.vector_breadth_decay, floor: vector.floor })
       })),
       find_unknown_word(&segments, view, request),
-      list_keyword_hits(&segments, request),
+      list_keyword_clauses(&segments, request),
    )?;
 
    let lexical_weight = unknown_word.map_or(request.fusion.lexical_weight, |unknown_word| unknown_word.lexical_weight);
@@ -1154,7 +1181,7 @@ async fn search_in_scope(
 
    let mut by_key: HashMap<u64, usize> = candidates.iter().enumerate().map(|(position, candidate)| (candidate.key, position)).collect();
 
-   add_keyword_hits(&mut candidates, &mut by_key, &keyword_hits, view);
+   add_keyword_hits(&mut candidates, &mut by_key, &keyword_hits, &segments, view, request.depth);
 
    let is_below_floor =
       add_similarity(&mut candidates, &mut by_key, &request.vectors, &similarity, view, unknown_word.is_some(), request.fusion.below_floor);
