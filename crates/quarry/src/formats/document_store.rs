@@ -79,6 +79,40 @@ pub fn decode_row_group(bytes: &[u8]) -> Result<Vec<DocumentRow>> {
       .collect()
 }
 
+/// A row group as the JSON text of each of its rows. A parsed row takes several times
+/// the memory of its text, and a query reads a few rows of a group, so a cache keeps the
+/// text and a query parses only the rows that it returns.
+pub struct RawRowGroup {
+   rows: Vec<Box<serde_json::value::RawValue>>,
+}
+
+impl RawRowGroup {
+   /// What the group occupies in memory.
+   pub fn byte_length(&self) -> usize {
+      self.rows.iter().map(|row| row.get().len() + std::mem::size_of::<Box<str>>()).sum()
+   }
+
+   /// Parse the row at `index` of the group.
+   pub fn get_row(&self, index: usize) -> Result<DocumentRow> {
+      let row = self.rows.get(index).ok_or_else(|| QuarryError::CorruptData(format!("no row {index} in its row group")))?;
+
+      serde_json::from_str(row.get()).map_err(|err| QuarryError::CorruptData(format!("a row is not a JSON object: {err}")))
+   }
+}
+
+/// Decompress a row group, and split it into the JSON text of its rows.
+pub fn decode_raw_row_group(bytes: &[u8]) -> Result<RawRowGroup> {
+   let mut json = Vec::with_capacity(bytes.len() * 4);
+
+   MultiGzDecoder::new(bytes)
+      .read_to_end(&mut json)
+      .map_err(|err| QuarryError::CorruptData(format!("row group is not gzip-compressed JSON: {}", err)))?;
+
+   let rows = serde_json::from_slice(&json).map_err(|err| QuarryError::CorruptData(format!("row group is not a JSON array: {}", err)))?;
+
+   Ok(RawRowGroup { rows })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IDMapEntry {
    pub id_hash: u64,
@@ -638,6 +672,26 @@ mod tests {
    use super::*;
    use flate2::write::GzEncoder;
    use flate2::Compression;
+
+   #[test]
+   fn a_raw_row_group_gives_the_rows_that_the_parsed_group_gives() {
+      let rows: Vec<DocumentRow> = (0..3)
+         .map(|ord| {
+            serde_json::from_value(serde_json::json!({ "ord": ord, "id": format!("doc-{ord}"), "title": [ "a", { "b": 1.5 } ] })).unwrap()
+         })
+         .collect();
+      let bytes = encode_row_group(&rows).unwrap();
+      let parsed = decode_row_group(&bytes).unwrap();
+      let raw = decode_raw_row_group(&bytes).unwrap();
+
+      for (index, row) in parsed.iter().enumerate() {
+         assert_eq!(&raw.get_row(index).unwrap(), row);
+      }
+
+      assert!(raw.get_row(3).is_err());
+      assert!(raw.byte_length() > 0);
+      assert!(decode_raw_row_group(b"not gzip").is_err());
+   }
 
    #[test]
    fn child_maps_round_trip_and_refuse_a_count_the_bytes_cannot_hold() {

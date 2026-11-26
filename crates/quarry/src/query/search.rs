@@ -610,13 +610,9 @@ async fn read_id(segments: &[Arc<SegmentState>], segment_index: usize, ordinal: 
 pub(crate) async fn read_row(segments: &[Arc<SegmentState>], segment_index: usize, ordinal: u32) -> Result<DocumentRow> {
    let reader = &segments[segment_index].reader;
    let group_index = reader.get_row_group_index(ordinal)?;
-   let rows = reader.get_row_group(group_index).await?;
    let (from_ord, _) = get_row_group_record(&reader.entry, group_index as u32);
 
-   rows
-      .get((ordinal - from_ord) as usize)
-      .cloned()
-      .ok_or_else(|| QuarryError::CorruptData(format!("no document store row for ordinal {ordinal}")))
+   reader.get_row(group_index, (ordinal - from_ord) as usize).await
 }
 
 pub(crate) fn get_row_id(row: &DocumentRow) -> Result<String> {

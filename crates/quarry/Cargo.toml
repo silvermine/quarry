@@ -35,7 +35,7 @@ hyper-util = { version = "0.1", features = [ "client-legacy", "http1", "tokio" ]
 indexmap = { version = "2", features = [ "serde" ] }
 md-5 = "0.10"
 serde = { version = "1", features = [ "derive" ] }
-serde_json = { version = "1", features = [ "preserve_order", "float_roundtrip" ] }
+serde_json = { version = "1", features = [ "preserve_order", "float_roundtrip", "raw_value" ] }
 sha2 = "0.10"
 thiserror = "1"
 time = { version = "0.3", features = [ "formatting", "parsing", "macros" ] }

@@ -14,7 +14,7 @@ use crate::build::log::get_segment_prefix;
 use crate::cache::lru_cache::LruCache;
 use crate::errors::{QuarryError, Result};
 use crate::formats::byte_reader::ByteReader;
-use crate::formats::document_store::{decode_child_map, decode_row_group, DocumentRow, IDMap};
+use crate::formats::document_store::{decode_child_map, decode_raw_row_group, decode_row_group, DocumentRow, IDMap, RawRowGroup};
 use crate::formats::fast_values::{FastValueColumn, FastValueKind};
 use crate::formats::header::{read_header, Magic, HEADER_SIZE};
 use crate::formats::lexical::dictionary::{
@@ -571,7 +571,8 @@ impl SegmentReader {
       self.load(&self.entry.idmap, IDMap::new).await
    }
 
-   pub async fn get_row_group(&self, index: usize) -> Result<Arc<Vec<DocumentRow>>> {
+   /// The object key of the row groups, and the byte range of one of them.
+   async fn get_row_group_range(&self, index: usize) -> Result<(String, u64, u64)> {
       let docstore = &self.entry.docstore;
       let key = self.get_object_key(&docstore.rows);
 
@@ -584,10 +585,15 @@ impl SegmentReader {
          })
          .await?;
 
-      let (start, end) = match (table.get(index), table.get(index + 1)) {
-         (Some(&start), Some(&end)) => (start as u64, end as u64),
-         _ => return Err(QuarryError::CorruptData(format!("no row group {}", index))),
-      };
+      match (table.get(index), table.get(index + 1)) {
+         (Some(&start), Some(&end)) => Ok((key, start as u64, end as u64)),
+         _ => Err(QuarryError::CorruptData(format!("no row group {}", index))),
+      }
+   }
+
+   /// Every row of a row group, parsed, for a builder that reads most of them.
+   pub async fn get_row_group(&self, index: usize) -> Result<Arc<Vec<DocumentRow>>> {
+      let (key, start, end) = self.get_row_group_range(index).await?;
 
       get_or_load(&self.cache, &format!("{}#{}", key, index), || async {
          let bytes = self.store.get(&key, to_range(start, end - start)).await?;
@@ -595,6 +601,22 @@ impl SegmentReader {
          Ok((decode_row_group(&bytes)?, (bytes.len() * 4) as u64))
       })
       .await
+   }
+
+   /// One row of a row group, for a query, which returns a few rows of a group. The cache
+   /// keeps the text of the group's rows, and only this row is parsed.
+   pub async fn get_row(&self, group_index: usize, row_index: usize) -> Result<DocumentRow> {
+      let (key, start, end) = self.get_row_group_range(group_index).await?;
+
+      let group: Arc<RawRowGroup> = get_or_load(&self.cache, &format!("{}#raw{}", key, group_index), || async {
+         let group = decode_raw_row_group(&self.store.get(&key, to_range(start, end - start)).await?)?;
+         let size = group.byte_length() as u64;
+
+         Ok((group, size))
+      })
+      .await?;
+
+      group.get_row(row_index)
    }
 
    /// Find which row group holds a segment-local ordinal.
