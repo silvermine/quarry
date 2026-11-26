@@ -46,7 +46,7 @@ use crate::query::segment_state::SegmentState;
 
 pub use crate::formats::document_store::{Tokens, SOURCE_PREFIX};
 use crate::schema::canonical_json::{write_js_string, JsJson};
-use crate::schema::index_schema::{list_pair_variants, Bm25, FieldDefinition, IndexSchema, Unit};
+use crate::schema::index_schema::{list_pair_variants, Bm25, FieldDefinition, IndexSchema, Unit, WordScope};
 
 /// Posting and position files are closed once they pass this size.
 pub const TARGET_FILE_BYTES: usize = 8 * 1024 * 1024;
@@ -829,7 +829,7 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
    if let Some(permission) = permission {
       let written = write_audiences(documents, schema, &mut files)?;
 
-      if let Some(settings) = &schema.word_list {
+      if let Some(settings) = schema.word_list.as_ref().filter(|settings| settings.scope == WordScope::Claims) {
          let objects = AudienceObjects {
             index: &files.0[&written.reference.index],
             groups: &files.0[&written.reference.groups],

@@ -214,8 +214,25 @@ lists](formats/word-list.md)), which wildcard and typo repair queries read:
 | Key | Meaning |
 | --- | --- |
 | `variants` | The text variants to list, each a variant of some text field and not a pair variant. A variant's list covers every field that has it |
-| `claims` | The claims a document must be visible to for its words to count, in the request's claim shape. Words held only by documents these claims can't see are never suggested |
+| `scope` | Which documents count: `claims` (the default) or `all` |
+| `claims` | With the scope `claims`: the claims that must see a document for its words to count, in the request's claim shape. With the scope `all`, `claims` must be empty |
 | `facets` | Keyword fields whose values keep their own counts, so a request filtered on a value is only offered words that documents with that value hold |
+
+**The scope is a security decision.** A word list is made when a segment is built, so it
+cannot follow the claims of each request. Wildcards, repair, and suggestions give each
+caller the same words, with their document counts:
+
+   * With `claims`, a caller is offered only the words of documents that those claims
+     can see. Use the claims that every caller has. A word that only other documents
+     hold is then not expanded and not repaired, but a search for the exact word still
+     finds it for a caller who can see its document.
+   * With `all`, every caller is offered the words of every document. A caller can then
+     learn that a word is in the index, and in how many documents, also when the caller
+     can see none of them. Use it only when the words of restricted documents are not
+     secret.
+
+In both cases the search itself applies the claims of the request, so a result never
+includes a document that the caller cannot see.
 
 An index without `wordList` writes no word lists, and wildcards and repair find no words.
 Adding or changing `wordList` requires a rebuild.

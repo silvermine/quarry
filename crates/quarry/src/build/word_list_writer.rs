@@ -74,7 +74,7 @@ pub fn build_word_list(documents: &[SegmentDocument], schema: &IndexSchema, visi
             .entries
             .iter()
             .enumerate()
-            .filter(|(entry, _)| visible.is_some_and(|visible| visible.is_entry_counted(ordinal, *entry)));
+            .filter(|(entry, _)| visible.is_none_or(|visible| visible.is_entry_counted(ordinal, *entry)));
          let held_by_entries = entries.filter_map(|(_, entry)| entry.fields.get(field)).flatten();
 
          for value in document.keywords.get(field).into_iter().flatten().chain(held_by_entries) {

@@ -10,13 +10,15 @@ the lists of the epoch's segments once per epoch.
 
    * A word counts a document once when the document, or any of its children, holds the
      word in any text field that has the variant.
-   * A document counts only when the claims in `wordList.claims` can see it, under the
-     same rules a query uses ([permissions](permissions.md)). A word that only other
-     documents hold is not listed, so a suggestion never names it.
+   * With the [scope](../schema.md#word-lists) `claims`, a document counts only when the
+     claims in `wordList.claims` can see it, under the same rules a query uses
+     ([permissions](permissions.md)). A word that only other documents hold is not
+     listed. With the scope `all`, every document counts.
    * For each keyword field in `wordList.facets`, a word also counts documents per field
      value. A document with several values counts toward each. The field can be an
      [entry field](permissions.md#access-entries). A document then counts toward the
-     values of its entries that `wordList.claims` can see.
+     values of its entries that `wordList.claims` can see, or of all its entries with the
+     scope `all`.
    * A merged count adds the segments' counts. An updated document counts in its old
      segment too until a merge drops the old version, so counts are approximate between
      merges.

@@ -620,10 +620,32 @@ impl From<Visibility> for DefaultVisibility {
    }
 }
 
+/// Which documents an index's word lists count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WordScope {
+   /// The documents that `wordList.claims` can see.
+   #[default]
+   Claims,
+
+   /// Every document, whatever its audiences.
+   All,
+}
+
+impl WordScope {
+   fn is_claims(&self) -> bool {
+      *self == WordScope::Claims
+   }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WordListSettings {
    pub variants: Vec<String>,
+
+   /// Which documents the word lists count.
+   #[serde(default, skip_serializing_if = "WordScope::is_claims")]
+   pub scope: WordScope,
    #[serde(default)]
    pub claims: Vec<Claim>,
    #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1043,6 +1065,10 @@ fn check_word_list(schema: &IndexSchema, problems: &mut Vec<String>) {
 
    if settings.variants.is_empty() {
       problems.push("wordList.variants must name at least one variant".to_string());
+   }
+
+   if settings.scope == WordScope::All && !settings.claims.is_empty() {
+      problems.push("wordList.claims must be empty when wordList.scope is all".to_string());
    }
 
    for variant in &settings.variants {
