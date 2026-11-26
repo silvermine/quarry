@@ -549,7 +549,18 @@ impl SegmentReader {
    /// Get the child map: `first_child[d]` for each document d, plus the total child
    /// count, or `None` when the segment has none.
    pub async fn get_child_map(&self) -> Result<Option<Arc<Vec<u32>>>> {
-      let Some(key) = &self.entry.children else {
+      self.get_count_map(self.entry.children.as_ref()).await
+   }
+
+   /// Get the entry map: each document's first access entry, plus the total entry count,
+   /// or `None` when the segment's permission bitmaps mark documents.
+   pub async fn get_entry_map(&self) -> Result<Option<Arc<Vec<u32>>>> {
+      self.get_count_map(self.entry.audiences.as_ref().and_then(|audiences| audiences.entries.as_ref())).await
+   }
+
+   /// Read an object that holds a count for each document, as running totals.
+   async fn get_count_map(&self, key: Option<&String>) -> Result<Option<Arc<Vec<u32>>>> {
+      let Some(key) = key else {
          return Ok(None);
       };
 

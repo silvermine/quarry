@@ -69,6 +69,7 @@ pub fn parse_source_row(row: &Map<String, Value>) -> Result<SegmentDocument> {
       children,
       stored: parse_field(row, "stored")?,
       audiences,
+      entries: parse_field(row, "entries")?,
       ..SegmentDocument::default()
    })
 }
@@ -176,6 +177,8 @@ pub async fn add_shared_dictionary(ctx: &JobContext<'_>, content: &mut DeltaCont
 #[cfg(test)]
 mod tests {
    use super::*;
+   use crate::build::segment_writer::SourceRowView;
+   use crate::schema::canonical_json::JsJson;
 
    #[test]
    fn reads_source_rows_back_as_documents() {
@@ -199,6 +202,27 @@ mod tests {
       assert_eq!(document.children[1].anchor, None);
       assert_eq!(document.audiences[0].audience_type, "role");
       assert!(parse_source_row(&Map::new()).is_err());
+   }
+
+   #[test]
+   fn source_rows_keep_access_entries() {
+      let mut document = SegmentDocument { id: "a".to_string(), version: 1, ..SegmentDocument::default() };
+      let read_back = |document: &SegmentDocument| {
+         let json = SourceRowView(document).to_js_json();
+         let row: Map<String, Value> = serde_json::from_str(&json).unwrap();
+
+         (json.contains("\"entries\""), parse_source_row(&row).unwrap().entries)
+      };
+
+      assert_eq!(read_back(&document), (false, Vec::new()));
+
+      document.entries = serde_json::from_value(serde_json::json!([
+         { "audiences": [ { "type": "role", "value": "r" } ], "fields": { "shelf": [ "main" ] } },
+         { "audiences": [], "fields": {} },
+      ]))
+      .unwrap();
+
+      assert_eq!(read_back(&document), (true, document.entries.clone()));
    }
 }
 

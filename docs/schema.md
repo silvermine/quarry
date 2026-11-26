@@ -167,6 +167,7 @@ match `[a-z][a-z0-9_]*`; names beginning with an underscore are reserved for the
 | `predicate` | `permission` | The permission predicate; the stock one is `subset-match` |
 | `defaultVisibility` | `permission` | `public` or `none`, for documents with no audiences |
 | `attributes` | `permission` | Map of attribute name to `id` (0–15, unique) and `kind` (`exact` or `anyOf`); at most 16 attributes |
+| `entryFields` | `permission` | The names of the keyword fields that each [access entry](formats/permissions.md#access-entries) holds. Each name is unique and is not the name of a field of the schema. Without it, a document holds audiences and no entries |
 
 A schema declares at most one `permission` field. An index whose schema declares none has
 no document-level security.

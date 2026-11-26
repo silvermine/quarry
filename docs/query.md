@@ -617,7 +617,9 @@ engine never clamps or ignores an out-of-range value.
      path separator. A `date` or `number`
      field takes any of `gt`, `gte`, `lt`, and `lte`; dates are ISO 8601 as in upsert
      operations ([Producers](producers.md)). A document with no value fails an `anyOf`,
-     `startsWith`, or range filter.
+     `startsWith`, or range filter. A filter can also name an entry field, with the
+     keyword tests. Such a filter is tested on each access entry of a document, together
+     with the claims ([Permissions](formats/permissions.md#access-entries)).
    * **Claims are trusted input.** The API layer derives them from the caller's verified
      credentials, never from request parameters an end user controls. A claim has a
      `type`, a `value`, and `attributes` mapping attribute names to strings
@@ -685,6 +687,10 @@ no posting reads:
      milliseconds since the Unix epoch) and one count per range in `ranges`, in request
      order. A range takes a `key` and any of `gt`, `gte`, `lt`, and `lte`, as a range
      filter does. Ranges may overlap, and a value outside every range counts in none.
+   * **Entry fields** count as keyword fields do, over the
+     [access entries](formats/permissions.md#access-entries) that `matchedEntries` lists
+     for each candidate. A candidate counts once under each value, also when several of
+     its entries hold the value.
    * Every facet reports `missing`, the candidates with no value for the field.
    * A request takes at most 20 facets, and a facet at most 1,000 ranges. A facet field
      must be declared `fast`; keyword facets take no `ranges`, and date and number facets
@@ -854,6 +860,7 @@ The values above are illustrative.
 | `hits[].bestChild` | The child that best matched (`key` and `anchor` from the document store), for deep-linking; omitted when the match was on the document itself |
 | `hits[].stored` | The schema's `stored` fields from the document store |
 | `hits[].collapsed` | Present when the request [collapses](#collapse): how many other candidates share the hit's value |
+| `hits[].matchedEntries` | Present when the index has [access entries](formats/permissions.md#access-entries): the entries through which the caller reaches the hit, each by its place in the document's `entries` list, from 0. An entry is listed when the claims can see it and it passes each entry filter. A document that was written with no entries reports `[ 0 ]` |
 | `hits[].highlights` | Present when the request asks for [highlights](#highlights): each field variant's `field`, `variant`, `positions`, and for a child-unit field `child` |
 | `hits[].sort` | Present when the request sorts: the hit's sort values, then its ID, which a [`searchAfter`](#sort) takes to continue after it |
 | `candidates` | Distinct eligible documents across both retrieval lists before paging |
@@ -932,6 +939,10 @@ The result names the epoch it read. An ID is eligible when the document:
    * is not tombstoned; and
    * is visible to `claims`, by the same [permission predicate](formats/permissions.md)
      a search applies.
+
+When the index has [access entries](formats/permissions.md#access-entries), each document
+also has `matchedEntries`: the entries that `claims` can see, as a search hit reports
+them. A get takes no filters.
 
 An ID that fails any of these is simply absent, so a caller cannot tell a document it may
 not see from one that does not exist. `epoch` pins an epoch as a search request's

@@ -190,6 +190,7 @@ an operation that violates the [encoding table](#value-encoding) or the schema: 
 field, a value of the wrong kind, a token array of the wrong shape, a vector of the wrong
 length or with a non-finite component, tokens for a [pair variant](ranking.md#pair-terms),
 a duplicate child key, an undeclared audience attribute, more than 65,535 audiences, an
+undeclared entry field, entries or audiences where the schema does not take them, an
 empty `anyOf` list or one of more than 65,535 values, a version out of range, or a
 document ID the transaction already names (see [versions](#versions)). It refuses a filter
 delete on a field that is not a `fast` keyword field, and settings that fail
@@ -559,6 +560,24 @@ The parts of an upsert:
    * **`audiences`** lists the audience records that may see the document (see
      [permissions](formats/permissions.md)). An omitted or empty list means the schema's
      `defaultVisibility` applies.
+   * **`entries`** lists the document's
+     [access entries](formats/permissions.md#access-entries), when the schema declares
+     `entryFields`. Each entry has `audiences`, as above, and `fields`, which maps an
+     entry field to an array of strings. The order of the list is kept, because a result
+     names an entry by its place in the list. For example:
+
+     ```json
+     "entries": [
+        {
+           "audiences": [ { "type": "role", "value": "member" } ],
+           "fields": { "shelf": [ "main" ], "path": [ "/books/history" ] }
+        },
+        {
+           "audiences": [ { "type": "role", "value": "editor" } ],
+           "fields": { "shelf": [ "main" ], "path": [ "/staff/notes" ], "tags": [ "hidden" ] }
+        }
+     ]
+     ```
 
 A **delete** names the document and a version:
 

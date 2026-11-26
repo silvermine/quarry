@@ -226,6 +226,11 @@ pub struct PermissionField {
    pub default_visibility: Visibility,
    #[serde(default)]
    pub attributes: IndexMap<String, Attribute>,
+
+   /// The keyword fields each access entry of a document holds; with none, a document
+   /// holds audiences only.
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   pub entry_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -651,6 +656,15 @@ pub struct IndexSchema {
 }
 
 impl IndexSchema {
+   /// The keyword fields each access entry holds, or none when documents hold no entries.
+   pub fn list_entry_fields(&self) -> &[String] {
+      self.fields.values().find_map(FieldDefinition::as_permission).map_or(&[], |field| field.entry_fields.as_slice())
+   }
+
+   pub fn is_entry_field(&self, name: &str) -> bool {
+      self.list_entry_fields().iter().any(|field| field == name)
+   }
+
    pub fn as_text(&self, name: &str) -> Option<&TextField> {
       self.fields.get(name).and_then(FieldDefinition::as_text)
    }
@@ -1009,6 +1023,16 @@ fn check_permissions(schema: &IndexSchema, problems: &mut Vec<String>) {
       if ids.len() != field.attributes.len() {
          problems.push("permission attribute IDs must be unique".to_string());
       }
+
+      let names: HashSet<&str> = field.entry_fields.iter().map(String::as_str).collect();
+
+      if names.len() != field.entry_fields.len() {
+         problems.push("permission entryFields must be unique".to_string());
+      }
+
+      for name in field.entry_fields.iter().filter(|name| name.is_empty() || schema.fields.contains_key(name.as_str())) {
+         problems.push(format!("permission entry field {name} must have a name that no field of the schema has"));
+      }
    }
 }
 
@@ -1034,7 +1058,9 @@ fn check_word_list(schema: &IndexSchema, problems: &mut Vec<String>) {
    }
 
    for facet in &settings.facets {
-      if schema.fields.get(facet).is_none_or(|field| field.kind() != "keyword") {
+      let is_keyword = schema.fields.get(facet).is_some_and(|field| field.kind() == "keyword");
+
+      if !is_keyword && !schema.is_entry_field(facet) {
          problems.push(format!("wordList facet {facet} must be a keyword field"));
       }
    }

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use futures::future::try_join_all;
 
 use crate::errors::{QuarryError, Result};
-use crate::formats::fast_values::FastValueColumn;
+use crate::formats::fast_values::{FastValueColumn, FastValueKind};
 use crate::formats::permissions::{
    compile_claims, union_visible_bitmaps, AttributeKind, AttributeSpec, BitmapRange, CompiledClaims, DefaultVisibility, PermissionIndex,
 };
@@ -28,12 +28,38 @@ struct FilterCheck {
 /// Claim sets whose visibility bitsets each permission index keeps.
 const MAX_CACHED_CLAIM_SETS: usize = 16;
 
+/// What one set of claims can see in a segment, one bit per unit.
+pub struct Visibility {
+   documents: Vec<u8>,
+
+   /// The access entries the claims can see, when the segment's bitmaps mark entries.
+   entries: Option<Vec<u8>>,
+}
+
+fn has_bit(bits: &[u8], position: u32) -> bool {
+   bits.get((position >> 3) as usize).is_some_and(|byte| byte & (1 << (position & 7)) != 0)
+}
+
+/// Mark each document that has a marked entry.
+fn fold_entries(entries: &[u8], entry_map: &[u32]) -> Vec<u8> {
+   let document_count = entry_map.len().saturating_sub(1);
+   let mut documents = vec![0u8; document_count.div_ceil(8)];
+
+   for document in 0..document_count {
+      if (entry_map[document]..entry_map[document + 1]).any(|entry| has_bit(entries, entry)) {
+         documents[document >> 3] |= 1 << (document & 7);
+      }
+   }
+
+   documents
+}
+
 /// The visibility bitsets one permission index has produced, by claim set, oldest first.
 /// The handle is weak, so the memo does not keep its index alive: when the index leaves
 /// the cache and is parsed again, it is a new index and starts with no bitsets.
 struct VisibilityMemo {
    index: Weak<PermissionIndex>,
-   by_claims: VecDeque<(String, Arc<Vec<u8>>)>,
+   by_claims: VecDeque<(String, Arc<Visibility>)>,
 }
 
 /// Every permission index's memo, by the index's address.
@@ -47,7 +73,7 @@ fn lock_memos() -> std::sync::MutexGuard<'static, HashMap<usize, VisibilityMemo>
    get_visibility_memos().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn get_memoized_visibility(index: &Arc<PermissionIndex>, key: &str) -> Option<Arc<Vec<u8>>> {
+fn get_memoized_visibility(index: &Arc<PermissionIndex>, key: &str) -> Option<Arc<Visibility>> {
    let memos = lock_memos();
    let memo = memos.get(&(Arc::as_ptr(index) as usize))?;
 
@@ -58,7 +84,7 @@ fn get_memoized_visibility(index: &Arc<PermissionIndex>, key: &str) -> Option<Ar
    memo.by_claims.iter().find(|(claims, _)| claims == key).map(|(_, visibility)| Arc::clone(visibility))
 }
 
-fn memoize_visibility(index: &Arc<PermissionIndex>, key: String, visibility: Arc<Vec<u8>>) {
+fn memoize_visibility(index: &Arc<PermissionIndex>, key: String, visibility: Arc<Visibility>) {
    let mut memos = lock_memos();
    let address = Arc::as_ptr(index) as usize;
 
@@ -99,7 +125,8 @@ async fn load_visibility(
    claims: &CompiledClaims,
    claim_list: &[Claim],
    default_visibility: DefaultVisibility,
-) -> Result<Arc<Vec<u8>>> {
+   entry_map: Option<&[u32]>,
+) -> Result<Arc<Visibility>> {
    let key = get_claims_key(claim_list);
 
    if let Some(cached) = get_memoized_visibility(index, &key) {
@@ -130,7 +157,12 @@ async fn load_visibility(
       }
    }
 
-   let visibility = Arc::new(union_visible_bitmaps(&bitmaps, reader.entry.doc_count)?);
+   let unit_count = entry_map.and_then(|map| map.last().copied()).unwrap_or(reader.entry.doc_count);
+   let units = union_visible_bitmaps(&bitmaps, unit_count)?;
+   let visibility = Arc::new(match entry_map {
+      Some(map) => Visibility { documents: fold_entries(&units, map), entries: Some(units) },
+      None => Visibility { documents: units, entries: None },
+   });
 
    memoize_visibility(index, key, Arc::clone(&visibility));
    Ok(visibility)
@@ -180,14 +212,19 @@ pub struct SegmentState {
    tombstones: Arc<TombstoneSet>,
    filters: Vec<FilterCheck>,
 
+   /// The filters on entry fields, which one access entry must pass together with the
+   /// claims.
+   entry_filters: Vec<FilterCheck>,
+
    child_map: Option<Arc<Vec<u32>>>,
+   entry_map: Option<Arc<Vec<u32>>>,
 
    // 0 = not yet decided, 1 = eligible, 2 = not eligible. Atomics only so the state can
    // be shared; a query decides each verdict on one thread.
    verdicts: Vec<AtomicU8>,
 
    /// One bit per document: whether the caller may see it; absent without permissions.
-   visibility: Option<Arc<Vec<u8>>>,
+   visibility: Option<Arc<Visibility>>,
 
    /// The documents a word list may hold, when the request's minimum limits them.
    word_matches: OnceLock<HashSet<u32>>,
@@ -217,8 +254,11 @@ impl SegmentState {
       let permission = get_permission_field(schema);
       let attributes = SegmentState::list_attributes(schema);
 
-      let (filters, index, strings, child_map) = futures::try_join!(
+      let (entry_filters, filters): (Vec<&Filter>, Vec<&Filter>) = filters.iter().partition(|filter| schema.is_entry_field(filter.field()));
+
+      let (filters, entry_filters, index, strings, child_map, entry_map) = futures::try_join!(
          try_join_all(filters.iter().map(|filter| SegmentState::load_filter(&reader, filter, schema))),
+         try_join_all(entry_filters.iter().map(|filter| SegmentState::load_filter(&reader, filter, schema))),
          async {
             match permission {
                Some(_) => reader.get_permission_index(&attributes).await,
@@ -232,6 +272,7 @@ impl SegmentState {
             }
          },
          reader.get_child_map(),
+         reader.get_entry_map(),
       )?;
 
       let default_visibility = permission.map_or(DefaultVisibility::Public, |field| field.default_visibility.into());
@@ -239,7 +280,9 @@ impl SegmentState {
       let compiled = compile_claims(claims, &attributes, &strings);
 
       let visibility = match &index {
-         Some(index) => Some(load_visibility(&reader, index, &compiled, claims, default_visibility).await?),
+         Some(index) => Some(
+            load_visibility(&reader, index, &compiled, claims, default_visibility, entry_map.as_ref().map(|map| map.as_slice())).await?,
+         ),
          None => None,
       };
 
@@ -249,7 +292,9 @@ impl SegmentState {
          reader,
          tombstones,
          filters,
+         entry_filters,
          child_map,
+         entry_map,
          verdicts,
          visibility,
          word_matches: OnceLock::new(),
@@ -278,13 +323,10 @@ impl SegmentState {
    }
 
    async fn load_filter(reader: &SegmentReader, filter: &Filter, schema: &IndexSchema) -> Result<FilterCheck> {
-      let field_name = match filter {
-         Filter::AnyOf { field, .. } | Filter::NoneOf { field, .. } | Filter::StartsWith { field, .. } | Filter::Range { field, .. } => {
-            field
-         }
-      };
+      let field_name = filter.field();
+      let declared = schema.fields.get(field_name).and_then(FieldDefinition::fast_value_kind);
 
-      let Some(kind) = schema.fields.get(field_name.as_str()).and_then(FieldDefinition::fast_value_kind) else {
+      let Some(kind) = declared.or(schema.is_entry_field(field_name).then_some(FastValueKind::Keyword)) else {
          return Err(QuarryError::InvalidRequest(format!("filter field must be a fast field: {}", field_name)));
       };
 
@@ -319,8 +361,10 @@ impl SegmentState {
          return cached == 1;
       }
 
-      let verdict =
-         !self.tombstones.has(ordinal) && self.filters.iter().all(|check| SegmentState::passes(check, ordinal)) && self.is_visible(ordinal);
+      let verdict = !self.tombstones.has(ordinal)
+         && self.filters.iter().all(|check| SegmentState::passes(check, ordinal))
+         && self.is_visible(ordinal)
+         && (self.entry_filters.is_empty() || self.list_matched_units(ordinal).next().is_some());
 
       self.verdicts[ordinal as usize].store(if verdict { 1 } else { 2 }, Ordering::Relaxed);
       verdict
@@ -394,10 +438,47 @@ impl SegmentState {
       }
    }
 
+   /// The access entries, as the segment numbers them, through which the caller reaches a
+   /// document: each one that the claims can see and that passes every entry filter. A
+   /// segment whose bitmaps mark documents has none.
+   fn list_matched_units(&self, ordinal: u32) -> impl Iterator<Item = u32> + '_ {
+      let range = match self.entry_map.as_deref() {
+         Some(map) => map[ordinal as usize]..map[ordinal as usize + 1],
+         None => 0..0,
+      };
+      let visible = self.visibility.as_deref().and_then(|visibility| visibility.entries.as_deref());
+
+      range
+         .filter(move |&entry| visible.is_none_or(|visible| has_bit(visible, entry)))
+         .filter(|&entry| self.entry_filters.iter().all(|check| SegmentState::passes(check, entry)))
+   }
+
+   /// The same entries by their place in the document's list, first is 0, or `None` when
+   /// the index has no access entries.
+   pub fn list_matched_entries(&self, ordinal: u32) -> Option<Vec<u32>> {
+      let first = self.entry_map.as_deref()?[ordinal as usize];
+
+      Some(self.list_matched_units(ordinal).map(|entry| entry - first).collect())
+   }
+
+   /// The distinct values an entry field's column holds over a document's matched
+   /// entries, as string IDs.
+   pub fn list_matched_keyword_ids(&self, column: &FastValueColumn, ordinal: u32) -> Result<Vec<u32>> {
+      let mut ids = Vec::new();
+
+      for entry in self.list_matched_units(ordinal) {
+         ids.extend(column.keyword_ids(entry)?);
+      }
+
+      ids.sort_unstable();
+      ids.dedup();
+      Ok(ids)
+   }
+
    #[inline]
    fn is_visible(&self, ordinal: u32) -> bool {
       match self.visibility.as_deref() {
-         Some(visibility) => (visibility[(ordinal >> 3) as usize] & (1 << (ordinal & 7))) != 0,
+         Some(visibility) => has_bit(&visibility.documents, ordinal),
          None => true,
       }
    }

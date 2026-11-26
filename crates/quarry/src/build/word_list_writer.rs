@@ -21,29 +21,63 @@ pub struct AudienceObjects<'a> {
    pub default_visibility: DefaultVisibility,
 }
 
-/// Which documents `claims` can see, one flag per ordinal, by the rules a query uses.
-pub fn list_visible(audiences: &AudienceObjects<'_>, claims: &[Claim], document_count: usize) -> Result<Vec<bool>> {
+/// Which units `claims` can see, one flag per unit, by the rules a query uses. A unit is
+/// an access entry when the schema declares entry fields, and a document otherwise.
+pub fn list_visible(audiences: &AudienceObjects<'_>, claims: &[Claim], unit_count: usize) -> Result<Vec<bool>> {
    let index = PermissionIndex::new(audiences.index, audiences.attributes)?;
    let compiled = compile_claims(claims, audiences.attributes, audiences.strings);
-   let visible = compute_visibility(&index, audiences.groups, &compiled, audiences.default_visibility, document_count as u32)?;
+   let visible = compute_visibility(&index, audiences.groups, &compiled, audiences.default_visibility, unit_count as u32)?;
 
-   Ok((0..document_count).map(|ordinal| visible[ordinal >> 3] & (1 << (ordinal & 7)) != 0).collect())
+   Ok((0..unit_count).map(|unit| visible[unit >> 3] & (1 << (unit & 7)) != 0).collect())
+}
+
+/// What a segment's word list counts: the units the schema's claims can see, and each
+/// document's first entry when the units are access entries.
+pub struct WordListScope {
+   pub units: Vec<bool>,
+   pub entry_base: Option<Vec<u32>>,
+}
+
+impl WordListScope {
+   /// A document's units: its entries, or the document itself.
+   fn list_units(&self, ordinal: usize) -> std::ops::Range<usize> {
+      match &self.entry_base {
+         Some(base) => base[ordinal] as usize..base[ordinal + 1] as usize,
+         None => ordinal..ordinal + 1,
+      }
+   }
+
+   fn is_counted(&self, ordinal: usize) -> bool {
+      self.list_units(ordinal).any(|unit| self.units[unit])
+   }
+
+   /// Whether the claims can see a document's entry, given by its place in the document.
+   fn is_entry_counted(&self, ordinal: usize, entry: usize) -> bool {
+      self.list_units(ordinal).nth(entry).is_some_and(|unit| self.units[unit])
+   }
 }
 
 /// Build the word list of a segment's documents, counting those `visible` marks (every one
 /// when the schema has no permission field), or `None` when the schema lists no words.
-pub fn build_word_list(documents: &[SegmentDocument], schema: &IndexSchema, visible: Option<&[bool]>) -> Option<WordList> {
+pub fn build_word_list(documents: &[SegmentDocument], schema: &IndexSchema, visible: Option<&WordListScope>) -> Option<WordList> {
    let settings = schema.word_list.as_ref()?;
    let mut table = FacetKeyTable::default();
    let mut variants: Vec<BTreeMap<String, WordCounts>> = vec![BTreeMap::new(); settings.variants.len()];
-   let is_counted = |ordinal: usize| visible.is_none_or(|visible| visible[ordinal]);
+   let is_counted = |ordinal: usize| visible.is_none_or(|visible| visible.is_counted(ordinal));
 
-   for (_, document) in documents.iter().enumerate().filter(|(ordinal, _)| is_counted(*ordinal)) {
+   for (ordinal, document) in documents.iter().enumerate().filter(|(ordinal, _)| is_counted(*ordinal)) {
       let mut facets: Vec<u32> = Vec::new();
       let mut held: HashSet<&str> = HashSet::new();
 
       for field in &settings.facets {
-         for value in document.keywords.get(field).into_iter().flatten() {
+         let entries = document
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(entry, _)| visible.is_some_and(|visible| visible.is_entry_counted(ordinal, *entry)));
+         let held_by_entries = entries.filter_map(|(_, entry)| entry.fields.get(field)).flatten();
+
+         for value in document.keywords.get(field).into_iter().flatten().chain(held_by_entries) {
             facets.push(table.intern((field.clone(), value.clone())));
          }
       }

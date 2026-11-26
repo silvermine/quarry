@@ -101,6 +101,11 @@ pub struct SearchHit {
    /// collapses.
    #[serde(skip_serializing_if = "Option::is_none")]
    pub collapsed: Option<usize>,
+
+   /// The access entries through which the caller reaches the hit, each by its place in
+   /// the document's entries, when the index has access entries.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub matched_entries: Option<Vec<u32>>,
 }
 
 /// A hit's stored fields, in schema order, serialized as one JSON object.
@@ -914,6 +919,7 @@ async fn build_hits(
          sort,
          highlights: None,
          collapsed: candidate.collapsed,
+         matched_entries: segments[candidate.segment_index].list_matched_entries(candidate.ordinal),
       })
    }))
    .await
@@ -1422,6 +1428,7 @@ mod tests {
          sort: None,
          highlights: None,
          collapsed: None,
+         matched_entries: None,
       };
 
       assert_eq!(

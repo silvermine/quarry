@@ -145,6 +145,26 @@ pub struct Audience {
    pub attributes: IndexMap<String, AudienceAttribute>,
 }
 
+/// One access entry of a document: audiences, and the values of the schema's entry fields,
+/// that are tested together (docs/formats/permissions.md#access-entries).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct AccessEntry {
+   #[serde(default)]
+   pub audiences: Vec<Audience>,
+   #[serde(default)]
+   pub fields: IndexMap<String, Vec<String>>,
+}
+
+impl JsJson for AccessEntry {
+   fn write_js_json(&self, out: &mut String) {
+      out.push_str("{\"audiences\":");
+      self.audiences.write_js_json(out);
+      out.push_str(",\"fields\":");
+      self.fields.write_js_json(out);
+      out.push('}');
+   }
+}
+
 impl JsJson for AudienceAttribute {
    fn write_js_json(&self, out: &mut String) {
       match self {
@@ -303,7 +323,7 @@ pub fn encode_permission_index<A: AsRef<[Audience]>>(
       let ordinal = ordinal as u32;
 
       if audiences.len() > MAX_AUDIENCES {
-         return Err(QuarryError::InvalidRequest("a document may have at most 65,535 audiences".to_string()));
+         return Err(QuarryError::InvalidRequest("a document or an access entry may have at most 65,535 audiences".to_string()));
       }
 
       if audiences.is_empty() {

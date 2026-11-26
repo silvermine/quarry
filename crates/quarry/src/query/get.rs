@@ -24,6 +24,11 @@ pub struct GetDocument {
    #[serde(serialize_with = "serialize_decimal")]
    pub version: u64,
    pub stored: StoredFields,
+
+   /// The access entries the claims can see, each by its place in the document's entries,
+   /// when the index has access entries.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub matched_entries: Option<Vec<u32>>,
 }
 
 /// What a get returns: the epoch it read, and the eligible documents among the IDs asked
@@ -93,8 +98,12 @@ async fn get_in_scope(context: &SearchContext, view: &EpochView, ids: &[&str], c
 
       let stored = view.schema.stored.iter().filter_map(|name| row.get(name).map(|value| (name.clone(), value.clone()))).collect();
 
-      found[candidate.wanted] =
-         Some(GetDocument { id: ids[candidate.wanted].to_string(), version: candidate.version, stored: StoredFields(stored) });
+      found[candidate.wanted] = Some(GetDocument {
+         id: ids[candidate.wanted].to_string(),
+         version: candidate.version,
+         stored: StoredFields(stored),
+         matched_entries: segments[candidate.segment_index].list_matched_entries(candidate.ordinal),
+      });
    }
 
    Ok(found.into_iter().flatten().collect())
@@ -119,8 +128,12 @@ mod tests {
 
    #[test]
    fn versions_serialize_as_decimal_strings() {
-      let document =
-         GetDocument { id: "d1".to_string(), version: u64::MAX, stored: StoredFields(vec![("title".to_string(), serde_json::json!("T"))]) };
+      let document = GetDocument {
+         id: "d1".to_string(),
+         version: u64::MAX,
+         stored: StoredFields(vec![("title".to_string(), serde_json::json!("T"))]),
+         matched_entries: None,
+      };
 
       assert_eq!(serde_json::to_string(&document).unwrap(), r#"{"id":"d1","version":"18446744073709551615","stored":{"title":"T"}}"#);
    }

@@ -314,6 +314,16 @@ pub enum Filter {
    Range { field: String, bounds: Bounds },
 }
 
+impl Filter {
+   pub fn field(&self) -> &str {
+      match self {
+         Filter::AnyOf { field, .. } | Filter::NoneOf { field, .. } | Filter::StartsWith { field, .. } | Filter::Range { field, .. } => {
+            field
+         }
+      }
+   }
+}
+
 /// The bounds of a range filter or a facet range; a value is in range when it meets every
 /// bound given.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -353,6 +363,9 @@ pub struct SearchAfter {
 pub struct Facet {
    pub field: String,
    pub column: FastValueKind,
+
+   /// Whether the field is an entry field, counted over each candidate's matched entries.
+   pub is_entry_field: bool,
    pub kind: FacetKind,
 }
 
@@ -661,14 +674,14 @@ fn to_bound(value: &Option<FilterBound>, is_date: bool) -> Result<Option<f64>> {
 }
 
 fn normalize_filter(filter: &FilterInput, schema: &IndexSchema) -> Result<Filter> {
-   let field = schema.fields.get(&filter.field);
-   let is_fast = field.is_some_and(FieldDefinition::is_fast);
+   let field = schema.fields.get(&filter.field).filter(|field| field.is_fast());
+   let is_entry_field = schema.is_entry_field(&filter.field);
 
-   let Some(field) = field.filter(|_| is_fast) else {
+   if field.is_none() && !is_entry_field {
       return Err(invalid(format!("filter field must be a fast keyword, date, or number field: {}", filter.field)));
-   };
+   }
 
-   if let FieldDefinition::Keyword(_) = field {
+   if is_entry_field || matches!(field, Some(FieldDefinition::Keyword(_))) {
       return match (&filter.any_of, &filter.none_of, &filter.starts_with) {
          (Some(values), None, None) => Ok(Filter::AnyOf { field: filter.field.clone(), values: values.clone() }),
          (None, Some(values), None) => Ok(Filter::NoneOf { field: filter.field.clone(), values: values.clone() }),
@@ -680,7 +693,7 @@ fn normalize_filter(filter: &FilterInput, schema: &IndexSchema) -> Result<Filter
       };
    }
 
-   let is_date = matches!(field, FieldDefinition::Date(_));
+   let is_date = matches!(field, Some(FieldDefinition::Date(_)));
 
    Ok(Filter::Range { field: filter.field.clone(), bounds: to_bounds([&filter.gt, &filter.gte, &filter.lt, &filter.lte], is_date)? })
 }
@@ -701,7 +714,10 @@ const DEFAULT_FACET_SIZE: usize = 10;
 fn normalize_facet(facet: &FacetInput, schema: &IndexSchema) -> Result<Facet> {
    let field_name = facet.field.clone();
 
-   let Some(column) = schema.fields.get(&facet.field).and_then(FieldDefinition::fast_value_kind) else {
+   let is_entry_field = schema.is_entry_field(&facet.field);
+   let declared = schema.fields.get(&facet.field).and_then(FieldDefinition::fast_value_kind);
+
+   let Some(column) = declared.or(is_entry_field.then_some(FastValueKind::Keyword)) else {
       return Err(invalid(format!("facet field must be a fast keyword, date, or number field: {}", facet.field)));
    };
 
@@ -716,7 +732,7 @@ fn normalize_facet(facet: &FacetInput, schema: &IndexSchema) -> Result<Facet> {
          return Err(invalid(format!("facet size must be an integer from 1 to {MAX_FACET_ENTRIES}: {}", facet.field)));
       }
 
-      return Ok(Facet { field: field_name, column, kind: FacetKind::Values { size: size as usize } });
+      return Ok(Facet { field: field_name, column, is_entry_field, kind: FacetKind::Values { size: size as usize } });
    }
 
    if facet.size.is_some() {
@@ -735,7 +751,7 @@ fn normalize_facet(facet: &FacetInput, schema: &IndexSchema) -> Result<Facet> {
       .map(|range| Ok(FacetRange { key: range.key.clone(), bounds: to_bounds([&range.gt, &range.gte, &range.lt, &range.lte], is_date)? }))
       .collect::<Result<Vec<_>>>()?;
 
-   Ok(Facet { field: field_name, column, kind: FacetKind::Numbers { ranges } })
+   Ok(Facet { field: field_name, column, is_entry_field: false, kind: FacetKind::Numbers { ranges } })
 }
 
 const MAX_SORT_KEYS: usize = 8;

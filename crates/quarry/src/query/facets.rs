@@ -56,6 +56,19 @@ struct SegmentColumn {
    column: Option<Arc<FastValueColumn>>,
    strings: Option<Arc<Vec<String>>>,
    ordinals: Vec<u32>,
+
+   /// The segment, when the column holds an entry field: a document then counts the
+   /// values of its matched entries, each value once.
+   by_entry: Option<Arc<SegmentState>>,
+}
+
+impl SegmentColumn {
+   fn list_keyword_ids(&self, column: &FastValueColumn, ordinal: u32) -> Result<Vec<u32>> {
+      match &self.by_entry {
+         Some(segment) => segment.list_matched_keyword_ids(column, ordinal),
+         None => Ok(column.keyword_ids(ordinal)?.collect()),
+      }
+   }
 }
 
 /// Count each facet over the candidates, given as (segment index, ordinal) pairs, each
@@ -74,11 +87,12 @@ pub async fn count_facets(facets: &[Facet], documents: &[(usize, u32)], segments
 
    for facet in facets {
       let columns: Vec<SegmentColumn> = groups
-         .values()
-         .map(|positions| {
+         .iter()
+         .map(|(&segment_index, positions)| {
             let (column, strings) = loaded.next().unwrap();
+            let by_entry = facet.is_entry_field.then(|| Arc::clone(&segments[segment_index]));
 
-            SegmentColumn { column, strings, ordinals: positions.iter().map(|&position| documents[position].1).collect() }
+            SegmentColumn { column, strings, ordinals: positions.iter().map(|&position| documents[position].1).collect(), by_entry }
          })
          .collect();
 
@@ -95,7 +109,8 @@ fn count_values(field: &str, size: usize, columns: &[SegmentColumn]) -> Result<F
    let mut counts: HashMap<&str, usize> = HashMap::new();
    let mut missing = 0;
 
-   for SegmentColumn { column, strings, ordinals } in columns {
+   for segment_column in columns {
+      let SegmentColumn { column, strings, ordinals, .. } = segment_column;
       let (Some(column), Some(strings)) = (column, strings) else {
          missing += ordinals.len();
          continue;
@@ -107,7 +122,7 @@ fn count_values(field: &str, size: usize, columns: &[SegmentColumn]) -> Result<F
       for &ordinal in ordinals {
          let mut has_value = false;
 
-         for id in column.keyword_ids(ordinal)? {
+         for id in segment_column.list_keyword_ids(column, ordinal)? {
             by_id[id as usize] += 1;
             has_value = true;
          }

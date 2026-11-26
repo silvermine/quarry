@@ -27,6 +27,7 @@ pub fn is_meta_section(relative_key: &str, kind: SegmentKind) -> bool {
    (relative_key == "dict/index.bin" && kind == SegmentKind::Delta)
       || relative_key == "children.bin"
       || relative_key == "aud/strings.json"
+      || relative_key == "aud/entries.bin"
       || relative_key == "aud/index.bin"
       || relative_key == "doc/offsets.bin"
       || is_partition_directory

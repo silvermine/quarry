@@ -58,6 +58,59 @@ oracle, so the two can never drift apart silently.
 caller's verified credentials, never from request parameters the end user controls. Quarry
 does not authenticate anyone; it enforces exactly the claims it is given.
 
+## Access entries
+
+Some documents appear in more than one place, and each place has its own audiences. For
+example, one article can be on a public shelf for members and on a staff shelf for
+editors. A search of the staff shelf must not return the article to a member.
+
+A schema that declares `entryFields` on its permission field ([schema](../schema.md)) lets
+a document hold a list of access entries. Each entry holds:
+
+   * Its own audiences.
+   * Its own values for the entry fields. An entry field is a keyword field that only
+     entries hold, such as the shelf and the path of the place.
+
+**The rule:** a document is eligible when one entry passes all of these tests together:
+
+   * A claim of the request satisfies one audience of the entry, by the predicate.
+   * The entry passes each filter of the request that names an entry field.
+
+A match of the claims on one entry and a match of a filter on a different entry does not
+make the document eligible. This applies to `noneOf` also: the document passes when one
+entry that the claims can see holds none of the values. Filters on the fields of the
+document are not changed, and all of them must pass too.
+
+Other rules:
+
+   * A document with no entries is stored as one entry with no audiences and no values, so
+     `defaultVisibility` decides it. Such an entry fails an `anyOf` or `startsWith` filter
+     on an entry field.
+   * An entry with no audiences follows `defaultVisibility`.
+   * A document holds at most 65,535 entries, and an entry at most 65,535 audiences.
+   * With entry fields, a document's audiences go in its entries. An upsert with
+     `audiences` of its own is refused.
+   * A result reports the entries through which the caller reaches each document
+     ([query](../query.md#response)).
+
+**Storage.** A segment of such an index numbers its entries in document order, from 0. The
+bitmaps of the audience groups and the unlabeled bitmap then mark entry numbers, not
+document ordinals. Three more things are stored:
+
+   * `aud/entries.bin` holds the number of entries of each document, in the format of the
+     [child map](document-store.md). It is bundled into the
+     [segment metadata](README.md#segment-metadata), and the manifest names it as
+     `audiences.entries`.
+   * Each entry field has a [keyword column](fast-values.md) with one record for each
+     entry, `fast/{field}.bin`, and its string table. The manifest lists the column in
+     `fast`, with the columns of the document fields.
+   * The source row of a document holds its `entries`, so a merge writes them again.
+
+**At query time** the visibility bitset has one bit for each entry. A second bitset, one
+bit for each document, marks the documents that have a visible entry, and a request with
+no entry filter tests only that bit. With an entry filter, the first test of a document
+looks at each of its entries, and the result is kept for the request.
+
 ## String table
 
 `aud/strings.json` is a JSON array of strings in the segment; a string's ID is its index

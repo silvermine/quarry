@@ -18,6 +18,7 @@ ranking's plan, where it is that pair in one segment; its entry gives both sense
 | Analysis | Turning raw text into normalized tokens (tokenization, normalization, stemming). It happens outside Quarry, in producers and the query caller | [Producers](producers.md) |
 | Analysis fingerprint | An opaque value, per field variant, that identifies the analysis a producer used. The builder counts fingerprints in commit records that differ from the manifest's; only a replace changes the manifest's | [Producers](producers.md#the-commit-record) |
 | Anchor | A child's deep-link target, such as `#p12`, stored in the document store and returned with the best child | [Document store](formats/document-store.md) |
+| Access entry | One place of a document, with its own audiences and its own values for the entry fields. A document is eligible when one entry passes the claims and the entry filters together | [Permissions](formats/permissions.md#access-entries) |
 | `anyOf` | An attribute kind: the audience lists a set of strings, and a claim satisfies it when its value is one of them | [Permissions](formats/permissions.md) |
 | Approximate nearest neighbor (ANN) | Finding the stored vectors closest to a query vector approximately, but much faster than an exact scan | [Vectors](formats/vectors.md) |
 | Attribute | A named qualifier on an audience or claim, such as a region, declared in the schema with an ID from 0 to 15 and a kind, `exact` or `anyOf` | [Permissions](formats/permissions.md) |
@@ -96,6 +97,7 @@ ranking's plan, where it is that pair in one segment; its entry gives both sense
 | Embedded Metric Format (EMF) | A CloudWatch log-line format that carries both metrics and the full record. **Planned, not built:** the remote metrics sink that writes each record as one such line | [Observability](observability.md#sinks) |
 | Embedding | A model-produced numeric vector representing a text's meaning. It is computed outside Quarry | [Vectors](formats/vectors.md) |
 | Engine posting space | A field variant the engine writes itself, `{field}.kw` (indexed keywords). Its postings store impact 1, take no part in `impactScale`, and are never scored. [Keyword matching](ranking.md#keyword-matching) reads them. **Planned, not built:** a query that reads them as filters | [Lexical](formats/lexical.md#impacts) |
+| Entry field | A keyword field that the schema's permission field names in `entryFields`, and that only access entries hold | [Permissions](formats/permissions.md#access-entries) |
 | Epoch | One complete, immutable, numbered version of an index; epoch *N*'s manifest is commit-log entry *N* | [Builder](builder.md) |
 | Essential term | A query term whose cumulative score bound P_g[*i*], summed over its own segment's terms only, is not safely below the floor θ, so it can lift a new document of that segment into the results; its blocks are fetched unless their own bounds are safely below θ | [Ranking](ranking.md#rounds-1-and-2) |
 | Exact words first | The `match` mode `exactWordsFirst`: documents holding every exact token lead the word list only, and vector bonuses then merge with it | [Ranking](ranking.md#exact-words-first) |

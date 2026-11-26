@@ -80,6 +80,7 @@ for a hypothetical index of news articles.
          },
          "audiences": {                                // index and strings bundled
             "index": "aud/index.bin", "groups": "aud/groups.bin", "strings": "aud/strings.json"
+            // and "entries": "aud/entries.bin" (bundled) when the index has access entries
          },
          "objects": {                                 // no bundled keys
             "meta.bin": { "bytes": 191204, "crc64nvme": "wdLj9KW2x9g=" },
@@ -183,7 +184,7 @@ is complete: one entry for each of the epoch's
 | `fast` | [Fast-value columns](fast-values.md), keyed by field |
 | `vectors` | Per vector field: `rows`, `dims`, `i8Dims`, `partitions`, and the `binary`, `i8`, `rowmap`, and `partitionDir` objects ([vectors](vectors.md)) |
 | `docstore` | The [document store](document-store.md#row-groups): `rowsPerGroup`; `groups`, the number of row groups; `rows`, the object holding every group; and `offsets`, the [row group offsets](document-store.md#row-group-offsets-bsro) giving each group's byte range in `rows`. Each group's ordinal range follows from its number |
-| `audiences` | The [permission](permissions.md) `index`, `groups`, and `strings` objects |
+| `audiences` | The [permission](permissions.md) `index`, `groups`, and `strings` objects, and `entries`, the [entry map](permissions.md#access-entries), when the index has access entries |
 | `source` | The [source rows](document-store.md#source-rows) in ordinal order: `rowGroups`, each with `key`, `fromOrd`, and `toOrd`; on the durable tier only |
 | `objects` | Length (`bytes`) and checksum (`crc64nvme`) of every object in the segment, keyed by its path. Bundled keys are sections of `meta.bin`, not objects, so the table lists `meta.bin` in their place |
 

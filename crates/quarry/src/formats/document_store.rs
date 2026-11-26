@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 use crate::errors::{QuarryError, Result};
 use crate::formats::byte_writer::ByteWriter;
 use crate::formats::header::{read_header, write_header, Magic, HEADER_SIZE};
-use crate::formats::permissions::Audience;
+use crate::formats::permissions::{AccessEntry, Audience};
 use crate::formats::token_position::TokenList;
 use crate::schema::canonical_json::{write_js_key, write_js_string, JsJson};
 
@@ -296,6 +296,10 @@ pub struct SourceRow {
    pub children: Vec<SourceChild>,
    pub stored: Map<String, Value>,
    pub audiences: Vec<Audience>,
+
+   /// The document's access entries; a row of a document with none leaves the key out.
+   #[serde(default)]
+   pub entries: Vec<AccessEntry>,
 }
 
 fn deserialize_decimal_u64<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<u64, D::Error> {
@@ -340,6 +344,11 @@ impl JsJson for SourceRow {
       self.stored.write_js_json(out);
       write_js_key("audiences", false, out);
       self.audiences.write_js_json(out);
+
+      if !self.entries.is_empty() {
+         write_js_key("entries", false, out);
+         self.entries.write_js_json(out);
+      }
       out.push('}');
    }
 }

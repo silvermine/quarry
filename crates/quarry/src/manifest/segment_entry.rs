@@ -60,6 +60,10 @@ pub struct AudiencesRef {
    pub index: String,
    pub groups: String,
    pub strings: String,
+
+   /// The entry map, when the bitmaps mark access entries and not documents.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub entries: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

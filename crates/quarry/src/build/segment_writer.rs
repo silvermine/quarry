@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
 use crate::build::impacts::{get_bm25_score, get_idf, get_impact_scale, quantize_impact};
-use crate::build::word_list_writer::{build_word_list, list_visible, AudienceObjects};
+use crate::build::word_list_writer::{build_word_list, list_visible, AudienceObjects, WordListScope};
 use crate::errors::{QuarryError, Result};
 use crate::formats::byte_writer::ByteWriter;
 use crate::formats::crc64nvme::crc64nvme_base64;
@@ -30,7 +30,7 @@ use crate::formats::lexical::pairs::{choose_common_words, compare_utf16, list_te
 use crate::formats::lexical::positions::encode_position_region;
 use crate::formats::lexical::postings::{encode_posting_list, Posting, POSTINGS_PER_BLOCK};
 use crate::formats::lexical::term_key::{get_keyword_variant, get_term_key};
-use crate::formats::permissions::{build_string_table, encode_permission_index, encode_string_table, AttributeSpec, Audience};
+use crate::formats::permissions::{build_string_table, encode_permission_index, encode_string_table, AccessEntry, AttributeSpec, Audience};
 use crate::formats::segment_meta::{encode_segment_meta, is_meta_section};
 use crate::formats::token_position::{list_distinct_words, TokenPosition};
 use crate::formats::vectors::{
@@ -78,6 +78,9 @@ pub struct SegmentDocument {
    pub children: Vec<SegmentChild>,
    pub stored: Map<String, Value>,
    pub audiences: Vec<Audience>,
+
+   /// The document's access entries, when the schema declares entry fields.
+   pub entries: Vec<AccessEntry>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -821,7 +824,7 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
    }
 
    let permission = schema.fields.values().find_map(FieldDefinition::as_permission);
-   let mut visible: Option<Vec<bool>> = None;
+   let mut visible: Option<WordListScope> = None;
 
    if let Some(permission) = permission {
       let written = write_audiences(documents, schema, &mut files)?;
@@ -835,12 +838,14 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
             default_visibility: permission.default_visibility.into(),
          };
 
-         visible = Some(list_visible(&objects, &settings.claims, documents.len())?);
+         visible =
+            Some(WordListScope { units: list_visible(&objects, &settings.claims, written.unit_count)?, entry_base: written.entry_base });
       }
+      entry.fast.extend(written.columns);
       entry.audiences = Some(written.reference);
    }
 
-   if let Some(list) = build_word_list(documents, schema, visible.as_deref()) {
+   if let Some(list) = build_word_list(documents, schema, visible.as_ref()) {
       entry.words = Some(files.add("words.bin", encode_word_list(&list)));
    }
 
@@ -1374,6 +1379,12 @@ impl JsJson for SourceRowView<'_> {
       document.stored.write_js_json(out);
       out.push_str(",\"audiences\":");
       document.audiences.write_js_json(out);
+
+      if !document.entries.is_empty() {
+         out.push_str(",\"entries\":");
+         document.entries.write_js_json(out);
+      }
+
       out.push('}');
    }
 }
@@ -1399,22 +1410,91 @@ struct WrittenAudiences {
    reference: AudiencesRef,
    strings: Vec<String>,
    attributes: Vec<AttributeSpec>,
+
+   /// How many units the bitmaps mark: access entries when the schema declares entry
+   /// fields, documents otherwise.
+   unit_count: usize,
+
+   /// Each document's first entry, then the entry count, when the bitmaps mark entries.
+   entry_base: Option<Vec<u32>>,
+
+   /// The entry fields' columns, by field, with one record per entry.
+   columns: IndexMap<String, String>,
+}
+
+/// A document's access entries as the segment stores them: a document with none holds one
+/// entry with no audiences and no values, so the default visibility decides it.
+fn list_entries(document: &SegmentDocument) -> &[AccessEntry] {
+   static IMPLICIT: std::sync::OnceLock<[AccessEntry; 1]> = std::sync::OnceLock::new();
+
+   match document.entries.is_empty() {
+      true => IMPLICIT.get_or_init(|| [AccessEntry::default()]),
+      false => &document.entries,
+   }
+}
+
+fn write_entry_columns(entries: &[&AccessEntry], fields: &[String], files: &mut Files) -> IndexMap<String, String> {
+   let mut columns = IndexMap::new();
+
+   for field in fields {
+      let values: Vec<&[String]> = entries.iter().map(|entry| entry.fields.get(field).map(Vec::as_slice).unwrap_or(&[])).collect();
+      let encoded = encode_keyword_column(&values);
+      let strings = encoded.strings.to_js_json().into_bytes();
+
+      columns.insert(field.clone(), files.add(format!("fast/{field}.bin"), encoded.bytes));
+      files.add(format!("fast/{field}.strings.json"), strings);
+   }
+
+   columns
 }
 
 fn write_audiences(documents: &[SegmentDocument], schema: &IndexSchema, files: &mut Files) -> Result<WrittenAudiences> {
    let specs = SegmentState::list_attributes(schema);
-   let audiences: Vec<&[Audience]> = documents.iter().map(|document| document.audiences.as_slice()).collect();
+   let entry_fields = schema.list_entry_fields();
+   let entries: Vec<&AccessEntry> = documents.iter().flat_map(list_entries).collect();
+   let audiences: Vec<&[Audience]> = match entry_fields.is_empty() {
+      true => documents.iter().map(|document| document.audiences.as_slice()).collect(),
+      false => entries.iter().map(|entry| entry.audiences.as_slice()).collect(),
+   };
    let strings = build_string_table(&audiences);
    let encoded = encode_permission_index(&audiences, &specs, &strings)?;
    let strings_json = encode_string_table(&strings);
 
-   let reference = AudiencesRef {
+   let mut reference = AudiencesRef {
       index: files.add("aud/index.bin", encoded.index),
       groups: files.add("aud/groups.bin", encoded.groups),
       strings: files.add("aud/strings.json", strings_json),
+      entries: None,
    };
 
-   Ok(WrittenAudiences { reference, strings, attributes: specs })
+   if entry_fields.is_empty() {
+      return Ok(WrittenAudiences {
+         reference,
+         strings,
+         attributes: specs,
+         unit_count: documents.len(),
+         entry_base: None,
+         columns: IndexMap::new(),
+      });
+   }
+
+   let mut entry_base: Vec<u32> = Vec::with_capacity(documents.len() + 1);
+
+   entry_base.push(0);
+   for (ordinal, document) in documents.iter().enumerate() {
+      entry_base.push(entry_base[ordinal] + list_entries(document).len() as u32);
+   }
+
+   reference.entries = Some(files.add("aud/entries.bin", encode_child_map(&entry_base)));
+
+   Ok(WrittenAudiences {
+      reference,
+      strings,
+      attributes: specs,
+      unit_count: entries.len(),
+      entry_base: Some(entry_base),
+      columns: write_entry_columns(&entries, entry_fields, files),
+   })
 }
 
 #[cfg(test)]

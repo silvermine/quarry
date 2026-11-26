@@ -464,7 +464,11 @@ pub fn validate_survivor(document: &SegmentDocument, schema: &IndexSchema) -> st
 
    let permission = schema.fields.values().find_map(FieldDefinition::as_permission);
 
-   for audience in &document.audiences {
+   if let Some(name) = document.entries.iter().flat_map(|entry| entry.fields.keys()).find(|name| !schema.is_entry_field(name)) {
+      return Err(format!("entry field {name} is not declared"));
+   }
+
+   for audience in document.audiences.iter().chain(document.entries.iter().flat_map(|entry| &entry.audiences)) {
       let undeclared =
          audience.attributes.keys().find(|name| !permission.is_some_and(|field| field.attributes.contains_key(name.as_str())));
 

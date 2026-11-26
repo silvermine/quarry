@@ -14,7 +14,9 @@ the lists of the epoch's segments once per epoch.
      same rules a query uses ([permissions](permissions.md)). A word that only other
      documents hold is not listed, so a suggestion never names it.
    * For each keyword field in `wordList.facets`, a word also counts documents per field
-     value. A document with several values counts toward each.
+     value. A document with several values counts toward each. The field can be an
+     [entry field](permissions.md#access-entries). A document then counts toward the
+     values of its entries that `wordList.claims` can see.
    * A merged count adds the segments' counts. An updated document counts in its old
      segment too until a merge drops the old version, so counts are approximate between
      merges.

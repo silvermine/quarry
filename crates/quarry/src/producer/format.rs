@@ -15,10 +15,10 @@ use serde_json::{Map, Number, Value};
 
 use crate::build::segment_writer::{SegmentChild, SegmentDocument, Tokens};
 use crate::errors::QuarryError;
-use crate::formats::permissions::{Audience, AudienceAttribute};
+use crate::formats::permissions::{AccessEntry, Audience, AudienceAttribute};
 use crate::formats::token_position::{TokenList, MAX_ALTERNATIVES};
 use crate::ids::ksuid::is_ksuid;
-use crate::schema::index_schema::{AttributeKind, FieldDefinition, IndexSchema, Unit, Variant};
+use crate::schema::index_schema::{AttributeKind, FieldDefinition, IndexSchema, PermissionField, Unit, Variant};
 use crate::synonyms::compile::is_synonym_set_hash;
 
 /// The part and commit-record format version this library writes and reads.
@@ -35,6 +35,7 @@ pub const MAX_VERSION: u64 = (1 << 53) - 1;
 
 const MAX_ID_BYTES: usize = 512;
 const MAX_AUDIENCES: usize = 65_535;
+const MAX_ENTRIES: usize = 65_535;
 const MAX_ANY_OF: usize = 65_535;
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
@@ -117,6 +118,10 @@ pub struct Document {
    pub children: Vec<Child>,
    pub stored: Map<String, Value>,
    pub audiences: Vec<Audience>,
+
+   /// The document's access entries, when the schema declares entry fields; the document
+   /// then holds no audiences of its own.
+   pub entries: Vec<AccessEntry>,
 }
 
 impl Document {
@@ -244,6 +249,12 @@ pub fn encode_upsert(document: &Document, version: u64) -> Value {
       let audiences = document.audiences.iter().map(|audience| serde_json::to_value(audience).expect("audiences always serialize"));
 
       object.insert("audiences".to_string(), Value::Array(audiences.collect()));
+   }
+
+   if !document.entries.is_empty() {
+      let entries = document.entries.iter().map(|entry| serde_json::to_value(entry).expect("entries always serialize"));
+
+      object.insert("entries".to_string(), Value::Array(entries.collect()));
    }
 
    Value::Object(object)
@@ -495,6 +506,36 @@ impl<'a> ShapeCheck<'a> {
       }
    }
 
+   fn keywords_entry(&mut self, path: Vec<PathSegment<'a>>, value: &'a Value) {
+      if !value.as_array().is_some_and(|items| items.iter().all(Value::is_string)) {
+         self.push(path, "Invalid input");
+      }
+   }
+
+   fn audiences(&mut self, path: Vec<PathSegment<'a>>, value: Option<&'a Value>) {
+      let Some(audiences) = self.array(&path, value) else {
+         return;
+      };
+
+      for (index, audience) in audiences.iter().enumerate() {
+         self.audience(child_path(&path, PathSegment::Index(index)), audience);
+      }
+
+      if audiences.len() > MAX_AUDIENCES {
+         self.push(path, format!("Too big: expected array to have <={MAX_AUDIENCES} items"));
+      }
+   }
+
+   fn entry(&mut self, path: Vec<PathSegment<'a>>, value: &'a Value) {
+      let Some(object) = self.object(&path, value) else {
+         return;
+      };
+
+      self.audiences(child_path(&path, PathSegment::Key("audiences")), object.get("audiences"));
+      self.record(child_path(&path, PathSegment::Key("fields")), object.get("fields"), Some(ShapeCheck::keywords_entry));
+      self.unrecognized(path, object, &["audiences", "fields"]);
+   }
+
    fn audience(&mut self, path: Vec<PathSegment<'a>>, value: &'a Value) {
       let Some(object) = self.object(&path, value) else {
          return;
@@ -525,7 +566,7 @@ impl<'a> ShapeCheck<'a> {
          return self.unrecognized(vec![], object, &["id", "op", "version"]);
       }
 
-      self.upsert_body(object, &["id", "op", "version", "fields", "vectors", "children", "stored", "audiences"]);
+      self.upsert_body(object, &["id", "op", "version", "fields", "vectors", "children", "stored", "audiences", "entries"]);
    }
 
    /// Check a document: an upsert without its `op` and `version`.
@@ -535,7 +576,7 @@ impl<'a> ShapeCheck<'a> {
       };
 
       self.string(vec![PathSegment::Key("id")], object.get("id"), true, true);
-      self.upsert_body(object, &["id", "fields", "vectors", "children", "stored", "audiences"]);
+      self.upsert_body(object, &["id", "fields", "vectors", "children", "stored", "audiences", "entries"]);
    }
 
    /// Check what an upsert carries besides its ID and version; `known` lists every key the
@@ -554,15 +595,17 @@ impl<'a> ShapeCheck<'a> {
 
       self.record(vec![PathSegment::Key("stored")], object.get("stored"), None);
 
-      let audiences_path = vec![PathSegment::Key("audiences")];
+      self.audiences(vec![PathSegment::Key("audiences")], object.get("audiences"));
 
-      if let Some(audiences) = self.array(&audiences_path, object.get("audiences")) {
-         for (index, audience) in audiences.iter().enumerate() {
-            self.audience(child_path(&audiences_path, PathSegment::Index(index)), audience);
+      let entries_path = vec![PathSegment::Key("entries")];
+
+      if let Some(entries) = self.array(&entries_path, object.get("entries")) {
+         for (index, entry) in entries.iter().enumerate() {
+            self.entry(child_path(&entries_path, PathSegment::Index(index)), entry);
          }
 
-         if audiences.len() > MAX_AUDIENCES {
-            self.push(audiences_path, format!("Too big: expected array to have <={MAX_AUDIENCES} items"));
+         if entries.len() > MAX_ENTRIES {
+            self.push(entries_path, format!("Too big: expected array to have <={MAX_ENTRIES} items"));
          }
       }
 
@@ -932,10 +975,43 @@ fn parse_audiences(audiences: Option<&Value>, schema: &IndexSchema, line: Option
       return fail("the schema declares no permission field, so documents cannot carry audiences", line);
    }
 
+   if !audiences.is_empty() && !schema.list_entry_fields().is_empty() {
+      return fail("the schema declares entry fields, so a document's audiences go in its entries", line);
+   }
+
    let empty = IndexMap::new();
    let declared = permission.map_or(&empty, |field| &field.attributes);
 
    audiences.iter().map(|audience| parse_audience(audience, declared, line)).collect()
+}
+
+fn parse_entry(entry: &Value, permission: &PermissionField, line: Option<u64>) -> FormatResult<AccessEntry> {
+   let audiences = entry.get("audiences").and_then(Value::as_array).into_iter().flatten();
+   let mut fields = IndexMap::new();
+
+   for (name, values) in entry.get("fields").and_then(Value::as_object).into_iter().flatten() {
+      if !permission.entry_fields.contains(name) {
+         return fail(format!("undeclared entry field: {name}"), line);
+      }
+
+      fields.insert(name.clone(), values.as_array().into_iter().flatten().filter_map(|item| item.as_str().map(str::to_string)).collect());
+   }
+
+   Ok(AccessEntry {
+      audiences: audiences.map(|audience| parse_audience(audience, &permission.attributes, line)).collect::<FormatResult<_>>()?,
+      fields,
+   })
+}
+
+fn parse_entries(entries: Option<&Value>, schema: &IndexSchema, line: Option<u64>) -> FormatResult<Vec<AccessEntry>> {
+   let entries = entries.and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+   let permission = schema.fields.values().find_map(FieldDefinition::as_permission).filter(|field| !field.entry_fields.is_empty());
+
+   match permission {
+      Some(permission) => entries.iter().map(|entry| parse_entry(entry, permission, line)).collect(),
+      None if entries.is_empty() => Ok(Vec::new()),
+      None => fail("the schema declares no entry fields, so documents cannot carry entries", line),
+   }
 }
 
 fn get_version(value: &Value) -> u64 {
@@ -975,6 +1051,7 @@ pub fn parse_operation(value: &Value, schema: &IndexSchema, line: Option<u64>) -
    document.children = parse_children(value.get("children"), schema, line)?;
    document.stored = value.get("stored").and_then(Value::as_object).cloned().unwrap_or_default();
    document.audiences = parse_audiences(value.get("audiences"), schema, line)?;
+   document.entries = parse_entries(value.get("entries"), schema, line)?;
 
    Ok(ParsedOperation::Upsert { id, version, line: line_number, document })
 }
@@ -1067,6 +1144,7 @@ impl Document {
 
       let children = value.get("children").and_then(Value::as_array).into_iter().flatten().map(decode_json_child);
       let audiences = value.get("audiences").cloned().map_or(Ok(Vec::new()), serde_json::from_value);
+      let entries = value.get("entries").cloned().map_or(Ok(Vec::new()), serde_json::from_value);
 
       Ok(Document {
          id: value.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -1075,6 +1153,7 @@ impl Document {
          children: children.collect::<FormatResult<_>>()?,
          stored: value.get("stored").and_then(Value::as_object).cloned().unwrap_or_default(),
          audiences: audiences.map_err(|err| QuarryError::InvalidRequest(format!("invalid audiences: {err}")))?,
+         entries: entries.map_err(|err| QuarryError::InvalidRequest(format!("invalid entries: {err}")))?,
       })
    }
 }
