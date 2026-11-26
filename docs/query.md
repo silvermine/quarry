@@ -96,7 +96,7 @@ a warm worker, each box other than the vector reads is a cache hit and costs not
 
 The query side of Quarry is two library entry points:
 
-   * `search(index_id, request)` returns hits and read counts ([response](#response)).
+   * `search(request)` returns hits and read counts ([response](#response)).
    * `get(index, ids, epoch, claims)` returns documents by ID ([get by ID](#get-by-id)).
 
 Search and get are a **trusted internal library API**. The program that calls them
@@ -651,8 +651,9 @@ The engine never clamps or ignores an out-of-range value.
      `from + k` must not be more than 1,000.
    * `depth` must be an integer of at least `from + k` and at most 10,000. `vectorDepth`
      must be an integer of at least `from + k` and at most `depth`.
-   * A request must have `tokens`, `vector`, `vectors`, a `keywordMatch`, or a combination,
-     or a `sort`. With only one list, the other list is empty and fusion ranks by that one
+   * A request must have `tokens`, one of `vector` and `vectors`, a `keywordMatch`, or a
+     `sort`. It can have `tokens` together with `vector` or `vectors`, but never both of
+     those two. With only one list, the other list is empty and fusion ranks by that one
      list.
    * Every field in `fields`, `boosts`, `vector`, and `filters` must exist in the schema
      with a suitable kind. The length of a vector must match the `dims` of the field.
@@ -670,7 +671,8 @@ The engine never clamps or ignores an out-of-range value.
      0 to below 1. A `fusion.unknownWord` must name a variant that the schema has, and its
      weights must be at least 0.
    * **Exact modes.** A `match` of `exactFirst`, `exactWordsFirst`, or `exact` must have
-     tokens for at least one variant that the schema declares `exact`.
+     tokens for at least one variant that the schema declares `exact`. A `match` of
+     `exactWordsFirst` cannot have a `vector` ([Ranking](ranking.md#exact-words-first)).
    * In one variant, the scoring plan uses each distinct token once. Repeated tokens still
      count in the `adjacent` phrase check, which uses the token sequence as given. Pair
      terms and the `proximity` phrase check use distinct words: entries that hold the same
@@ -901,8 +903,9 @@ three things ([Ranking](ranking.md)):
    * The vector oversample is up to `vectorOversample` × the vector list's depth rows.
    * Only the first `depth` documents of each list are fused.
 
-A request can set `depth`. By default, it is max(100, `from` + `k`). The vector list also
-keeps `depth` documents, unless the request or the schema sets a smaller `vectorDepth`. In
+A request can set `depth`. By default, it is max(`queryDefaults.depth`, `from` + `k`), or
+max(100, `from` + `k`) when the schema sets no depth. The vector list also keeps `depth`
+documents, unless the request or the schema sets a smaller `vectorDepth`. In
 that case, a deep word list, for a large rescore window, runs together with a shallow
 vector list. A smaller vector depth rescores fewer vector rows. But the binary scan still
 covers at least `vectorScanTarget` rows, so a caller that wants a cheaper scan also
@@ -1070,7 +1073,7 @@ nothing to read costs nothing.
 | 1 | Posting lists of up to 32 KiB in full, and heads of longer lists (every list in full in a segment scored exhaustively); visibility data (the permission groups the claims name, filter columns, and tombstones); document ID map entries for pins; probed partition ranges of the binary signature matrix and their row map entries | Not cached |
 | 2 | Blocks of blocked lists that can still matter (none in a segment scored exhaustively); int8 rows of vector candidates | Not cached |
 | 2B | Child-unit blocks still unread for candidates that can reach θ | The breadth-bonus cap is greater than 0 and round 2 pruned such blocks |
-| E | Posting blocks of each exact token that can hold a candidate's units, when not already fetched | `match` is `exactFirst` or `exact` |
+| E | Posting blocks of each exact token that can hold a candidate's units, when not already fetched | `match` is `exactFirst`, `exactWordsFirst`, or `exact` |
 | 3 | Position groups (and their posting blocks, when not already fetched) for candidates in the phrase window; for a child-unit field, the group holding the best child, or every group whose block intersects the child range of a document with no best child | Phrase rescore is on and some positions-enabled variant has two or more query tokens (two or more distinct ones in `proximity` mode) |
 | 4 | Document store row groups for the returned page, one ranged read of `doc/rows.bin` each | Not cached |
 
@@ -1099,12 +1102,12 @@ window. The IDs of all such runs load together, in one round, never one run at a
 
 **The round bound.** A query runs at most four dependent rounds for the query itself (1,
 2, 3, and 4). A cold worker runs at most four more rounds first (C1 to C4) to find the
-epoch, its directories, and the dictionary blocks. That is at most eight rounds in all.
-Two conditional rounds can add one each: round 2B, with a breadth bonus, and round E, in
-an exact match mode. A warm worker with everything cached runs zero rounds for a query
-without a vector. A vector query still reads its vector ranges in rounds 1 and 2. All the
-reads of a round go to the serving tier, but not the reads of C1 and C2. Those go to the
-durable tier, where the commit log is.
+epoch, its directories, and the dictionary blocks. That is at most eight rounds. Two
+conditional rounds can add one each: round 2B, with a breadth bonus, and round E, in an
+exact match mode. Thus the maximum is ten rounds. A warm worker with everything cached
+runs zero rounds for a query without a vector. A vector query still reads its vector
+ranges in rounds 1 and 2. All the reads of a round go to the serving tier, but not the
+reads of C1 and C2. Those go to the durable tier, where the commit log is.
 
 Rounds are a budget that an implementation must stay within. **Planned, not built:**
 testing helpers that record each read with its round. With them, a read-budget test can

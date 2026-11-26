@@ -122,6 +122,8 @@ segment:
    * `children.bin`, the [child map](#the-child-map-bscm)
    * `aud/strings.json` and `aud/index.bin`, the [permission string table](permissions.md)
      and [index](permissions.md#index-bspx)
+   * `aud/entries.bin`, the [entry map](permissions.md#access-entries), in an index that
+     has access entries
    * `doc/offsets.bin`, the [row group offsets](document-store.md#row-group-offsets-bsro)
    * every `vec/{field}/partitions.bin`, the
      [partition directories](vectors.md#partition-directory-bsvp)

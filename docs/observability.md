@@ -2,7 +2,8 @@
 
 Every build and every garbage collection returns one structured record of what it did. The
 engine core produces these records but does not decide where they go. The `quarry` command
-prints each record as JSON, and the Lambda build host logs and returns its own records.
+prints each record as JSON, and the Lambda build and gc hosts log and return their own
+records.
 
 **Planned, not built:** the rest of the contract in this document. That contract has two
 parts:
@@ -45,7 +46,7 @@ Every record carries:
 | `type` | `query`, `build`, or `gc` |
 | `traceId` | An identifier that ties the record to the host's request or invocation |
 | `indexId` | The index |
-| `epoch` | The epoch the operation read, or for a build, the epoch it built or tried to build |
+| `epoch` | The epoch the operation read. For a build, the epoch it built or tried to build. For a collection, the newest epoch that the run found, or 0 when the index has no log entry |
 | `mode` | The [run mode](run-modes.md): `local`, `local-remote`, or `remote` |
 | `startedAt` | When the operation started, in milliseconds since the Unix epoch, from the engine's [clock](storage.md#clock) |
 | `wallMs` | Elapsed wall time |
@@ -146,8 +147,8 @@ against a local index would produce this record (the values are only examples):
 ## Sinks
 
 **Planned, not built:** every sink in this section. Today, the `quarry` command prints
-each build and collection record to standard output as JSON. The Lambda build host writes
-its records to its log and returns them.
+each build and collection record to standard output as JSON. The Lambda build and gc
+hosts write their records to their logs and return them.
 
 | Mode | Sink | What it does |
 | --- | --- | --- |

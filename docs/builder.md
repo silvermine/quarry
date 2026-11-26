@@ -622,8 +622,8 @@ One builder invocation builds one index. It can commit several epochs before it 
         every line passes [validation](producers.md#validation). A failure of any check
         rejects the whole transaction. The builder writes a quarantine report (see
         [quarantine](producers.md#quarantine)), which names the part when a part is the
-        cause. The builder applies none of the transaction, and treats it as applied. A
-        missing or truncated part rejects the transaction in the same way.
+        cause. The builder applies none of the transaction, and treats its commit record
+        as handled. A missing or truncated part rejects the transaction in the same way.
       * **Rebuild (a replace):** Read the replace as above, against its own schema. The
         deletes of the replace are evaluated against epoch N. Its implicit filter delete
         at the replace version removes every document whose version is less than the
@@ -699,7 +699,7 @@ One builder invocation builds one index. It can commit several epochs before it 
 
         When `mergeFailureLimit` attempts with `maxTransactions` 1 and the same `first`
         have failed, the next attempt rejects that transaction with reason `build
-        failure`. It treats the transaction as applied, so the index continues. The same
+        failure`. It treats the commit record as handled, so the index continues. The same
         applies to a transaction over the caps, whose attempts are delta claims that name
         it. Such a transaction is also rejected when any of its stored tasks has
         `mergeFailureLimit` [failed attempts](#attempts-and-rejection). The next epoch
@@ -896,7 +896,7 @@ the host:
 
 | Mode | How the rebuild runs | Use it when |
 | --- | --- | --- |
-| `single` | The four passes in one invocation, holding nothing between passes but the counts (the default) | The host has no time limit, or the index rebuilds well within one |
+| `single` | Every pass in one invocation, holding nothing between passes but the counts (the default) | The host has no time limit, or the index rebuilds well within one |
 | `serial` | Stored tasks, one at a time; an invocation starts tasks until `rebuild_budget_millis` has passed, then returns `inProgress`, and the next invocation continues | The host has a time limit and the rebuild can take as many invocations as it needs |
 | `parallel` | Stored tasks, every task of a stage at once, through the host's `run_rebuild_tasks` hook, a method of its `BuilderHost` (each task runs as `Engine::run_rebuild_task` on any worker); without that hook, counting tasks run a few at a time in the builder itself and write tasks one at a time, since each holds a slice in memory. The `quarry` command's `--rebuild-workers` option runs that many tasks at once | The rebuild should finish quickly, and the host can run many workers |
 

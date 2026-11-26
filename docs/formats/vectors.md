@@ -35,7 +35,8 @@ speed. Thus signatures are a good prefilter.
 Sign-bit quantization is a published technique with known properties. The quantity of
 ranking quality that it keeps depends on the embedding model. For that reason, Quarry
 never ranks by Hamming distance alone. The binary stage only nominates candidates,
-oversampled to eight times the query's `depth`, and the int8 stage puts them in order.
+oversampled to `vectorOversample` times the query's depth (8 times by default), and the
+int8 stage puts them in order.
 
 ## Why int8 rescore vectors
 

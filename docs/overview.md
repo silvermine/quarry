@@ -119,7 +119,7 @@ needs. The [architecture](architecture.md) describes each component.
    └──────────────┘                                         └──────────────────┘
 ```
 
-*Producers and builders only write to storage, and query workers only read from it.
+*Producers and builders write to storage, and query workers only read from it.
 Nothing connects them directly. Query workers list the commit log on the durable tier one
 time in each refresh interval, and they read blocks from the serving tier.*
 
@@ -195,7 +195,7 @@ collection, and scoring.
       fields. **Planned, not built:** a [query record](observability.md#query-records)
       that describes the work done.
 
-Every arrow inside a round is issued in parallel, and a round that has nothing to fetch
+Every read inside a round is issued in parallel, and a round that has nothing to fetch
 costs nothing. A query runs a small, fixed number of dependent rounds against storage (the
 bound is in [query execution](query.md#rounds)). A cold worker adds rounds for these
 tasks:
@@ -259,8 +259,8 @@ The [producers](producers.md) and [builder](builder.md) documents specify each s
       builder finds the old copy of each replaced or deleted document through the document
       ID maps of the segments. It writes a new delta segment over the upserted documents,
       and writes tombstones for the old copies. An invalid transaction is rejected whole,
-      quarantined with a report, and treated as applied. Thus a bad transaction never
-      stalls the index.
+      quarantined with a report, and its commit record is treated as handled. Thus a bad
+      transaction never stalls the index.
    6. **Mirror.** The builder writes every new object to the durable tier first. Then it
       copies the objects that queries read to the serving tier and verifies the checksum
       of each copy.
@@ -332,9 +332,9 @@ The hosts are thin. The local host is the `quarry` command-line tool. The remote
 Lambda functions that storage events and schedules trigger, or that are invoked directly.
 Wall-clock latency is validated remotely, from the same region as the buckets.
 
-**Planned, not built:** a guard on performance in local mode. In that mode, a counting
-store records every read, so tests can assert read budgets (dependent rounds, requests,
-and bytes) for cold and warm queries ([testing](testing.md#read-budget-tests)).
+**Planned, not built:** a guard on performance in local mode. A counting store, which
+exists, records every read. With it, tests can then assert read budgets (dependent rounds,
+requests, and bytes) for cold and warm queries ([testing](testing.md#read-budget-tests)).
 
 ## Planned, not built
 

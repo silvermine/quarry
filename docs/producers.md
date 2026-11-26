@@ -159,8 +159,8 @@ Four accessors read an open transaction and do not change it:
 
 ### Shortcuts
 
-Three shortcuts each open, fill, and commit a single transaction, and return its commit
-ID:
+Three shortcuts each open, fill, and commit a single transaction. The first two return
+its commit ID:
 
    * **`Producer::write(index, operations)`** commits a list of upserts, deletes, and
      filter deletes.
@@ -622,6 +622,11 @@ A **delete** names the document and a version:
 | `stored` | An object of JSON values, one per stored field |
 | Audiences | An array of at most 65,535 records. Each record has a `type` string, an optional `value` string (a record without one matches claims of its type with any value; see [permissions](formats/permissions.md)), and optional `attributes`. `attributes` maps each attribute name declared in the schema to a string (an `exact` attribute) or a non-empty array of at most 65,535 strings (an `anyOf` attribute). Duplicate `anyOf` values are removed |
 
+Audience attributes have only these two kinds. Quarry has no concept of expiry. A
+time-limited grant is the caller's responsibility: the caller stops issuing or sending the
+related claim at query time. A producer that wants a document to stop being visible after
+a date upserts it again with new audiences, or deletes it, when that date arrives.
+
 ### Token positions
 
 The index of an entry in a variant's array is the position of the entry. Positions are
@@ -648,11 +653,6 @@ position, and an index records only the position of a token. Send multi-word syn
 that leaves gaps at punctuation) groups its tokens by position and sends them in order.
 Its position numbers are not sent.
 
-Audience attributes have only these two kinds. Quarry has no concept of expiry. A
-time-limited grant is the caller's responsibility: the caller stops issuing or sending the
-related claim at query time. A producer that wants a document to stop being visible after
-a date upserts it again with new audiences, or deletes it, when that date arrives.
-
 ## Quarantine
 
 A builder rejects a transaction that fails [validation](#validation). It also rejects a
@@ -660,7 +660,7 @@ transaction that fails to build `mergeFailureLimit` times on its own (reason
 `build failure`; see [the builder loop](builder.md#the-builder-loop), step 5). The builder
 writes a report to `indexes/{indexId}/quarantine/{commitKsuid}-{reportKsuid}.json`. The
 report is keyed by the commit ID, and has a new report KSUID every time. The builder
-treats the transaction as applied: its commit record moves into the state object's
+treats the commit record as handled: the record moves into the state object's
 `recent` list like any applied commit record. The record is thus never read again and
 never stalls the index. A rejected future-dated commit record goes into `futureDated`
 instead (see [the window](builder.md#the-window)). `status` returns the report as

@@ -108,7 +108,7 @@ bitmaps of the audience groups and the unlabeled bitmap then mark entry numbers,
 document ordinals. Three more things are stored:
 
    * `aud/entries.bin` holds the number of entries of each document, in the format of the
-     [child map](document-store.md). It is bundled into the
+     [child map](README.md#the-child-map-bscm). It is bundled into the
      [segment metadata](README.md#segment-metadata), and the manifest names it as
      `audiences.entries`.
    * Each entry field has a [keyword column](fast-values.md) with one record for each
@@ -158,7 +158,9 @@ counts as a value of its own. The file is exactly 24 + 16 × groups bytes.
 `aud/groups.bin` holds the audiences and their bitmaps. After the
 [file header](README.md#file-header) (record count 0), it holds the unlabeled bitmap, then
 each group in index order. Every bitmap is a Roaring bitmap in the portable serialization
-([tombstones](tombstones.md)) of segment-local document ordinals.
+([tombstones](tombstones.md)) of segment-local document ordinals. In an index that has
+[access entries](#access-entries), each bitmap holds entry numbers and not document
+ordinals.
 
 The **unlabeled bitmap** holds every document with no audiences. Such a document follows
 the schema's `defaultVisibility`: `public` means that everyone can see it, and `none`

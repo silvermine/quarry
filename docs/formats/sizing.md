@@ -94,7 +94,8 @@ A hypothetical index of news articles, after a merge, in one base segment:
 
 ### What one query reads
 
-For a query with a `depth` of 100 and the default `vectorScanTarget` of 48,000
+For a query with a `depth` of 100, the default `vectorOversample` of 8, the engine's fixed
+factor of 6 for the scan, and the default `vectorScanTarget` of 48,000
 ([ranking](../ranking.md#vector-retrieval)):
 
    * **Vector candidates.** The oversample is min(*R*, 8 × 100) = 800 rows, and the scan
@@ -125,7 +126,7 @@ For a query with a `depth` of 100 and the default `vectorScanTarget` of 48,000
 
 A fully warm worker for this index would hold:
 
-   * The segment metadata (about 1.28 MB, which includes the partition directory, the
+   * The segment metadata (about 1.13 MB, which includes the partition directory, the
      child map, and the permission index).
    * The other per-segment visibility data that it reads for candidates: fast-value
      columns and tombstones, about 18 MB, plus 125,000 bytes of visibility bitset for each

@@ -87,8 +87,9 @@ The `docstore` of the segment entry gives:
    * `offsets`, the [row group offsets](#row-group-offsets-bsro), `doc/offsets.bin`.
 
 Group *i* holds segment-local ordinals *i* × `rowsPerGroup` to min(`docCount`, (*i* + 1) ×
-`rowsPerGroup`) − 1. Groups are contiguous and cover every ordinal in the segment. A row
-group holds at most 2,000 rows.
+`rowsPerGroup`) − 1. Groups are contiguous and cover every ordinal in the segment. The
+builder writes a `rowsPerGroup` of 128. The format permits at most 2,000 rows in a row
+group.
 
 ## Row group offsets (BSRO)
 

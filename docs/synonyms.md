@@ -61,7 +61,7 @@ rules with the producer's own analysis:
 ```rust
 let rules = parse_solr_synonyms(&text)?;
 let warnings = lint_synonym_rules(&rules);
-let set = compile_synonym_set(&rules, &[ ("exact", analyze_exact), ("stem", analyze_stemmed) ])?;
+let set = compile_synonym_set(&rules, &[ ("exact", analyze_exact), ("loose", analyze_stemmed) ])?;
 let hash = producer.write_synonyms("articles", set).await?;
 ```
 
@@ -84,7 +84,7 @@ The compiled set is JSON:
          { "from": [ "gray" ], "to": [ [ "grey" ] ] },
          { "from": [ "grey" ], "to": [ [ "gray" ] ] }
       ],
-      "stem": [
+      "loose": [
          { "from": [ [ "boxes", "box" ] ], "to": [ [ [ "crates", "crate" ] ] ] }
       ]
    }
@@ -111,9 +111,10 @@ score as one word ([Scoring](#scoring)).
 ## Configuring an index
 
 A producer stores a compiled set with `Producer::write_synonyms(index, set)`. The call
-writes the set to `changes/{index}/synonyms/{sha256}.json` in the durable tier, beside the
-index's transactions, commits a transaction that selects the set, and returns the hash.
-The name is the lowercase hexadecimal SHA-256 digest of the set's canonical JSON bytes.
+writes the set to `changes/{indexId}/synonyms/{sha256}.json` in the durable tier, beside
+the index's transactions, commits a transaction that selects the set, and returns the
+hash. The name is the lowercase hexadecimal SHA-256 digest of the set's canonical JSON
+bytes.
 The hash is `sha256:` followed by that digest. A second write of the same set therefore
 names the same object with the same bytes. Like every producer write, the set goes under
 `changes/`; producers never write the index tree. The set takes effect when a transaction
@@ -135,7 +136,7 @@ with its settings and operations.
 
 The builder looks for the set in the index tree first, where an earlier epoch can already
 hold it, and then under `changes/`. Before it commits, the first epoch that names a set
-copies the set to `indexes/{index}/synonyms/{sha256}.json` on the durable tier, and then
+copies the set to `indexes/{indexId}/synonyms/{sha256}.json` on the durable tier, and then
 to the serving tier with the epoch's other new objects. The manifest records the set's
 hash as `synonyms` and lists the index tree's copy in its `objects`.
 
@@ -199,5 +200,5 @@ request sends it: a unit earns only its best form.
 
 `synonymWeight` and `maxExpansions` come from the schema's `queryDefaults` (0.5 and 16),
 and a request can override the weight ([Query execution](query.md#request)). Synonyms are
-off when the weight is 0, in `exact` match mode, and in the exact list of `exactFirst`
-mode ([Ranking](ranking.md#exact-matching)).
+off when the weight is 0, in `exact` match mode, and in the exact list of the
+`exactFirst` and `exactWordsFirst` modes ([Ranking](ranking.md#exact-matching)).

@@ -420,7 +420,7 @@ commit and begin KSUIDs. A fixed clock makes builds reproducible in tests
 ## S3 adapter
 
 The S3 adapter, in the `quarry` crate behind its `s3` feature, implements `BlobStore` on
-Amazon S3. Only that feature depends on the AWS SDK.
+Amazon S3. In the `quarry` crate, only that feature depends on the AWS SDK.
 
 | Operation | S3 call | Notes |
 | --- | --- | --- |
@@ -442,9 +442,9 @@ step 5).
 order, supports conditional writes, and sends event notifications. The serving tier is an
 S3 Express One Zone directory bucket in the same region as the query workers, which gives
 single-digit-millisecond reads. Directory buckets do not list in key order. For that
-reason, no protocol lists the serving tier. The data in the serving tier is in one
-Availability Zone. That is acceptable, because every serving object has a durable copy and
-can be copied again.
+reason, no protocol lists the serving tier in key order. The data in the serving tier is
+in one Availability Zone. That is acceptable, because every serving object has a durable
+copy and can be copied again.
 
 **Bucket policy.** No engine object is ever overwritten. Thus, the policy of the durable
 bucket should deny any `PutObject` that has no `If-None-Match`. Then no program, the

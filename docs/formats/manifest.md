@@ -232,7 +232,7 @@ objects:
 ## Manifest rules
 
    * Every top-level key in the example is required except `settings`, `analysis`,
-     `deletes`, and `tombstones`.
+     `synonyms`, `deletes`, `tombstones`, and `sharedDictionary`.
    * A segment entry requires `id`, `kind`, `ordBase`, `docCount`, `childCount`,
      `impactScale`, `idmap`, and `objects`. Every other segment key names a structure, and
      a segment entry that omits a key has none of that structure. For example, a segment
@@ -284,9 +284,9 @@ entry. The kinds differ in what changes between the parent and the new epoch.
 
 | Kind | Produced by | Segments and tombstones |
 | --- | --- | --- |
-| `rebuild` | Applying a replace | One new base segment replaces every segment; no tombstones. Sets the replace's schema, analysis fingerprints, and settings, and a new term-key salt. A new state object: the watermark, `recent`, `futureDated`, and `settingsThrough` updated as for a delta, and `lastRebuild` set to the replace's commit ID. A new delete-versions file carries the parent's entries forward and adds the replace's own deletes |
+| `rebuild` | Applying a replace | One or more new base segments replace every segment; no tombstones. Sets the replace's schema, analysis fingerprints, and settings, and a new term-key salt. A new state object: the watermark, `recent`, `futureDated`, and `settingsThrough` updated as for a delta, and `lastRebuild` set to the replace's commit ID. A new delete-versions file carries the parent's entries forward and adds the replace's own deletes |
 | `delta` | Applying a batch of transactions | Adds one delta segment for the batch's upserts (several for one transaction over the epoch caps), and new tombstone files for every segment the batch updated or deleted from. A new state object |
-| `merge` | Combining segments | One new base segment holding the parent's live documents, with tombstoned documents dropped; no tombstones. The state object, the delete versions, and the term-key salt carry over unchanged |
+| `merge` | Combining segments | One or more new base segments holding the parent's live documents, with tombstoned documents dropped; no tombstones. The state object, the delete versions, and the term-key salt carry over unchanged |
 | `rollback` | Restoring an earlier epoch *M* | A copy of *M*'s manifest with `epoch`, `parentEpoch`, `kind`, `builder`, `createdAt`, and `state` replaced. The new state object copies *M*'s, with `rebuildFloor` raised so a rolled-back rebuild is never re-applied |
 | `advance` | Transactions that changed nothing, or a rejected replace | The parent's segments and tombstones, unchanged. A new state object moves the watermark past transactions that were all stale, rejected, deletes of unknown documents, or settings-only, and a new delete-versions file is written if the batch recorded any deletes. A rejected replace is recorded in `recent` like any other rejected transaction |
 

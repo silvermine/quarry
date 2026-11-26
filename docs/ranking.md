@@ -499,8 +499,8 @@ document that the exact checks allow:
      an over-match: it equals the predicate on every document
      ([Permissions](formats/permissions.md#computing-visibility)).
    * **Indexed keyword filters.** **Planned, not built:** this mechanism. A keyword field
-     marked `indexed` has postings under `{field}.kw`. But `indexed: true` writes postings
-     that no query reads yet, and every filter checks its column for every candidate. In
+     marked `indexed` has postings under `{field}.kw`. But no filter reads those postings
+     yet, and every filter checks its column for every candidate. In
      the design, a selective `anyOf` filter drives candidate generation from those
      postings instead ([Fast values](formats/fast-values.md#indexed-keywords)).
 

@@ -109,12 +109,13 @@ time than a function allows (below).
 
 ## Hosts
 
-The core has six entry points, and a host is a thin wrapper that calls them:
+The core has seven entry points, and a host is a thin wrapper that calls them:
 
 | Entry point | Does | Returns |
 | --- | --- | --- |
-| `search(index_id, request)` | Runs one query ([query](query.md)) | Hits and read counts. **Planned, not built:** a query record |
+| `search(request)` | Runs one query ([query](query.md)) | Hits and read counts. **Planned, not built:** a query record |
 | `get(index_id, ids, epoch, claims)` | Reads documents by ID ([get by ID](query.md#get-by-id)) | Each visible document's stored fields and version |
+| `suggest(request)` | Lists the rewrites that the wildcards and repair of one request would make, and runs no search ([suggestions without a search](query.md#suggestions-without-a-search)) | The rewrites |
 | `build(index_id)` | Runs the [builder loop](builder.md#the-builder-loop) until no transaction is pending and no merge is due | One build record per epoch it committed or attempted |
 | `run_rebuild_task(task)` | Runs one stored task of a rebuild or of a transaction over the epoch caps, and stores its output ([rebuild modes](builder.md#rebuild-modes)) | Nothing; the output is in storage |
 | `gc(index_id)` | Runs [garbage collection](garbage-collection.md) for one index | A collection record |
@@ -134,7 +135,7 @@ are the same kind of program.
 | `search` | `quarry query`, which runs one query from the command line. **Planned, not built:** `quarry serve`, an HTTP development server | A Lambda function invoked with a [query event](#the-query-host). The function does not read the HTTP event of a function URL. Thus, any HTTP front end is the deployment's own, and it invokes the function |
 | `get` | `quarry get <index> <id>…`. **Planned, not built:** `quarry serve` | The same function as `search` |
 | `suggest` | `quarry suggest`, which prints the [rewrites](query.md#suggestions-without-a-search) of one request | The same function as `search` |
-| `build` | `quarry build <index>`, which builds one index once, or `quarry build --watch`, which runs the file-system watcher (or, against remote storage, the poller) plus the sweep and builds every index it is woken for | A Lambda function that commit-record notifications and the scheduled sweep trigger, for deltas within the epoch caps. A replace's rebuild, a merge, and a transaction over the epoch caps can take longer than one invocation. They run as stored tasks in the `serial` or `parallel` [rebuild mode](builder.md#rebuild-modes) on the same functions. When an invocation returns `inProgress` or fails with [`QuarryYield`](#the-build-host), whatever runs the function starts it again immediately. The sweep resumes any job that stays unfinished |
+| `build` | `quarry build <index>`, which builds one index once, or `quarry build --watch`, which runs the file-system watcher (or, against remote storage, the poller) plus the sweep and builds every index it is woken for | A Lambda function that commit-record notifications and the scheduled sweep trigger, for deltas within the epoch caps. A replace's rebuild, a merge, and a transaction over the epoch caps can take longer than one invocation. They run as stored tasks in the `parallel` [rebuild mode](builder.md#rebuild-modes) on the same functions. When an invocation returns `inProgress` or fails with [`QuarryYield`](#the-build-host), whatever runs the function starts it again immediately. The sweep resumes any job that stays unfinished |
 | `run_rebuild_task` | `quarry build --rebuild-mode parallel --rebuild-workers <n>`, which runs that many tasks at once in child processes | A function that the build function's `run_rebuild_tasks` hook invokes once per task, so a stage's tasks run on many instances at once |
 | `gc` | `quarry gc <index>`, which also sweeps the serving tier | A Lambda function that a deployment runs on a schedule, the [gc host](#the-gc-host). Every run also sweeps the serving tier ([data objects](garbage-collection.md#step-3-data-objects)) |
 | `rollback` | `quarry rollback <index> <epoch>`, which runs the [rollback](builder.md#rollback) builder job to restore that epoch | A call of the build function that an operator invokes. The call must run within `maxDeltaSeconds` |
@@ -257,7 +258,7 @@ The `quarry-lambda` crate builds one `bootstrap` binary for four function hosts.
 
 | `QUARRY_HOST` | Host | Does |
 | --- | --- | --- |
-| `query`, or unset | [Query host](#the-query-host) | Answers one search or one get by ID per invocation |
+| `query`, or unset | [Query host](#the-query-host) | Answers one search, one get by ID, or one suggest per invocation |
 | `build` | [Build host](#the-build-host) | Builds the indexes that its event names, and gives the tasks of a stored-task job to the task function |
 | `task` | [Task host](#the-task-host) | Runs one stored rebuild or merge task |
 | `gc` | [Gc host](#the-gc-host) | Collects the garbage of the index that its event names, or of every index |

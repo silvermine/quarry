@@ -49,7 +49,7 @@ another component.*
 | Change sources | Wake a builder for an index when new input can exist. A wake-up is only a hint | Storage events, a directory watch, or listings | Nothing |
 | Builders | Claim the next epoch. Build segments and tombstones from committed transactions (a replace becomes a new base) or from existing segments. Mirror them, and commit the next log entry | Both trees on the durable tier | `indexes/` on both tiers |
 | Query workers | Select an epoch, read the blocks that a query needs, rank, and return a page of results | The commit log and manifests on the durable tier; blocks on the serving tier | Nothing |
-| Garbage collector | Delete epochs outside the retention set, unreferenced objects, old claims and reports, expired commit records and their parts, and the parts of abandoned transactions | The durable tier and, one time each day, a complete listing of the serving tier | Deletes on both tiers; gc markers |
+| Garbage collector | Delete epochs outside the retention set, unreferenced objects, old claims, reports, and gc markers, expired commit records and their parts, and the parts of abandoned transactions | The durable tier and, one time each day, a complete listing of the serving tier | Deletes on both tiers; gc markers |
 
 Producers write only `changes/`. Builders read `changes/` and write `indexes/`. Query
 workers read only `indexes/`. Thus each tree can have its own permissions. Producers also
@@ -305,6 +305,7 @@ workspace. A Cargo feature keeps the cloud SDK out of every build that does not 
 | `quarry` with feature `s3` | The S3 and S3 Express One Zone `BlobStore` adapters: everything in the library that needs the AWS SDK. The feature is on by default. A build without it, such as a local-only tool, compiles no cloud SDK |
 | `quarry-cli` | The `quarry` command-line tool, including the file-system watcher, the poller, and the sweep behind `quarry build --watch` |
 | `quarry-lambda` | [Lambda hosts](run-modes.md#lambda-hosts) for search, build, stored rebuild tasks, and garbage collection |
+| `quarry-after-response` | Not published. The extension that keeps a Lambda invocation open after its response, for background work ([warming a new worker](query.md#warming-a-new-worker)). `quarry-lambda` and `quarry-node` use it |
 | `quarry-node` | The [Node.js binding](run-modes.md#the-nodejs-binding), not published as a crate: the npm package `@silvermine/quarry`, which also contains the Lambda hosts' `bootstrap` |
 | `quarry-bench` | A development tool, not published. It runs the requests in golden files over a local index, checks that each request returns exactly the golden hits, and compares wall time and processor time with the times that the golden run recorded ([testing](testing.md#golden-tests)) |
 
@@ -312,6 +313,7 @@ The command-line tool is `quarry`. It has these commands:
 
    * `quarry query` (one query).
    * `quarry get` (documents by ID).
+   * `quarry suggest` (the rewrites of one request, with no search).
    * `quarry build` and `quarry build --watch`.
    * `quarry gc`.
    * `quarry rollback` (restore an earlier epoch).
