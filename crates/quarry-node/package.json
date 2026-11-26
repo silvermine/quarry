@@ -12,6 +12,7 @@
    ],
    "scripts": {
       "build": "node scripts/build.mjs",
+      "prepack": "node scripts/check-package.mjs",
       "test": "node --test test/*.test.js"
    },
    "author": "Jeremy Thomerson",
@@ -25,6 +26,9 @@
       "url": "https://github.com/silvermine/quarry/issues"
    },
    "homepage": "https://github.com/silvermine/quarry#readme",
+   "publishConfig": {
+      "access": "public"
+   },
    "engines": {
       "node": ">=20"
    }

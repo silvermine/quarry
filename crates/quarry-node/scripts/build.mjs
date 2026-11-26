@@ -3,6 +3,7 @@
 // package under the name the package ships it by.
 import { chmodSync, copyFileSync, mkdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -23,10 +24,17 @@ const HOST_BUILDS = {
    [LINUX_HOST]: [ 'release/libquarry_node.so', LINUX_BINDING ],
 };
 
-function cargo(args, crates) {
-   const packages = crates.flatMap((crate) => { return [ '-p', crate ]; });
+// The panic messages of a dependency hold the paths of its source files. Without these,
+// a binary names the home folder of the machine that built it.
+const CARGO_HOME = process.env.CARGO_HOME ?? join(homedir(), '.cargo'),
+      RUSTUP_HOME = process.env.RUSTUP_HOME ?? join(homedir(), '.rustup'),
+      REMAPS = `--remap-path-prefix=${CARGO_HOME}=/cargo --remap-path-prefix=${RUSTUP_HOME}=/rustup`;
 
-   execFileSync('cargo', [ ...args, '--release', ...packages ], { cwd: PACKAGE, stdio: 'inherit' });
+function cargo(args, crates) {
+   const packages = crates.flatMap((crate) => { return [ '-p', crate ]; }),
+         env = { ...process.env, RUSTFLAGS: `${process.env.RUSTFLAGS ?? ''} ${REMAPS}`.trim() };
+
+   execFileSync('cargo', [ ...args, '--release', ...packages ], { cwd: PACKAGE, stdio: 'inherit', env });
 }
 
 function ship(built, shipped) {

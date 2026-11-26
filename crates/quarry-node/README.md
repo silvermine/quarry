@@ -1,9 +1,9 @@
 # quarry-node
 
 A Node.js binding for Quarry: the npm package `@silvermine/quarry`. It gives a JavaScript
-or TypeScript host the [producer API](../../docs/producers.md#the-producer-api) and the
-engine's [entry points](../../docs/run-modes.md#hosts). The package also contains
-`lambda/bootstrap`, the [Lambda hosts](../../docs/run-modes.md#lambda-hosts) built for
+or TypeScript host the [producer API][producer-api] and the
+engine's [entry points][hosts]. The package also contains
+`lambda/bootstrap`, the [Lambda hosts][lambda-hosts] built for
 Linux x64, so one package supplies a deployment's Node.js functions and its build and task
 functions.
 
@@ -19,9 +19,14 @@ binding and `lambda/bootstrap` for Linux x64 with `cargo zigbuild`. Install `zig
 `cargo-zigbuild` first, and add the Rust target `x86_64-unknown-linux-gnu`. The package
 contains one `.node` file for each platform, and `index.js` loads the file for the
 platform it runs on: macOS on arm64, or Linux on x64 with glibc 2.28 or later. Git ignores
-every file that the build makes.
+every file that the build makes, and `npm pack` stops when one of them is not there or is
+older than the source.
 
 ## Use
+
+```bash
+npm install @silvermine/quarry
+```
 
 ```js
 const { open } = require('@silvermine/quarry');
@@ -44,16 +49,16 @@ await quarry.status('articles', commitId); // { state: 'applied', epoch: 1 }
 const response = await quarry.search({ index: 'articles', tokens: { exact: [ 'harbor' ] } });
 ```
 
-[`index.d.ts`](index.d.ts) declares every function, option, and error code.
+[`index.d.ts`][types] declares every function, option, and error code.
 
    * **One `Quarry` for each process.** `open` makes one engine, with its memory cache,
      and one producer. Call it one time and keep the result. A `Quarry` reads the list of
      epochs again only after the index's `refreshSeconds`, as each
-     [query worker](../../docs/query.md#reader-protocol) does.
+     [query worker][reader-protocol] does.
    * **Stores.** `durableBucket` and `servingBucket` select the S3 adapters, with the
      credentials and the region of the environment. `dataDirectory` selects two local
-     folders, as the [`quarry` command](../../docs/run-modes.md#the-command-line-tool)
-     does. The binding has no [allow list](../../docs/run-modes.md#the-safety-allow-list),
+     folders, as the [`quarry` command][command]
+     does. The binding has no [allow list][allow-list],
      so the host selects the buckets.
    * **JSON.** Documents, schemas, requests, responses, and records are the JSON that the
      Quarry documents specify. The binding sends them to Rust as text and does not rename
@@ -65,12 +70,22 @@ const response = await quarry.search({ index: 'articles', tokens: { exact: [ 'ha
    * **Transactions.** An invalid document rejects, and the transaction stays open without
      it. Await each call before the next call. After `commit`, the transaction is closed.
    * **Build and garbage collection.** `build` and `gc` run in the process, on a thread of
-     their own, in the `single` [rebuild mode](../../docs/builder.md#rebuild-modes). A
+     their own, in the `single` [rebuild mode][rebuild-modes]. A
      function host with a time limit uses the build host in `lambda/bootstrap` for
      rebuilds and merges.
 
 ## On AWS Lambda
 
-[Quarry on AWS Lambda](../../docs/lambda.md) tells how a function sets up the memory
+[Quarry on AWS Lambda][lambda] tells how a function sets up the memory
 cache, the disk cache, and the local replica, how it keeps copies running after each
 response, and which indexes it copies at start.
+
+[producer-api]: https://github.com/silvermine/quarry/blob/master/docs/producers.md#the-producer-api
+[hosts]: https://github.com/silvermine/quarry/blob/master/docs/run-modes.md#hosts
+[lambda-hosts]: https://github.com/silvermine/quarry/blob/master/docs/run-modes.md#lambda-hosts
+[types]: https://github.com/silvermine/quarry/blob/master/crates/quarry-node/index.d.ts
+[reader-protocol]: https://github.com/silvermine/quarry/blob/master/docs/query.md#reader-protocol
+[command]: https://github.com/silvermine/quarry/blob/master/docs/run-modes.md#the-command-line-tool
+[allow-list]: https://github.com/silvermine/quarry/blob/master/docs/run-modes.md#the-safety-allow-list
+[rebuild-modes]: https://github.com/silvermine/quarry/blob/master/docs/builder.md#rebuild-modes
+[lambda]: https://github.com/silvermine/quarry/blob/master/docs/lambda.md
