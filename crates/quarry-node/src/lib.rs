@@ -133,8 +133,26 @@ impl Quarry {
 
    async fn try_search(&self, request: String) -> Settled {
       let request: SearchRequest = from_json(&request, "a search request")?;
+      let response = self.get_opened()?.engine.search(request).await?;
 
-      to_json(&self.get_opened()?.engine.search(request).await?)
+      self.follow_epoch(&response.index, response.epoch);
+      to_json(&response)
+   }
+
+   /// Copies the objects of a warm index again, in the background, when a search read a
+   /// new epoch of it.
+   fn follow_epoch(&self, index: &str, epoch: u64) {
+      let Some(objects) = self.opened.get().and_then(|opened| opened.take_new_epoch(index, epoch)) else {
+         return;
+      };
+      let opened = self.opened.clone();
+      let index = index.to_string();
+
+      tokio::spawn(async move {
+         if let Some(opened) = opened.get() {
+            opened.warm(&[index], objects).await;
+         }
+      });
    }
 
    async fn try_suggest(&self, request: String) -> Settled {

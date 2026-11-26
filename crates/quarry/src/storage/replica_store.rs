@@ -11,7 +11,7 @@
 //! copies of indexes queried less than the one that needs it, so a rarely searched index
 //! never displaces a popular one.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
@@ -128,6 +128,42 @@ impl ReplicaStore {
          state.seeded.insert(key, size);
       }
       self.shared.start_copier(state);
+   }
+
+   /// [`seed`](Self::seed) for indexes that a host seeded before: the keys under
+   /// `prefixes` that an earlier seed pinned and that `keys` no longer names lose their
+   /// copies, so that the objects of an epoch that a merge replaced leave room for those
+   /// of the new one. A read of a removed copy goes to the store.
+   pub fn reseed(&self, prefixes: &[String], keys: impl IntoIterator<Item = (String, Option<u64>)>) {
+      let keys: Vec<(String, Option<u64>)> = keys.into_iter().collect();
+      let kept: HashSet<&str> = keys.iter().map(|(key, _)| key.as_str()).collect();
+
+      {
+         let mut state = self.shared.lock();
+         let is_dropped = |key: &String| prefixes.iter().any(|prefix| key.starts_with(prefix.as_str())) && !kept.contains(key.as_str());
+         let dropped: Vec<String> = state.seeded.keys().filter(|key| is_dropped(key)).cloned().collect();
+
+         for key in dropped {
+            state.seeded.remove(&key);
+
+            // A copy that runs now ends as an ordinary copy, which later copies displace.
+            match state.entries.get(&key) {
+               Some(Entry::Ready { size, .. }) => {
+                  let size = *size;
+
+                  state.bytes -= size;
+                  state.entries.remove(&key);
+                  let _ = std::fs::remove_file(self.shared.get_path(&key, ""));
+               }
+               Some(Entry::Queued) => {
+                  state.entries.remove(&key);
+                  state.seeds.retain(|queued| *queued != key);
+               }
+               _ => {}
+            }
+         }
+      }
+      self.seed(keys);
    }
 
    /// Whether copies are queued or running.
@@ -350,7 +386,9 @@ fn is_wanted(state: &State, key: &str) -> bool {
    }
 }
 
-fn read_local(path: &std::path::Path, size: u64, range: Option<ByteRange>) -> Result<Bytes> {
+/// Reads a copy. `None` when the file is not there: a copy can be removed between the
+/// check that it is ready and the read, and the store still has the object.
+fn read_local(path: &std::path::Path, size: u64, range: Option<ByteRange>) -> Result<Option<Bytes>> {
    let (offset, length) = match range {
       Some(range) => (range.offset.min(size), range.length.min(size.saturating_sub(range.offset))),
       None => (0, size),
@@ -358,16 +396,22 @@ fn read_local(path: &std::path::Path, size: u64, range: Option<ByteRange>) -> Re
 
    let mut buffer = vec![0u8; length as usize];
 
-   File::open(path).and_then(|file| file.read_exact_at(&mut buffer, offset)).map_err(to_error)?;
-   Ok(Bytes::from(buffer))
+   match File::open(path).and_then(|file| file.read_exact_at(&mut buffer, offset)) {
+      Ok(()) => Ok(Some(Bytes::from(buffer))),
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+      Err(err) => Err(to_error(err)),
+   }
 }
 
 #[async_trait]
 impl BlobStore for ReplicaStore {
    async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes> {
-      if let Some(size) = self.shared.get_ready(key) {
-         let bytes = read_local(&self.shared.get_path(key, ""), size, range)?;
+      let local = match self.shared.get_ready(key) {
+         Some(size) => read_local(&self.shared.get_path(key, ""), size, range)?,
+         None => None,
+      };
 
+      if let Some(bytes) = local {
          record_local_read(bytes.len() as u64);
          return Ok(bytes);
       }
@@ -551,6 +595,38 @@ mod tests {
       wait_until_idle(&store).await;
       assert!(store.shared.get_ready("indexes/warm/s/post/0000.bin").is_some());
       assert!(store.shared.get_ready("indexes/other/s/binary.bin").is_none());
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn reseeding_an_index_drops_the_copies_it_no_longer_names() {
+      let root = make_root();
+      let inner = Arc::new(FsBlobStore::with_sync(root.join("store"), false));
+      let body = Bytes::from(vec![7u8; 50]);
+      let crc = crate::formats::crc64nvme::crc64nvme_base64(&body);
+      let old = "indexes/warm/old/post/0000.bin".to_string();
+      let new = "indexes/warm/new/post/0000.bin".to_string();
+      let other = "indexes/other/s/post/0000.bin".to_string();
+
+      for key in [&old, &new, &other] {
+         inner.put_if_absent(key, body.clone(), &crc).await.unwrap();
+      }
+
+      // Room for two copies: the new one fits only once the old one is gone.
+      let store = ReplicaStore::new(inner, make_options(root.join("replica"), 110)).unwrap();
+
+      store.seed([(old.clone(), Some(50)), (other.clone(), Some(50))]);
+      wait_until_idle(&store).await;
+      store.reseed(&["indexes/warm/".to_string()], [(new.clone(), Some(50))]);
+      wait_until_idle(&store).await;
+
+      assert!(store.shared.get_ready(&old).is_none());
+      assert!(store.shared.get_ready(&new).is_some());
+      assert!(store.shared.get_ready(&other).is_some());
+      assert_eq!(store.get_stats().ready_bytes, 100);
+
+      // A read of the removed copy comes from the store.
+      assert_eq!(store.get(&old, None).await.unwrap(), body);
       std::fs::remove_dir_all(&root).unwrap();
    }
 }

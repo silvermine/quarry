@@ -100,9 +100,9 @@ export interface QuarryOptions {
 /**
  * `all`: every object a query may read. `vectors`: the small objects that every query
  * reads and the vector objects, which are the only reads that the memory cache never
- * keeps.
+ * keeps. `none`: nothing, which makes an index warm no more and removes its copies.
  */
-export type WarmObjects = 'all' | 'vectors';
+export type WarmObjects = 'all' | 'vectors' | 'none';
 
 export interface ReplicaStats {
    readyObjects: number;
@@ -204,7 +204,12 @@ export class Quarry {
     * Queues copies of the objects of these indexes to the local replica, most wanted
     * index first, and pins them. The copies run in the background. Resolves with the
     * count of objects; 0 without a replica. `options.objects` is `warmObjects` of `open`
-    * when omitted.
+    * when omitted, and replaces what an earlier call gave for the same index.
+    *
+    * A warm index stays warm: when a search reads a new epoch of it, the objects of that
+    * epoch are copied, and the copies of objects that the epoch no longer has are
+    * removed. `objects: 'none'` ends that, for example for an index that another
+    * replaced.
     */
    warm(indexIds: string[], options?: { objects?: WarmObjects }): Promise<{ objects: number }>;
 

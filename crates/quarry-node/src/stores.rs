@@ -1,8 +1,9 @@
 //! Opens what one `Quarry` shares for its lifetime: the two storage tiers, as the other
 //! hosts open them (docs/run-modes.md), and the engine and producer over them.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use aws_sdk_s3::config::ResponseChecksumValidation;
 use quarry::cache::index_heat::IndexHeat;
@@ -67,6 +68,9 @@ pub enum WarmObjects {
    /// The small objects that every query reads, and the vector objects, which are the
    /// only reads that the memory cache never keeps.
    Vectors,
+
+   /// Nothing: the index is warm no more, and the copies that `warm` pinned are removed.
+   None,
 }
 
 impl WarmObjects {
@@ -74,6 +78,7 @@ impl WarmObjects {
       match self {
          WarmObjects::All => None,
          WarmObjects::Vectors => Some(&[ObjectRole::Small, ObjectRole::VectorSignatures, ObjectRole::VectorRows]),
+         WarmObjects::None => Some(&[]),
       }
    }
 }
@@ -97,18 +102,34 @@ pub struct Opened {
    /// The indexes to copy to the replica as the process starts, and which of their objects.
    pub warm_indexes: Vec<String>,
    pub warm_objects: WarmObjects,
+
+   /// Each warm index, with the objects that `warm` copied of it and the epoch that a
+   /// search last read of it since, to tell when a new epoch has objects to copy.
+   warmed: Mutex<HashMap<String, (WarmObjects, Option<u64>)>>,
    local_roots: Vec<PathBuf>,
    mode: &'static str,
 }
 
 impl Opened {
    /// Queues copies of the objects of these indexes to the local replica, and pins them
-   /// (docs/query.md#warming-a-new-worker). Returns the count of objects; 0 without a
-   /// replica.
+   /// (docs/query.md#warming-a-new-worker). The copies of objects that an earlier call
+   /// pinned for one of these indexes, and that its newest epoch no longer has, are
+   /// removed. Returns the count of objects; 0 without a replica.
    pub async fn warm(&self, indexes: &[String], objects: WarmObjects) -> usize {
       let Some(replica) = self.replica.clone() else {
          return 0;
       };
+      let prefixes: Vec<String> = indexes.iter().map(|index| format!("indexes/{index}/")).collect();
+
+      // An index that is warm no more may be gone, so it is not listed.
+      if objects == WarmObjects::None {
+         indexes.iter().for_each(|index| {
+            self.lock_warmed().remove(index);
+         });
+         replica.reseed(&prefixes, []);
+         return 0;
+      }
+
       let _seeding = crate::after::Seeding::begin();
       let (listed, failures) = self.engine.list_warm_objects(indexes, objects.list_roles()).await;
 
@@ -118,8 +139,40 @@ impl Opened {
 
       let count = listed.len();
 
-      replica.seed(listed);
+      {
+         let mut warmed = self.lock_warmed();
+
+         for index in indexes {
+            let epoch = warmed.get(index).and_then(|(_, epoch)| *epoch);
+
+            warmed.insert(index.clone(), (objects, epoch));
+         }
+      }
+
+      replica.reseed(&prefixes, listed);
       count
+   }
+
+   fn lock_warmed(&self) -> std::sync::MutexGuard<'_, HashMap<String, (WarmObjects, Option<u64>)>> {
+      self.warmed.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+   }
+
+   /// Records the newest epoch that a search read of an index. Returns the objects to
+   /// warm again when the index is warm and the epoch is newer than each one that a
+   /// search read before: a new epoch has new objects, and a merge leaves the old ones
+   /// unused. The first search after `warm` also warms again, because a build can publish
+   /// an epoch between the two. A search of an older epoch, which a request can pin,
+   /// changes nothing.
+   pub fn take_new_epoch(&self, index: &str, epoch: u64) -> Option<WarmObjects> {
+      let mut warmed = self.lock_warmed();
+      let (objects, newest) = warmed.get_mut(index)?;
+
+      if newest.is_some_and(|newest| epoch <= newest) {
+         return None;
+      }
+
+      *newest = Some(epoch);
+      Some(*objects)
    }
 
    /// A full collection run's options, serving-tier sweep included.
@@ -244,6 +297,7 @@ pub async fn open(options: Options) -> Result<Opened, Failure> {
       replica,
       warm_indexes: options.warm_indexes.unwrap_or_default(),
       warm_objects: options.warm_objects.unwrap_or_default(),
+      warmed: Mutex::new(HashMap::new()),
       local_roots: tiers.local_roots,
       mode: tiers.mode,
    })

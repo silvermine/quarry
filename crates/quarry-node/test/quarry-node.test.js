@@ -178,6 +178,16 @@ test('copies the objects of an index to a local replica, at open and on request'
       await assert.rejects(open({ dataDirectory, replicaDirectory }), hasCode('InvalidArg'));
       await assert.rejects(warmed.warm([ INDEX ], { objects: 'most' }), hasCode('InvalidArg'));
 
+      // An index that is warm no more keeps no copy, and its searches still answer.
+      for (let tries = 0; tries < 100 && (await warmed.stats()).replica.pendingObjects > 0; tries += 1) {
+         await delay(50);
+      }
+
+      assert.ok((await warmed.stats()).replica.readyObjects > 0);
+      assert.equal((await warmed.warm([ INDEX ], { objects: 'none' })).objects, 0);
+      assert.equal((await warmed.stats()).replica.readyObjects, 0);
+      assert.deepEqual(await listHitIds(warmed, 'harbor'), await listHitIds(plain, 'harbor'));
+
       // The copies run in the background, and the folder cannot go while they write.
       for (let tries = 0; tries < 100 && (await warmed.stats()).replica.pendingObjects > 0; tries += 1) {
          await delay(50);
