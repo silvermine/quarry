@@ -70,6 +70,7 @@ use crate::producer::format::{parse_commit_record, validate_delete_where, Commit
 use crate::schema::index_schema::{get_schema_hash, parse_index_schema, IndexSchema};
 use crate::storage::blob_store::{BlobStore, PutResult};
 use crate::storage::create_with_confirmation::create_with_confirmation;
+use crate::storage::keys::assert_valid_index_id;
 use crate::synonyms::synonym_set::get_synonym_set_key;
 
 pub use crate::build::quarantine::Rejection;
@@ -716,6 +717,8 @@ impl Builder {
    /// Run the builder loop for one index until nothing is due; one record per epoch
    /// committed or attempted.
    pub async fn build(&self, index_id: &str) -> Result<Vec<BuildRecord>> {
+      assert_valid_index_id(index_id)?;
+
       let mut records = Vec::new();
 
       loop {
@@ -739,6 +742,8 @@ impl Builder {
    /// Run one stored rebuild or merge task; the entry point for the workers a host's
    /// `run_rebuild_tasks` fans out to.
    pub async fn run_rebuild_task(&self, task: RebuildTask) -> Result<()> {
+      assert_valid_index_id(&task.index_id)?;
+
       let snapshot = read_newest_epoch(self.durable.as_ref(), &task.index_id).await?;
 
       if task.is_merge() {
@@ -768,6 +773,8 @@ impl Builder {
 
    /// Restore an earlier epoch as a new one (docs/builder.md#rollback).
    pub async fn rollback(&self, index_id: &str, epoch: u64) -> Result<BuildRecord> {
+      assert_valid_index_id(index_id)?;
+
       let started = self.clock.now();
       let mut record = crate::build::rollback::roll_back(self, index_id, epoch).await?;
 

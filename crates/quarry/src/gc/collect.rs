@@ -26,6 +26,7 @@ use crate::ids::ksuid::{generate_ksuid, get_ksuid_timestamp_seconds, is_ksuid, R
 use crate::manifest::manifest::{get_epoch_from_log_key, parse_manifest, Manifest};
 use crate::storage::blob_store::{BlobStore, ListEntry, PutResult};
 use crate::storage::create_with_confirmation::create_with_confirmation;
+use crate::storage::keys::assert_valid_index_id;
 
 const HOUR_MILLIS: i64 = 3_600_000;
 const DAY_MILLIS: i64 = 24 * HOUR_MILLIS;
@@ -162,6 +163,8 @@ pub fn list_epoch_objects(manifest: &Manifest) -> Vec<String> {
 
 /// Run garbage collection for one index and return its collection record.
 pub async fn collect(index_id: &str, options: &CollectOptions<'_>) -> Result<CollectionRecord> {
+   assert_valid_index_id(index_id)?;
+
    let started = Instant::now();
    let mut run = Run::new(index_id, options);
    let log = run.list_log().await?;

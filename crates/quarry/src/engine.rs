@@ -29,6 +29,7 @@ use crate::query::rewrite::{suggest_epoch, SuggestResponse};
 use crate::query::search::{search_epoch, EpochView, SearchContext, SearchResponse};
 use crate::query::segment_reader::{CachedObject, TieredStore};
 use crate::storage::blob_store::BlobStore;
+use crate::storage::keys::assert_valid_index_id;
 
 const DEFAULT_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 const LIST_TIMEOUT: Duration = Duration::from_millis(2000);
@@ -327,6 +328,8 @@ impl Engine {
    }
 
    async fn get_newest_epoch(&self, index_id: &str) -> Result<u64> {
+      assert_valid_index_id(index_id)?;
+
       let cached = lock(&self.epochs).get(index_id).copied();
       let now = self.clock.now();
       let cached_settings = cached.and_then(|cached| {
@@ -375,6 +378,8 @@ impl Engine {
    }
 
    async fn get_manifest(&self, index_id: &str, epoch: u64) -> Result<Arc<CachedManifest>> {
+      assert_valid_index_id(index_id)?;
+
       let key = get_manifest_key(index_id, epoch);
 
       if let Some(cached) = lock(&self.manifests).get(&key) {

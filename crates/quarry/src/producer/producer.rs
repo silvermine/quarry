@@ -29,7 +29,7 @@ use crate::producer::format::{
 use crate::schema::index_schema::{get_schema_hash, IndexSchema};
 use crate::storage::blob_store::{BlobStore, PutResult};
 use crate::storage::create_with_confirmation::create_with_confirmation;
-use crate::storage::keys::assert_valid_key;
+use crate::storage::keys::assert_valid_index_id;
 use crate::synonyms::compile::{is_synonym_set_hash, store_synonym_set};
 use crate::synonyms::synonym_set::SynonymSet;
 
@@ -78,14 +78,6 @@ impl Epoch {
    fn is_pending(&self, commit: &str) -> bool {
       is_in_window(commit, get_window_start(&self.state, &self.settings())) && !self.state.is_remembered(commit)
    }
-}
-
-fn assert_valid_index_id(index_id: &str) -> Result<()> {
-   if index_id.contains('/') {
-      return Err(QuarryError::InvalidRequest(format!("invalid index ID: {index_id}")));
-   }
-
-   assert_valid_key(index_id)
 }
 
 fn invalid(message: impl Into<String>) -> QuarryError {

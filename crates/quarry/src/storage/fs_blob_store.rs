@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use crate::errors::{QuarryError, Result};
 use crate::formats::crc64nvme::crc64nvme_base64;
 use crate::storage::blob_store::{BlobMetadata, BlobStore, ByteRange, ListEntry, ListOptions, ListResult, PutResult, DEFAULT_LIST_LIMIT};
-use crate::storage::keys::{assert_valid_key, page_listing};
+use crate::storage::keys::{assert_valid_key, assert_valid_prefix, page_listing};
 
 const TEMP_PREFIX: &str = ".tmp-";
 const SIDECAR_SUFFIX: &str = ".crc";
@@ -350,6 +350,8 @@ impl BlobStore for FsBlobStore {
    }
 
    async fn list(&self, prefix: &str, options: ListOptions) -> Result<ListResult> {
+      assert_valid_prefix(prefix)?;
+
       let base_dir = prefix.rfind('/').map_or("", |slash| &prefix[..slash]);
       let mut items = Vec::new();
 
@@ -412,6 +414,16 @@ mod tests {
 
    fn get_scratch_dir() -> PathBuf {
       std::env::temp_dir().join(format!("quarry-fs-test-{}", get_temp_name()))
+   }
+
+   #[tokio::test]
+   async fn refuses_a_listing_outside_its_root() {
+      let root = get_scratch_dir().join("store");
+      let store = FsBlobStore::new(&root);
+
+      assert!(store.list("indexes/../../", ListOptions::default()).await.is_err());
+      assert!(store.list("../", ListOptions::default()).await.is_err());
+      assert!(store.list("indexes/a/", ListOptions::default()).await.is_ok());
    }
 
    #[tokio::test]

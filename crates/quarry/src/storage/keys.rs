@@ -31,6 +31,29 @@ pub fn assert_valid_key(key: &str) -> Result<()> {
    Err(QuarryError::InvalidRequest(format!("invalid storage key: \"{key}\"")))
 }
 
+/// Check that an index ID is one safe key segment, so no index ID can name a path outside
+/// the folder of its index.
+pub fn assert_valid_index_id(index_id: &str) -> Result<()> {
+   if is_safe_segment(index_id) {
+      return Ok(());
+   }
+
+   Err(QuarryError::InvalidRequest(format!("invalid index ID: \"{index_id}\"")))
+}
+
+/// Check that a listing prefix is safe: a key that can stop in its last segment or after
+/// a slash.
+pub fn assert_valid_prefix(prefix: &str) -> Result<()> {
+   let (folders, last) = prefix.rsplit_once('/').unwrap_or(("", prefix));
+   let is_last_safe = last != ".." && (last.is_empty() || last == "." || is_safe_segment(last));
+
+   if is_last_safe && (folders.is_empty() || folders.split('/').all(is_safe_segment)) {
+      return Ok(());
+   }
+
+   Err(QuarryError::InvalidRequest(format!("invalid storage prefix: \"{prefix}\"")))
+}
+
 /// Get the `startAfter` that continues a listing past a rolled-up prefix: the prefix with
 /// its trailing delimiter replaced by the next character (for `/`, the character `0`).
 pub fn get_start_after_prefix(prefix: &str, delimiter: &str) -> String {
@@ -109,6 +132,23 @@ mod tests {
 
    fn entry(key: &str) -> ListEntry {
       ListEntry { key: key.to_string(), last_modified: 0 }
+   }
+
+   #[test]
+   fn validates_index_ids_and_prefixes() {
+      assert!(assert_valid_index_id("news-2.en_US").is_ok());
+
+      for bad in ["", ".", "..", "a/b", "../x", "a b", "a\\b"] {
+         assert!(assert_valid_index_id(bad).is_err(), "{bad} was accepted");
+      }
+
+      for good in ["", "indexes/", "indexes/a/log/", "indexes/a/log/0000", "indexes/a/segments/.tmp-"] {
+         assert!(assert_valid_prefix(good).is_ok(), "{good} was refused");
+      }
+
+      for bad in ["indexes/../x/", "indexes/..", "../", "indexes//log/", "indexes/a b/"] {
+         assert!(assert_valid_prefix(bad).is_err(), "{bad} was accepted");
+      }
    }
 
    #[test]
