@@ -1197,10 +1197,11 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       return Err(invalid(format!("highlight fields must be text fields: {name}")));
    }
 
-   let has_query = request.tokens.is_some() || request.vector.is_some() || has_vectors;
+   let has_keyword_match = request.keyword_match.as_ref().is_some_and(|clauses| !clauses.is_empty());
+   let has_query = request.tokens.is_some() || request.vector.is_some() || has_vectors || has_keyword_match;
 
    if !has_query && sort.is_empty() {
-      return Err(invalid("a request needs tokens, a vector, or a sort"));
+      return Err(invalid("a request needs tokens, a vector, a keywordMatch, or a sort"));
    }
 
    let collapse = request.collapse.as_ref().map(|input| input.field.clone());

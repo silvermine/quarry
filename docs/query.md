@@ -598,8 +598,8 @@ engine never clamps or ignores an out-of-range value.
      not exceed 1,000.
    * `depth` is an integer of at least `from + k` and at most 10,000. `vectorDepth` is an
      integer of at least `from + k` and at most `depth`.
-   * A request needs `tokens`, `vector`, `vectors`, or a combination, or a `sort`. With
-     only one list, the other is empty and fusion ranks by that list alone.
+   * A request needs `tokens`, `vector`, `vectors`, a `keywordMatch`, or a combination, or
+     a `sort`. With only one list, the other is empty and fusion ranks by that list alone.
    * Every field in `fields`, `boosts`, `vector`, and `filters` must exist in the schema
      with a suitable kind; a vector's length must match the field's `dims`. Every field in
      `filters` must be declared `fast: true`.

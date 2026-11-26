@@ -679,6 +679,15 @@ async fn keyword_match_adds_exact_values_and_their_bonus() {
 }
 
 #[tokio::test]
+async fn keyword_match_alone_is_a_search() {
+   let engine =
+      build_engine(&[make_document("tagged", "unrelated", &["w24"], &[7], &[7]), make_document("word", "harbor", &[], &[7], &[7])]).await;
+   let ids = list_ids(&engine, json!({ "keywordMatch": [ { "field": "tag", "anyOf": [ "w24" ], "weight": 1.0 } ] })).await;
+
+   assert_eq!(ids, vec!["tagged"]);
+}
+
+#[tokio::test]
 async fn keyword_match_adds_only_its_depth_but_boosts_every_candidate() {
    let mut documents: Vec<Value> = (0..5).map(|i| make_document(&format!("tagged{i}"), "unrelated", &["w24"], &[7], &[7])).collect();
 
