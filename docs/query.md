@@ -490,7 +490,9 @@ them as `QuarryError` values: `InvalidRequest` for an invalid request, `NotFound
 missing index, entry, or block, and `Other` for a failed listing. The HTTP status is the
 mapping for an HTTP host to use. **Planned, not built:** an HTTP host. The [Lambda query
 host](run-modes.md#the-query-host) reports any of these as a function failure with the
-error type `QuarryError`.
+error type `QuarryError`. For an `Other` error the host writes the cause to its log and
+returns a fixed message, because a storage error can name buckets, keys, and request IDs.
+A host of your own must do the same before it sends an error to an end user.
 
 | Condition | HTTP status |
 | --- | --- |

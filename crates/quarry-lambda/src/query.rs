@@ -16,6 +16,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use lambda_runtime::Diagnostic;
 use quarry::cache::index_heat::IndexHeat;
 use quarry::engine::{Engine, EngineOptions};
+use quarry::errors::QuarryError;
 use quarry::query::request::{Claim, SearchRequest};
 use quarry::storage::blob_store::BlobStore;
 use quarry::storage::disk_cache::{DiskCache, DiskCacheOptions, DEFAULT_MAX_OBJECT_BYTES};
@@ -272,7 +273,7 @@ impl QueryHost {
 
 async fn run_search(engine: &Engine, request: Value) -> Result<Map<String, Value>, Diagnostic> {
    let request: SearchRequest = serde_json::from_value(request).map_err(|err| failure(format!("not a search request: {err}")))?;
-   let response = engine.search(request).await.map_err(failure)?;
+   let response = engine.search(request).await.map_err(to_failure)?;
    let Value::Object(mut full) = serde_json::to_value(response).map_err(failure)? else {
       return Err(failure("a search response is not an object"));
    };
@@ -290,6 +291,20 @@ async fn run_search(engine: &Engine, request: Value) -> Result<Map<String, Value
    Ok(out)
 }
 
+/// What a query's caller learns of an engine error. A storage or network error can name
+/// buckets, keys, and request IDs, so its text goes to the log and the caller gets a
+/// fixed text. The other kinds describe the request or the index, and go back as they
+/// are.
+fn to_failure(err: QuarryError) -> Diagnostic {
+   match err {
+      QuarryError::Other(detail) => {
+         eprintln!("query failed: {detail}");
+         failure("the query could not be completed; the log of the function has the cause")
+      }
+      described => failure(described),
+   }
+}
+
 /// A response's fields, or the response under `result` when it is not an object.
 fn to_fields<T: serde::Serialize>(response: &T) -> Result<Map<String, Value>, Diagnostic> {
    match serde_json::to_value(response).map_err(failure)? {
@@ -301,9 +316,9 @@ fn to_fields<T: serde::Serialize>(response: &T) -> Result<Map<String, Value>, Di
 async fn run_suggest(engine: &Engine, request: Value) -> Result<Map<String, Value>, Diagnostic> {
    let request: SearchRequest = serde_json::from_value(request).map_err(|err| failure(format!("not a search request: {err}")))?;
 
-   to_fields(&engine.suggest(request).await.map_err(failure)?)
+   to_fields(&engine.suggest(request).await.map_err(to_failure)?)
 }
 
 async fn run_get(engine: &Engine, get: GetEvent) -> Result<Map<String, Value>, Diagnostic> {
-   to_fields(&engine.get(&get.index, &get.ids, get.epoch, get.claims).await.map_err(failure)?)
+   to_fields(&engine.get(&get.index, &get.ids, get.epoch, get.claims).await.map_err(to_failure)?)
 }

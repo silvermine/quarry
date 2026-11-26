@@ -203,9 +203,11 @@ impl BlobStore for ExpressStore {
       }
 
       if status != 200 && status != 206 {
-         let detail = String::from_utf8_lossy(&body);
+         // The body can repeat the signed request, with the session token in it, so only
+         // its error code goes into the error.
+         let code = get_error_code(&String::from_utf8_lossy(&body));
 
-         return Err(QuarryError::Other(format!("S3 Express GET {key} failed with {status}: {detail}")));
+         return Err(QuarryError::Other(format!("S3 Express GET {key} failed with {status} {code}")));
       }
 
       if let Some(range) = range.filter(|range| body.len() as u64 != range.length) {
@@ -229,5 +231,29 @@ impl BlobStore for ExpressStore {
 
    async fn delete(&self, key: &str) -> Result<()> {
       self.metadata.delete(key).await
+   }
+}
+
+/// The `Code` of an S3 error body, when it is a plain code, or `unknown`.
+fn get_error_code(body: &str) -> String {
+   let code = body.split_once("<Code>").and_then(|(_, rest)| rest.split_once("</Code>")).map_or("", |(code, _)| code);
+
+   match !code.is_empty() && code.len() <= 64 && code.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+      true => code.to_string(),
+      false => "unknown".to_string(),
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::get_error_code;
+
+   #[test]
+   fn keeps_only_a_plain_error_code() {
+      let body = "<Error><Code>SignatureDoesNotMatch</Code><CanonicalRequest>x-amz-s3session-token:secret</CanonicalRequest></Error>";
+
+      assert_eq!(get_error_code(body), "SignatureDoesNotMatch");
+      assert_eq!(get_error_code("<Error><Code>a b</Code></Error>"), "unknown");
+      assert_eq!(get_error_code("no xml here"), "unknown");
    }
 }
