@@ -21,8 +21,10 @@ no reader or builder can lose an object it still needs.
 
 A collection run handles one index. It is the `gc(index_id)` entry point, run by
 `quarry gc <index>` locally (see [run modes](run-modes.md)), and it returns one collection
-record (see [observability](observability.md)). **Planned, not built:** a scheduled
-Lambda function that runs it remotely; until then a deployment's own program calls it.
+record (see [observability](observability.md)). Remotely, the
+[gc host](run-modes.md#the-gc-host), a Lambda function that a deployment runs on a
+schedule, runs it for one index or for every index. A run deletes nothing for an index
+that has no log entry.
 
 ## Clocks and ages
 

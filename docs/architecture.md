@@ -279,7 +279,7 @@ feature keeps the cloud SDK out of every build that does not need it:
 | `quarry` | The library. Its Cargo package is `silvermine-quarry`, and code imports it as `quarry`. Its core: formats, manifest and commit log, query, build, gc, cache, metrics, and the `BlobStore` and `Clock` interfaces. Its `producer` module, the producer API (`Producer` and `Transaction`): validation against the live schema, parts and commit records, replaces, synonym sets, and transaction status. Its `storage` module's file-system `BlobStore`. Its `testing` module: in-memory store, counting store, latency store, and fixed clock |
 | `quarry` with feature `s3` | The S3 and S3 Express One Zone `BlobStore` adapters: everything in the library that needs the AWS SDK. The feature is on by default; a build without it, such as a local-only tool, compiles no cloud SDK at all |
 | `quarry-cli` | The `quarry` command-line tool, including the file-system watcher, the poller, and the sweep behind `quarry build --watch` |
-| `quarry-lambda` | [Lambda hosts](run-modes.md#lambda-hosts) for search, build, and stored rebuild tasks. **Planned, not built:** a gc host |
+| `quarry-lambda` | [Lambda hosts](run-modes.md#lambda-hosts) for search, build, stored rebuild tasks, and garbage collection |
 | `quarry-node` | The [Node.js binding](run-modes.md#the-nodejs-binding), not published as a crate: the npm package `@silvermine/quarry`, which also contains the Lambda hosts' `bootstrap` |
 | `quarry-bench` | A development tool, not published: runs the requests in golden files over a local index, checks that each returns exactly the golden hits, and compares wall and processor time with the times the golden run recorded ([testing](testing.md#golden-tests)) |
 

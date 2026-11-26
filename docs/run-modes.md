@@ -105,7 +105,7 @@ The core exposes six entry points, and a host is a thin wrapper that calls them:
 
 **Planned, not built:** each host passing the records to a
 [`MetricsSink`](observability.md#sinks). Today the `quarry` command prints each record as
-JSON, and the Lambda build host logs and returns its records.
+JSON, and the Lambda build and gc hosts log and return their records.
 
 Producers sit outside all of this: they commit transactions through the library's producer
 API, which writes parts and commit records through the same `BlobStore` interface
@@ -119,7 +119,7 @@ the same kind of program.
 | `suggest` | `quarry suggest`, which prints the [rewrites](query.md#suggestions-without-a-search) of one request | The same function as `search` |
 | `build` | `quarry build <index>`, which builds one index once, or `quarry build --watch`, which runs the file-system watcher (or, against remote storage, the poller) plus the sweep and builds every index it is woken for | A Lambda function triggered by commit-record notifications and the scheduled sweep, for deltas within the epoch caps. A replace's rebuild, a merge, and a transaction over the epoch caps, which can take longer than one invocation, run as stored tasks in the `serial` or `parallel` [rebuild mode](builder.md#rebuild-modes) on the same functions: an invocation that returns `inProgress` or fails with [`QuarryYield`](#the-build-host) is started again at once by whatever runs the function, and the sweep resumes any job left behind |
 | `run_rebuild_task` | `quarry build --rebuild-mode parallel --rebuild-workers <n>`, which runs that many tasks at once in child processes | A function that the build function's `run_rebuild_tasks` hook invokes once per task, so a stage's tasks run on many instances at once |
-| `gc` | `quarry gc <index>`, which also sweeps the serving tier | **Planned, not built:** a scheduled Lambda function, one run of which each day also sweeps the serving tier ([data objects](garbage-collection.md#step-3-data-objects)). `quarry-lambda` has no gc host; until it does, a deployment's own program calls `Engine::gc_with` |
+| `gc` | `quarry gc <index>`, which also sweeps the serving tier | A Lambda function that a deployment runs on a schedule, the [gc host](#the-gc-host). Every run also sweeps the serving tier ([data objects](garbage-collection.md#step-3-data-objects)) |
 | `rollback` | `quarry rollback <index> <epoch>`, which runs the [rollback](builder.md#rollback) builder job to restore that epoch | An operator-invoked build function call, which must run within `maxDeltaSeconds` |
 
 A rollback that finds the next epoch's claim held, for example by a merge in progress,
@@ -222,7 +222,7 @@ left out, which means the transaction's begin time; and blank lines are skipped.
 
 ## Lambda hosts
 
-The `quarry-lambda` crate builds one `bootstrap` binary for three function hosts.
+The `quarry-lambda` crate builds one `bootstrap` binary for four function hosts.
 `QUARRY_HOST` selects the host, and any value other than these stops the function at
 startup:
 
@@ -231,6 +231,7 @@ startup:
 | `query`, or unset | [Query host](#the-query-host) | Answers one search or one get by ID per invocation |
 | `build` | [Build host](#the-build-host) | Builds the indexes its event names, and fans a stored-task job's tasks out to the task function |
 | `task` | [Task host](#the-task-host) | Runs one stored rebuild or merge task |
+| `gc` | [Gc host](#the-gc-host) | Collects the garbage of the index its event names, or of every index |
 
 ### Environment variables
 
@@ -255,7 +256,8 @@ A number that does not parse counts as unset. Every host needs both buckets.
 | `TASK_FUNCTION` | Build | None | The function that runs stored tasks. A build that reaches a stage of stored tasks fails without it |
 
 Function failures carry an error type. Every host reports `QuarryError`, and the build
-host also reports [`QuarryYield`](#the-build-host).
+and gc hosts also report `QuarryYield` ([build host](#the-build-host),
+[gc host](#the-gc-host)).
 
 ### The query host
 
@@ -332,6 +334,57 @@ in `quarry-lambda` starts that next run.
 The build host invokes this function once per task. The event is the task as the builder
 stored it, and the answer is `{ "ms": <wall time> }`. A failed task is a function failure,
 which fails the build host's stage.
+
+### The gc host
+
+The gc host runs [garbage collection](garbage-collection.md), and a deployment runs it on
+a schedule. Each run of an index is a full run with the serving-tier sweep
+([data objects](garbage-collection.md#step-3-data-objects)). The host keeps no list of
+work: [the collection steps](garbage-collection.md#the-collection-steps) say how a run
+knows what to collect. The host reads no environment variable of its own. The event says
+which indexes to collect:
+
+| Event | What the host does | Returns |
+| --- | --- | --- |
+| `{ "index": "articles" }` | Collects that index | One [collection record](observability.md#collection-records) |
+| `{ "after": "articles", "failed": [ "books" ] }`, with either key optional | Continues an earlier invocation's run of every index: collects each index whose name sorts after `after`, and keeps `failed` for the failure below | An array, as in the next row |
+| Anything else, such as a scheduled event | Collects every index with a folder under `indexes/`, in name order | An array with one entry per index, in that order: its collection record, or `{ indexId, error }` when its run failed |
+
+The host lists `indexes/` and not `changes/`, because a run deletes nothing for an index
+without a log entry, and an index can have a folder under `indexes/` after the collector
+deleted everything under its `changes/` folder. The host also writes what it returns to
+its log, and each failed entry when its run fails.
+
+**A failed index** does not stop the others. When no index is left, the host fails the
+invocation with `QuarryError`, and the message names every failed index, those in the
+event's `failed` included.
+
+**`QuarryYield`.** The host cannot stop a collection run partway, so it starts an index
+only when the invocation has 5 minutes or more left. The first index of an invocation
+always starts. With less time left, the host logs the entries it has so far and fails
+the invocation with the error type `QuarryYield`. The error message is the next event as
+JSON, `{ "after": …, "failed": [ … ] }`: the last index the invocation finished, and the
+indexes that failed so far. This is not a failure. Whatever runs the function, such as a
+workflow, should invoke it again with that message as the event. Nothing is stored
+between invocations, and nothing in `quarry-lambda` starts the next one. A workflow that
+invokes the function again with the first event starts from the first index again, which
+is safe but collects the later indexes only when an invocation has time for them all.
+
+Give the function the longest timeout the platform allows. A run that the timeout stops
+loses nothing: what it deleted stays deleted, and the next run of that index continues
+([the safety argument](garbage-collection.md#the-safety-argument)). But the invocation
+then fails with the platform's timeout error and no cursor.
+
+**Permissions.** The function's role needs these actions, and no others, on the two
+buckets:
+
+| Bucket | Action | What the collector uses it for |
+| --- | --- | --- |
+| Durable | `s3:ListBucket` | Lists the index folders, and each index's folders under `indexes/` and `changes/` |
+| Durable | `s3:GetObject` | Reads log entries, state objects, markers, and commit records, and reads each object's size before it deletes the object |
+| Durable | `s3:PutObject` | Writes [markers](garbage-collection.md#step-2-log-entries) under `indexes/{indexId}/gc/` |
+| Durable | `s3:DeleteObject` | Deletes objects under `indexes/` and `changes/` |
+| Serving | `s3express:CreateSession` | Opens the read-write session through which the collector lists the data folders under `indexes/{indexId}/`, reads each object's size, and deletes objects. The collector writes nothing there |
 
 ## The Node.js binding
 

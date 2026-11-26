@@ -321,7 +321,6 @@ built from it later. Each passage is marked **Planned, not built:**, and says wh
 today in its place, if anything:
 
    * **`quarry serve`**, an HTTP development server ([hosts](run-modes.md#hosts)).
-   * **A Lambda garbage-collection host** ([hosts](run-modes.md#hosts)).
    * **Hedged reads** ([query execution](query.md#hedged-reads)).
    * **The re-list and retry** after a block read returns NotFound ([reader
      protocol](query.md#rules)).
