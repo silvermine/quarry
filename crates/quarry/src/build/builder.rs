@@ -2178,6 +2178,9 @@ mod tests {
    /// of its own, as the build coordinator invokes the task function.
    struct FanOutHost {
       worker: Arc<Builder>,
+
+      /// Every attempt marker seen after a stage, because a commit removes the job.
+      markers: Markers,
    }
 
    #[async_trait]
@@ -2202,7 +2205,10 @@ mod tests {
             })
          });
          let results = futures::future::join_all(runs).await;
+         let listed = list_all(self.worker.get_durable().as_ref(), "indexes/news/rebuilds/", None, None).await;
+         let markers = listed.into_iter().flat_map(|listing| listing.entries).map(|entry| entry.key);
 
+         self.markers.lock().unwrap().extend(markers.filter(|key| key.contains("/attempts/")));
          Some(results.into_iter().map(|result| result.expect("a task thread panicked")).collect::<Result<Vec<()>>>().map(|_| ()))
       }
 
@@ -2253,14 +2259,14 @@ mod tests {
       let attempts = format!("{}{:012}/attempts/scan-n-000000", get_job_folder("news", large.as_str()), 1);
       let crashing = |id: &str| harness.builder(id, Arc::new(CrashingHost));
 
-      // Attempts that other runners can still be at, as when many builders run the task.
+      // Attempts that other runners can still be at; this builder leaves the task to them.
       for attempt in 0..3 {
          create_with_confirmation(harness.durable.as_ref(), &format!("{attempts}-{attempt:03}.json"), Bytes::from_static(b"{}"))
             .await
             .unwrap();
       }
 
-      assert!(crashing("build-b").build("news").await.is_err());
+      assert_eq!(outcomes(&crashing("build-b").build("news").await.unwrap()), vec![(BuildOutcome::InProgress, Some(EpochKind::Delta))]);
       assert_eq!(harness.status(&large).await, Status::Pending);
 
       // Once their leases pass with no output, the attempts failed.
@@ -2271,6 +2277,80 @@ mod tests {
 
       assert_eq!(records[0].kind, Some(EpochKind::Advance));
       assert_eq!(report.reason, REASON_BUILD_FAILURE);
+   }
+
+   type Markers = Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>;
+
+   /// A builder on `FanOutHost`, in the `parallel` rebuild mode, as the build host runs.
+   fn fan_out_builder(harness: &Harness, id: &str, markers: &Markers) -> Builder {
+      let worker = Arc::new(harness.builder(&format!("{id}-task"), Arc::new(UnlimitedHost)));
+
+      Builder::new(BuilderOptions {
+         clock: Some(harness.clock.clone()),
+         host: Some(Arc::new(FanOutHost { worker, markers: markers.clone() })),
+         rebuild_mode: Some(RebuildMode::Parallel),
+         builder_id: Some(id.to_string()),
+         ..BuilderOptions::new(harness.durable.clone(), harness.serving.clone())
+      })
+   }
+
+   #[test]
+   fn several_coordinators_run_each_stored_task_once() {
+      let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+      let harness = Arc::new(Harness::new());
+      let coordinators = 4;
+      let start = Arc::new(std::sync::Barrier::new(coordinators));
+      let markers = Markers::default();
+
+      let large = runtime.block_on(async {
+         let schema = parse_index_schema(schema_json()).unwrap();
+         let mut replace = harness.producer.begin_replace("news", Some(schema), None).await.unwrap();
+
+         replace.upsert(&document("a", "c-1"), None).unwrap();
+         replace.set_settings(&[("maxOpsPerEpoch".to_string(), 1000.0)].into_iter().collect()).unwrap();
+         replace.commit().await.unwrap();
+         harness.build("build-a").await;
+         harness.clock.advance(1_000);
+         write_documents(&harness, "d", 1001).await
+      });
+
+      // Each coordinator finds the same job at the same time, and builds until the
+      // transaction is applied.
+      let threads: Vec<_> = (0..coordinators)
+         .map(|host| {
+            let (harness, start, large, markers) = (harness.clone(), start.clone(), large.clone(), markers.clone());
+
+            std::thread::spawn(move || {
+               let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+               start.wait();
+
+               for invocation in 0..200 {
+                  if matches!(runtime.block_on(harness.status(&large)), Status::Applied { .. }) {
+                     break;
+                  }
+
+                  let builder = fan_out_builder(&harness, &format!("build-{host}-{invocation}"), &markers);
+                  let _ = runtime.block_on(builder.build("news"));
+               }
+            })
+         })
+         .collect();
+
+      for thread in threads {
+         thread.join().unwrap();
+      }
+
+      let prefix = get_job_folder("news", large.as_str());
+      let mut attempts: std::collections::BTreeMap<String, usize> = Default::default();
+
+      for key in markers.lock().unwrap().iter().filter(|key| key.starts_with(&prefix)) {
+         *attempts.entry(key.rsplit_once('-').unwrap().0.to_string()).or_default() += 1;
+      }
+
+      assert!(matches!(runtime.block_on(harness.status(&large)), Status::Applied { .. }));
+      assert!(!attempts.is_empty());
+      assert!(attempts.values().all(|&count| count == 1), "{attempts:#?}");
    }
 
    #[test]
@@ -2310,16 +2390,8 @@ mod tests {
                      break;
                   }
 
-                  let id = format!("build-{host}-{invocation}");
-                  let worker = Arc::new(harness.builder(&format!("{id}-task"), Arc::new(UnlimitedHost)));
-                  let builder = Builder::new(BuilderOptions {
-                     clock: Some(harness.clock.clone()),
-                     host: Some(Arc::new(FanOutHost { worker })),
-                     rebuild_mode: Some(RebuildMode::Parallel),
-                     builder_id: Some(id),
-                     ..BuilderOptions::new(harness.durable.clone(), harness.serving.clone())
-                  });
-                  let _ = runtime.block_on(builder.build("news"));
+                  let _ =
+                     runtime.block_on(fan_out_builder(&harness, &format!("build-{host}-{invocation}"), &Markers::default()).build("news"));
                }
             })
          })

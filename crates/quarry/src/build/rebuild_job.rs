@@ -20,7 +20,7 @@ use serde_json::Value;
 use tokio::sync::OnceCell;
 
 use crate::build::builder::{BaseContent, EpochSnapshot, JobContext, JobResult};
-use crate::build::claims::LEASE_MARGIN_SECONDS;
+use crate::build::claims::{generate_nonce, LEASE_MARGIN_SECONDS};
 use crate::build::corpus_counter::{CorpusCounter, CounterState};
 use crate::build::delete_versions::{DeleteVersions, FilterDelete, IdDelete};
 use crate::build::delta::{
@@ -34,7 +34,7 @@ use crate::build::quarantine::{REASON_BUILD_FAILURE, REASON_EMPTYING_REPLACE};
 use crate::build::segment_writer::{is_term_key_collision, write_segment, PairWords, SegmentDocument, SegmentWriteOptions, SourceRef};
 use crate::build::settings::IndexSettings;
 use crate::errors::{QuarryError, Result};
-use crate::ids::ksuid::generate_ksuid;
+use crate::ids::ksuid::{generate_ksuid, SystemRandom};
 use crate::manifest::segment_entry::{get_segment_entry_json, SegmentEntry, SegmentKind};
 use crate::producer::format::{CommitKind, ParsedOperation};
 use crate::schema::index_schema::{get_schema_hash, list_pair_variants, FieldDefinition, IndexSchema, Unit};
@@ -202,20 +202,31 @@ pub async fn get_merge_job_status(
 
 /// Count each task's attempt markers whose lease has passed among a job folder's objects,
 /// by task name. As for a claim, the age is the builder's clock minus the marker's storage
-/// time, so no builder compares its clock with another's. Many builders can run one task
-/// at the same time, so a marker inside its lease is no sign of a failure.
+/// time, so no builder compares its clock with another's. A marker inside its lease can
+/// belong to a runner that is still at work, so it is no sign of a failure.
 fn count_failed_attempts_in(folder: &str, entries: &[ListEntry], now: i64, lease_millis: i64) -> HashMap<String, u32> {
    let prefix = format!("{folder}attempts/");
    let mut counts = HashMap::new();
    let expired = entries.iter().filter(|entry| now - entry.last_modified >= lease_millis);
 
    for key in expired.filter_map(|entry| entry.key.strip_prefix(&prefix)) {
-      let name = key.rsplit_once('-').map_or("", |(name, _)| name).to_string();
-
-      *counts.entry(name).or_insert(0) += 1;
+      *counts.entry(get_attempt_task_name(key).to_string()).or_insert(0) += 1;
    }
 
    counts
+}
+
+/// List the tasks that a runner holds: those with an attempt marker inside its lease.
+fn list_held_tasks_in(folder: &str, entries: &[ListEntry], now: i64, lease_millis: i64) -> HashSet<String> {
+   let prefix = format!("{folder}attempts/");
+   let live = entries.iter().filter(|entry| now - entry.last_modified < lease_millis);
+
+   live.filter_map(|entry| entry.key.strip_prefix(&prefix)).map(|key| get_attempt_task_name(key).to_string()).collect()
+}
+
+/// The task name of an attempt marker's key after `attempts/`: `{task}-{nnn}.json`.
+fn get_attempt_task_name(key: &str) -> &str {
+   key.rsplit_once('-').map_or("", |(name, _)| name)
 }
 
 /// The output key of the task a name (`{stage}-{salt}-{index}`) identifies.
@@ -388,24 +399,14 @@ impl Outputs {
          Outputs::Memory(map) => Ok(map.lock().unwrap().contains_key(key)),
       }
    }
-
-   async fn list(&self, prefix: &str) -> Result<Vec<String>> {
-      match self {
-         Outputs::Stored(store) => {
-            Ok(list_all(store.as_ref(), prefix, None, None).await?.entries.into_iter().map(|entry| entry.key).collect())
-         }
-         Outputs::Memory(map) => Ok(map.lock().unwrap().keys().filter(|key| key.starts_with(prefix)).cloned().collect()),
-      }
-   }
-
-   fn is_stored(&self) -> bool {
-      matches!(self, Outputs::Stored(_))
-   }
 }
 
 /// What a job's tasks call for next.
 enum Progress {
    Tasks(Vec<RebuildTask>),
+
+   /// Tasks are left, and a different runner holds each of them.
+   Held,
    Ready,
    Rejected(Rejection),
 }
@@ -661,24 +662,31 @@ impl<'a> RebuildJob<'a> {
    /// List the tasks of the earliest stage that is not finished, after doing any cheap
    /// step between stages (planning slices, summing counts, moving to the next salt)
    /// that the finished stages allow. A job any of whose pending tasks has failed
-   /// `mergeFailureLimit` times is rejected.
+   /// `mergeFailureLimit` times is rejected. The tasks that a different runner holds are
+   /// left to it (docs/builder.md#attempts-and-rejection).
    async fn list_pending_tasks(&self) -> Result<Progress> {
       let progress = self.list_stage_tasks().await?;
 
-      let Progress::Tasks(tasks) = &progress else {
+      let Progress::Tasks(tasks) = progress else {
          return Ok(progress);
       };
+      let Outputs::Stored(store) = &self.outputs else {
+         return Ok(Progress::Tasks(tasks));
+      };
 
-      if self.outputs.is_stored() {
-         let attempts = self.count_failed_attempts().await?;
-         let limit = self.get_failure_limit();
+      let entries = list_all(store.as_ref(), &format!("{}attempts/", self.folder), None, None).await?.entries;
+      let (now, lease_millis) = (self.ctx.clock.now(), get_attempt_lease_millis(self.ctx.settings));
+      let attempts = count_failed_attempts_in(&self.folder, &entries, now, lease_millis);
+      let held = list_held_tasks_in(&self.folder, &entries, now, lease_millis);
+      let limit = self.get_failure_limit();
 
-         if tasks.iter().any(|task| attempts.get(&task.get_name()).is_some_and(|&count| count >= limit)) {
-            return Ok(Progress::Rejected(self.reject(REASON_BUILD_FAILURE)));
-         }
+      if tasks.iter().any(|task| attempts.get(&task.get_name()).is_some_and(|&count| count >= limit)) {
+         return Ok(Progress::Rejected(self.reject(REASON_BUILD_FAILURE)));
       }
 
-      Ok(progress)
+      let free: Vec<RebuildTask> = tasks.into_iter().filter(|task| !held.contains(&task.get_name())).collect();
+
+      Ok(if free.is_empty() { Progress::Held } else { Progress::Tasks(free) })
    }
 
    /// A merge takes every live document, so it needs no scan: its statistics tasks list
@@ -755,41 +763,35 @@ impl<'a> RebuildJob<'a> {
       Ok(pending)
    }
 
-   async fn count_failed_attempts(&self) -> Result<HashMap<String, u32>> {
-      let Outputs::Stored(store) = &self.outputs else {
-         return Ok(HashMap::new());
-      };
-      let entries = list_all(store.as_ref(), &format!("{}attempts/", self.folder), None, None).await?.entries;
-      let lease_millis = get_attempt_lease_millis(self.ctx.settings);
-
-      Ok(count_failed_attempts_in(&self.folder, &entries, self.ctx.clock.now(), lease_millis))
-   }
-
    /// Record that a task is starting, numbering its attempts from 0, and return the
-   /// attempt; a task whose earlier attempts left no output failed them.
-   async fn start_attempt(&self, task: &RebuildTask) -> Result<u32> {
+   /// attempt; a task whose earlier attempts left no output failed them. `None` when a
+   /// different runner holds the task: an attempt is inside its lease, or a different
+   /// runner created this attempt's marker first (docs/builder.md#attempts-and-rejection).
+   async fn start_attempt(&self, task: &RebuildTask) -> Result<Option<u32>> {
       let Outputs::Stored(store) = &self.outputs else {
-         return Ok(0);
+         return Ok(Some(0));
       };
 
-      let name = task.get_name();
-      let prefix = format!("{}attempts/{name}-", self.folder);
-      let mut attempt = self.outputs.list(&prefix).await?.len() as u32;
+      let prefix = format!("{}attempts/{}-", self.folder, task.get_name());
+      let entries = list_all(store.as_ref(), &prefix, None, None).await?.entries;
+      let lease_millis = get_attempt_lease_millis(self.ctx.settings);
+      let now = self.ctx.clock.now();
 
-      // Two workers may start the same task at once; each takes the next free number.
-      loop {
-         let key = format!("{prefix}{attempt:03}.json");
-         let body = Bytes::from(
-            serde_json::to_vec(&serde_json::json!({ "attempt": attempt, "startedAt": self.ctx.clock.now() }))
-               .map_err(QuarryError::other)?,
-         );
-
-         if create_with_confirmation(store.as_ref(), &key, body).await? == PutResult::Created {
-            return Ok(attempt);
-         }
-
-         attempt += 1;
+      if entries.iter().any(|entry| now - entry.last_modified < lease_millis) {
+         return Ok(None);
       }
+
+      let attempt = entries.len() as u32;
+      let key = format!("{prefix}{attempt:03}.json");
+
+      // The nonce keeps two runners' markers from sharing their bytes, so that create
+      // with confirmation never takes another runner's marker as its own. It comes from
+      // the system, not the job's source, so the outputs do not depend on the attempts.
+      let marker = serde_json::json!({ "attempt": attempt, "nonce": generate_nonce(&SystemRandom), "startedAt": now });
+      let body = Bytes::from(serde_json::to_vec(&marker).map_err(QuarryError::other)?);
+      let is_created = create_with_confirmation(store.as_ref(), &key, body).await? == PutResult::Created;
+
+      Ok(is_created.then_some(attempt))
    }
 
    /// Run one task and store its output.
@@ -798,7 +800,11 @@ impl<'a> RebuildJob<'a> {
          return Err(QuarryError::Other(format!("task {} is for another job than this epoch's", task.get_name())));
       }
 
-      let attempt = self.start_attempt(task).await?;
+      // The runner that holds the task stores its output, or the lease of its attempt
+      // passes and a later coordinator gives the task out again.
+      let Some(attempt) = self.start_attempt(task).await? else {
+         return Ok(());
+      };
 
       match task.stage {
          RebuildStage::Scan => self.run_scan(task.index, attempt).await,
@@ -1494,9 +1500,9 @@ impl<'a> RebuildJob<'a> {
       Ok(base)
    }
 
-   /// Run tasks until every one is done, the job is rejected, or, in serial mode, the
-   /// budget has passed. Every invocation finishes at least one task, so a job always
-   /// advances.
+   /// Run tasks until every one is done, the job is rejected, a different runner holds
+   /// every task left, or, in serial mode, the budget has passed. Every invocation that
+   /// finds a task free finishes at least one task, so a job always advances.
    async fn advance(&self, mode: RebuildMode, phases: &mut IndexMap<String, f64>) -> Result<Option<Progress>> {
       let started = self.ctx.clock.now();
       let mut ran = 0usize;
@@ -1565,7 +1571,7 @@ async fn run_job(ctx: &JobContext<'_>, transaction: Option<&PendingTransaction>,
    let mut phases = IndexMap::new();
 
    match job.advance(mode, &mut phases).await? {
-      None | Some(Progress::Tasks(_)) => Ok(JobResult::InProgress { phases_ms: phases }),
+      None | Some(Progress::Tasks(_) | Progress::Held) => Ok(JobResult::InProgress { phases_ms: phases }),
       Some(Progress::Rejected(rejection)) => Ok(JobResult::Rejected(rejection)),
       Some(Progress::Ready) => {
          let started = ctx.clock.now();
@@ -2047,6 +2053,32 @@ mod tests {
 
          assert_eq!((rejection.commit.as_str(), rejection.reason.as_str()), (MERGE_JOB, REASON_BUILD_FAILURE));
          assert!(other.durable.head(&format!("{folder}pairs/000002.json")).await.unwrap().is_none());
+      }
+
+      #[tokio::test]
+      async fn a_task_that_a_live_attempt_holds_is_left_to_its_runner() {
+         let index = build_index().await;
+         let copy = Copy::of(&index, Arc::new(SystemRandom)).await;
+         let folder = get_merge_folder("news", copy.snapshot.epoch);
+         let marker = |attempt: u32| format!("{folder}attempts/statistics-n-000000-{attempt:03}.json");
+         let output = format!("{folder}statistics/000000.json");
+         let context = copy.context(RebuildMode::Serial, i64::MAX, &UnlimitedHost);
+
+         // A different runner is at the task, so this coordinator does every other task
+         // and stops with the job in progress.
+         create_with_confirmation(copy.durable.as_ref(), &marker(0), Bytes::from_static(b"{}")).await.unwrap();
+         assert!(matches!(run_merge(&context, RebuildMode::Serial).await.unwrap(), JobResult::InProgress { .. }));
+         assert!(copy.durable.head(&output).await.unwrap().is_none());
+         assert!(copy.durable.head(&marker(1)).await.unwrap().is_none());
+         assert!(copy.durable.head(&format!("{folder}statistics/000001.json")).await.unwrap().is_some());
+
+         // When the lease passes with no output, the next coordinator takes the task.
+         index.clock.advance(get_attempt_lease_millis(&copy.settings));
+         assert!(matches!(run_merge(&context, RebuildMode::Serial).await.unwrap(), JobResult::Built(_)));
+
+         let stored: Value = serde_json::from_slice(&copy.durable.get(&output, None).await.unwrap()).unwrap();
+
+         assert_eq!(stored["attempt"], json!(1));
       }
 
       #[test]
