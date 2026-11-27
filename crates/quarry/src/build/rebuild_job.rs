@@ -20,6 +20,7 @@ use serde_json::Value;
 use tokio::sync::OnceCell;
 
 use crate::build::builder::{BaseContent, EpochSnapshot, JobContext, JobResult};
+use crate::build::claims::LEASE_MARGIN_SECONDS;
 use crate::build::corpus_counter::{CorpusCounter, CounterState};
 use crate::build::delete_versions::{DeleteVersions, FilterDelete, IdDelete};
 use crate::build::delta::{
@@ -31,12 +32,13 @@ use crate::build::log::{get_index_prefix, list_all};
 use crate::build::merge::{add_shared_dictionary, for_each_live_document};
 use crate::build::quarantine::{REASON_BUILD_FAILURE, REASON_EMPTYING_REPLACE};
 use crate::build::segment_writer::{is_term_key_collision, write_segment, PairWords, SegmentDocument, SegmentWriteOptions, SourceRef};
+use crate::build::settings::IndexSettings;
 use crate::errors::{QuarryError, Result};
 use crate::ids::ksuid::generate_ksuid;
 use crate::manifest::segment_entry::{get_segment_entry_json, SegmentEntry, SegmentKind};
 use crate::producer::format::{CommitKind, ParsedOperation};
 use crate::schema::index_schema::{get_schema_hash, list_pair_variants, FieldDefinition, IndexSchema, Unit};
-use crate::storage::blob_store::{BlobStore, PutResult};
+use crate::storage::blob_store::{BlobStore, ListEntry, PutResult};
 use crate::storage::create_with_confirmation::create_with_confirmation;
 
 /// About how many bytes of parts one scan, statistics, or pairs task reads. Tasks are cut
@@ -162,32 +164,52 @@ pub enum MergeJobStatus {
    NotStarted,
    InProgress,
 
-   /// A task with no output has `mergeFailureLimit` attempts, so merges are suspended.
+   /// A task with no output has `mergeFailureLimit` failed attempts, so merges are
+   /// suspended.
    Rejected,
+}
+
+/// Get the lease of a task attempt (docs/builder.md#attempts-and-rejection). A marker does
+/// not record its runner's `limitSeconds`, so the lease takes their bound,
+/// `maxMergeSeconds`: an attempt that can still be running never counts as failed.
+fn get_attempt_lease_millis(settings: &IndexSettings) -> i64 {
+   ((settings.max_merge_seconds + LEASE_MARGIN_SECONDS) * 1000.0) as i64
 }
 
 /// Find where the merge job on an epoch stands. A rejected merge has no transaction to
 /// quarantine, so this answers the builder's choice of work before it opens the job.
-pub async fn get_merge_job_status(durable: &dyn BlobStore, index_id: &str, epoch: u64, limit: u32) -> Result<MergeJobStatus> {
+pub async fn get_merge_job_status(
+   durable: &dyn BlobStore,
+   index_id: &str,
+   epoch: u64,
+   settings: &IndexSettings,
+   now: i64,
+) -> Result<MergeJobStatus> {
    let folder = get_merge_folder(index_id, epoch);
-   let keys: HashSet<String> = list_all(durable, &folder, None, None).await?.entries.into_iter().map(|entry| entry.key).collect();
+   let entries = list_all(durable, &folder, None, None).await?.entries;
+   let keys: HashSet<&String> = entries.iter().map(|entry| &entry.key).collect();
+   let limit = settings.merge_failure_limit as u32;
 
    if keys.is_empty() {
       return Ok(MergeJobStatus::NotStarted);
    }
 
-   let attempts = count_attempts_in(&folder, keys.iter());
+   let attempts = count_failed_attempts_in(&folder, &entries, now, get_attempt_lease_millis(settings));
    let is_rejected = attempts.iter().any(|(name, &count)| count >= limit && !keys.contains(&get_output_key_of(&folder, name)));
 
    Ok(if is_rejected { MergeJobStatus::Rejected } else { MergeJobStatus::InProgress })
 }
 
-/// Count each task's attempt markers among a job folder's keys, by task name.
-fn count_attempts_in<'k>(folder: &str, keys: impl Iterator<Item = &'k String>) -> HashMap<String, u32> {
+/// Count each task's attempt markers whose lease has passed among a job folder's objects,
+/// by task name. As for a claim, the age is the builder's clock minus the marker's storage
+/// time, so no builder compares its clock with another's. Many builders can run one task
+/// at the same time, so a marker inside its lease is no sign of a failure.
+fn count_failed_attempts_in(folder: &str, entries: &[ListEntry], now: i64, lease_millis: i64) -> HashMap<String, u32> {
    let prefix = format!("{folder}attempts/");
    let mut counts = HashMap::new();
+   let expired = entries.iter().filter(|entry| now - entry.last_modified >= lease_millis);
 
-   for key in keys.filter_map(|key| key.strip_prefix(&prefix)) {
+   for key in expired.filter_map(|entry| entry.key.strip_prefix(&prefix)) {
       let name = key.rsplit_once('-').map_or("", |(name, _)| name).to_string();
 
       *counts.entry(name).or_insert(0) += 1;
@@ -648,7 +670,7 @@ impl<'a> RebuildJob<'a> {
       };
 
       if self.outputs.is_stored() {
-         let attempts = self.count_attempts().await?;
+         let attempts = self.count_failed_attempts().await?;
          let limit = self.get_failure_limit();
 
          if tasks.iter().any(|task| attempts.get(&task.get_name()).is_some_and(|&count| count >= limit)) {
@@ -733,10 +755,14 @@ impl<'a> RebuildJob<'a> {
       Ok(pending)
    }
 
-   async fn count_attempts(&self) -> Result<HashMap<String, u32>> {
-      let keys = self.outputs.list(&format!("{}attempts/", self.folder)).await?;
+   async fn count_failed_attempts(&self) -> Result<HashMap<String, u32>> {
+      let Outputs::Stored(store) = &self.outputs else {
+         return Ok(HashMap::new());
+      };
+      let entries = list_all(store.as_ref(), &format!("{}attempts/", self.folder), None, None).await?.entries;
+      let lease_millis = get_attempt_lease_millis(self.ctx.settings);
 
-      Ok(count_attempts_in(&self.folder, keys.iter()))
+      Ok(count_failed_attempts_in(&self.folder, &entries, self.ctx.clock.now(), lease_millis))
    }
 
    /// Record that a task is starting, numbering its attempts from 0, and return the
@@ -1950,9 +1976,12 @@ mod tests {
          );
          assert_eq!(count("scan"), 0);
          assert!(keys.contains(&format!("{folder}plan.json")));
-         assert_eq!(get_merge_job_status(copy.durable.as_ref(), "news", copy.snapshot.epoch, 3).await.unwrap(), MergeJobStatus::InProgress);
          assert_eq!(
-            get_merge_job_status(copy.durable.as_ref(), "news", copy.snapshot.epoch + 1, 3).await.unwrap(),
+            get_merge_job_status(copy.durable.as_ref(), "news", copy.snapshot.epoch, &copy.settings, copy.clock.now()).await.unwrap(),
+            MergeJobStatus::InProgress
+         );
+         assert_eq!(
+            get_merge_job_status(copy.durable.as_ref(), "news", copy.snapshot.epoch + 1, &copy.settings, copy.clock.now()).await.unwrap(),
             MergeJobStatus::NotStarted
          );
       }
@@ -1970,9 +1999,17 @@ mod tests {
             async move { create_with_confirmation(durable.as_ref(), &key, Bytes::from_static(b"{}")).await.unwrap() }
          };
 
+         let lease_millis = get_attempt_lease_millis(&copy.settings);
+         let status = |copy: &Copy| {
+            let (durable, settings, now) = (copy.durable.clone(), copy.settings, copy.clock.now());
+
+            async move { get_merge_job_status(durable.as_ref(), "news", epoch, &settings, now).await.unwrap() }
+         };
+
          fail(0).await;
          fail(1).await;
-         assert_eq!(get_merge_job_status(copy.durable.as_ref(), "news", epoch, 3).await.unwrap(), MergeJobStatus::InProgress);
+         index.clock.advance(lease_millis);
+         assert_eq!(status(&copy).await, MergeJobStatus::InProgress);
 
          // Below the limit, the task runs again as its next attempt and stores its output.
          let context = copy.context(RebuildMode::Serial, i64::MAX, &UnlimitedHost);
@@ -1984,7 +2021,8 @@ mod tests {
 
          assert_eq!(output["attempt"], json!(2));
 
-         // A task with `mergeFailureLimit` attempts and no output rejects the job.
+         // A task with `mergeFailureLimit` attempts and no output rejects the job once
+         // their leases have passed. Until then, other runners can still be at work.
          let other = Copy::of(&index, Arc::new(SystemRandom)).await;
          let fail = |attempt: u32| {
             let key = format!("{folder}attempts/pairs-n-000002-{attempt:03}.json");
@@ -1997,7 +2035,10 @@ mod tests {
             fail(attempt).await;
          }
 
-         assert_eq!(get_merge_job_status(other.durable.as_ref(), "news", epoch, 3).await.unwrap(), MergeJobStatus::Rejected);
+         index.clock.advance(lease_millis - 1);
+         assert_eq!(status(&other).await, MergeJobStatus::InProgress);
+         index.clock.advance(1);
+         assert_eq!(status(&other).await, MergeJobStatus::Rejected);
 
          let context = other.context(RebuildMode::Serial, i64::MAX, &UnlimitedHost);
          let JobResult::Rejected(rejection) = run_merge(&context, RebuildMode::Serial).await.unwrap() else {

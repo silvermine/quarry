@@ -895,7 +895,9 @@ impl Builder {
       let limit = settings.merge_failure_limit;
       let count_failed = |is_counted: &dyn Fn(&ListedClaim) -> bool| failed.iter().filter(|claim| is_counted(claim)).count() as f64;
       let merge_job = match &snapshot {
-         Some(snapshot) if merge.triggered => get_merge_job_status(self.durable.as_ref(), index_id, snapshot.epoch, limit as u32).await?,
+         Some(snapshot) if merge.triggered => {
+            get_merge_job_status(self.durable.as_ref(), index_id, snapshot.epoch, &settings, self.clock.now()).await?
+         }
          _ => MergeJobStatus::NotStarted,
       };
 
@@ -2099,6 +2101,9 @@ mod tests {
          create_with_confirmation(harness.durable.as_ref(), &key, Bytes::from_static(b"{}")).await.unwrap();
       }
 
+      // The attempts fail when their leases pass with no output.
+      harness.clock.advance(((DEFAULT_SETTINGS.max_merge_seconds + crate::build::claims::LEASE_MARGIN_SECONDS) * 1000.0) as i64);
+
       let records = harness.build("build-a").await;
 
       assert_eq!(outcomes(&records), vec![(BuildOutcome::NothingPending, None)]);
@@ -2167,5 +2172,182 @@ mod tests {
       let Status::Rejected { report } = harness.status(&second_replace).await else { panic!("expected a rejection") };
 
       assert_eq!(report.reason, REASON_ROLLED_BACK);
+   }
+
+   /// A function host that runs a stage's stored tasks at the same time, each in a worker
+   /// of its own, as the build coordinator invokes the task function.
+   struct FanOutHost {
+      worker: Arc<Builder>,
+   }
+
+   #[async_trait]
+   impl BuilderHost for FanOutHost {
+      fn can_merge(&self) -> bool {
+         true
+      }
+
+      fn can_merge_in_process(&self) -> bool {
+         false
+      }
+
+      async fn run_rebuild_tasks(&self, tasks: &[RebuildTask]) -> Option<Result<()>> {
+         let runs = tasks.iter().map(|task| {
+            let (worker, task) = (self.worker.clone(), task.clone());
+
+            // Each task runs on a thread of its own, as each runs in its own invocation.
+            tokio::task::spawn_blocking(move || {
+               let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+               runtime.block_on(worker.run_rebuild_task(task))
+            })
+         });
+         let results = futures::future::join_all(runs).await;
+
+         Some(results.into_iter().map(|result| result.expect("a task thread panicked")).collect::<Result<Vec<()>>>().map(|_| ()))
+      }
+
+      async fn sleep_millis(&self, _millis: i64) {
+         tokio::time::sleep(Duration::from_millis(1)).await;
+      }
+   }
+
+   /// Write a transaction of `size` new documents.
+   async fn write_documents(harness: &Harness, name: &str, size: usize) -> Ksuid {
+      let ids: Vec<String> = (0..size).map(|index| format!("{name}-{index}")).collect();
+      let documents: Vec<(&str, &str)> = ids.iter().map(|id| (id.as_str(), "c-1")).collect();
+
+      harness.write(&documents, &[]).await
+   }
+
+   /// A host whose stored tasks always fail before they store an output.
+   struct CrashingHost;
+
+   #[async_trait]
+   impl BuilderHost for CrashingHost {
+      fn can_merge(&self) -> bool {
+         true
+      }
+
+      fn can_merge_in_process(&self) -> bool {
+         false
+      }
+
+      async fn run_rebuild_tasks(&self, _tasks: &[RebuildTask]) -> Option<Result<()>> {
+         Some(Err(QuarryError::Other("the task ran out of memory".to_string())))
+      }
+   }
+
+   #[tokio::test]
+   async fn rejects_a_transaction_over_the_caps_only_when_its_attempts_have_failed() {
+      let harness = Harness::new();
+      let schema = parse_index_schema(schema_json()).unwrap();
+      let mut replace = harness.producer.begin_replace("news", Some(schema), None).await.unwrap();
+
+      replace.upsert(&document("a", "c-1"), None).unwrap();
+      replace.set_settings(&[("maxOpsPerEpoch".to_string(), 1000.0)].into_iter().collect()).unwrap();
+      replace.commit().await.unwrap();
+      harness.build("build-a").await;
+      harness.clock.advance(1_000);
+
+      let large = write_documents(&harness, "d", 1001).await;
+      let attempts = format!("{}{:012}/attempts/scan-n-000000", get_job_folder("news", large.as_str()), 1);
+      let crashing = |id: &str| harness.builder(id, Arc::new(CrashingHost));
+
+      // Attempts that other runners can still be at, as when many builders run the task.
+      for attempt in 0..3 {
+         create_with_confirmation(harness.durable.as_ref(), &format!("{attempts}-{attempt:03}.json"), Bytes::from_static(b"{}"))
+            .await
+            .unwrap();
+      }
+
+      assert!(crashing("build-b").build("news").await.is_err());
+      assert_eq!(harness.status(&large).await, Status::Pending);
+
+      // Once their leases pass with no output, the attempts failed.
+      harness.clock.advance(((DEFAULT_SETTINGS.max_merge_seconds + crate::build::claims::LEASE_MARGIN_SECONDS) * 1000.0) as i64);
+
+      let records = crashing("build-c").build("news").await.unwrap();
+      let Status::Rejected { report } = harness.status(&large).await else { panic!("expected a rejection") };
+
+      assert_eq!(records[0].kind, Some(EpochKind::Advance));
+      assert_eq!(report.reason, REASON_BUILD_FAILURE);
+   }
+
+   #[test]
+   fn many_builders_on_one_index_reject_no_healthy_transaction() {
+      let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+      let harness = Arc::new(Harness::new());
+      let is_writing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+      let mut commits = Vec::new();
+
+      // A base large enough that merges come from the delta count, and caps small enough
+      // that some transactions are over them and run as stored-task jobs.
+      runtime.block_on(async {
+         let schema = parse_index_schema(schema_json()).unwrap();
+         let mut replace = harness.producer.begin_replace("news", Some(schema), None).await.unwrap();
+         let settings = [("mergeDeltaBytesRatio".to_string(), 2.0), ("maxOpsPerEpoch".to_string(), 1000.0)];
+
+         for index in 0..200 {
+            replace.upsert(&document(&format!("base-{index}"), "c-1"), None).unwrap();
+         }
+
+         replace.set_settings(&settings.into_iter().collect()).unwrap();
+         replace.commit().await.unwrap();
+         harness.build("build-0").await;
+      });
+
+      // Builder invocations on several hosts at the same time, each a new builder as the
+      // function host starts one for each commit record. A failed invocation only ends.
+      let builders: Vec<_> = (0..8)
+         .map(|host| {
+            let (harness, is_writing) = (harness.clone(), is_writing.clone());
+
+            std::thread::spawn(move || {
+               let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+               for invocation in 0.. {
+                  if !is_writing.load(std::sync::atomic::Ordering::SeqCst) && invocation >= 40 {
+                     break;
+                  }
+
+                  let id = format!("build-{host}-{invocation}");
+                  let worker = Arc::new(harness.builder(&format!("{id}-task"), Arc::new(UnlimitedHost)));
+                  let builder = Builder::new(BuilderOptions {
+                     clock: Some(harness.clock.clone()),
+                     host: Some(Arc::new(FanOutHost { worker })),
+                     rebuild_mode: Some(RebuildMode::Parallel),
+                     builder_id: Some(id),
+                     ..BuilderOptions::new(harness.durable.clone(), harness.serving.clone())
+                  });
+                  let _ = runtime.block_on(builder.build("news"));
+               }
+            })
+         })
+         .collect();
+
+      runtime.block_on(async {
+         for index in 0..80 {
+            let size = if index % 10 == 5 { 1001 } else { 1 };
+
+            harness.clock.advance(100);
+            commits.push(write_documents(&harness, &format!("d{index}"), size).await);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+         }
+      });
+      is_writing.store(false, std::sync::atomic::Ordering::SeqCst);
+
+      for builder in builders {
+         builder.join().unwrap();
+      }
+
+      runtime.block_on(async {
+         harness.build("build-last").await;
+
+         for commit in &commits {
+            let status = harness.status(commit).await;
+
+            assert!(matches!(status, Status::Applied { .. }), "{commit} is {status:?}");
+         }
+      });
    }
 }
