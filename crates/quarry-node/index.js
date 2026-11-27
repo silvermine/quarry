@@ -91,6 +91,14 @@ class Transaction {
       return settle(this.#native.commit());
    }
 
+   async share() {
+      return settle(this.#native.share());
+   }
+
+   async finish() {
+      return settle(this.#native.finish());
+   }
+
 }
 
 class Quarry {
@@ -113,6 +121,17 @@ class Quarry {
 
       await settle(transaction.beginReplace(indexId, toOptionalJson(options, 'options')));
       return new Transaction(transaction);
+   }
+
+   async join(indexId, begin) {
+      const transaction = this.#native.transaction();
+
+      await settle(transaction.join(indexId, begin));
+      return new Transaction(transaction);
+   }
+
+   async commitShared(indexId, begin, writers) {
+      return settle(this.#native.commitShared(indexId, begin, writers));
    }
 
    async status(indexId, commitId) {

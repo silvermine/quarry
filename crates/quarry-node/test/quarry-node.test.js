@@ -119,6 +119,26 @@ test('commits a replace, builds it, and reads it back', async () => {
    assert.deepEqual(got.documents[0].stored, { title: 'Harbor Ferry Returns' });
 });
 
+test('shares a replace among writers, and commits it once', async () => {
+   const begin = await (await quarry.beginReplace('shared', { schema: SCHEMA, replaceVersion: 0 })).share(),
+         first = await quarry.join('shared', begin),
+         second = await quarry.join('shared', begin);
+
+   await first.upsert(makeDocument('quay', 'Harbor Quay', []), 5);
+   await second.upsert(makeDocument('pier', 'Harbor Pier', []), 5);
+   await assert.rejects(first.commit(), hasCode('InvalidRequest'));
+
+   const writers = [ await quarry.join('shared', begin).then((writer) => { return writer.finish(); }), await second.finish() ];
+
+   assert.ok(writers.every((writer) => { return KSUID.test(writer); }));
+
+   const commitId = await quarry.commitShared('shared', begin, writers);
+
+   await quarry.build('shared');
+   assert.equal((await quarry.status('shared', commitId)).state, 'applied');
+   assert.deepEqual((await quarry.get('shared', [ 'quay', 'pier' ])).documents.map((doc) => { return doc.id; }), [ 'pier' ]);
+});
+
 test('commits changes to the index, and maintains it', async () => {
    const transaction = await quarry.begin(INDEX);
 

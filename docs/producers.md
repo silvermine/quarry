@@ -174,6 +174,43 @@ its commit ID:
 `Producer::store_synonyms(index, set)` stores a set and commits nothing, so a replace that
 creates an index can select the set with `set_synonyms`.
 
+### Shared transactions
+
+A **shared transaction** is one transaction that several processes write at the same
+time. One process, the coordinator, opens it and commits it. The other processes, the
+writers, add its upserts and ID deletes. Use it when one transaction is too large for one
+process to write in the time that you have, such as a replace that loads a whole index.
+The builder then builds the documents of all the writers as one transaction: for a
+replace, one rebuild in place of many smaller epochs and their merges.
+
+   1. **`Transaction::share()`** ends the coordinator's part of the work and returns the
+      begin ID. Before the call, the coordinator sets the filter deletes, settings,
+      synonym selection, and analysis fingerprints of the transaction. The transaction
+      must have no upserts and no deletes. The call writes `transaction.json` into the
+      [parts folder](#storage-format). It holds the commit record without its parts and
+      the schema that the writers validate against.
+   2. **`Producer::join(index, begin)`** opens one writer. Each writer validates what it
+      adds, as `begin` does, and writes its own parts. A writer adds only upserts and ID
+      deletes.
+   3. **`Transaction::finish()`** writes the last part of the writer, waits for its parts,
+      and writes the writer record `{writer}.json`, which lists the parts. It returns the
+      **writer ID**, a KSUID.
+   4. **`Producer::commit_shared(index, begin, writers)`** reads the record of each named
+      writer and writes one commit record that lists their parts, in the order of
+      `writers`. It returns the commit ID, as `commit` does.
+
+A writer that the commit does not name adds nothing. When a writer fails and its work is
+done again by a new writer, name only the new writer. Garbage collection removes the
+parts of the writers that no commit names (see [open transactions](#open-transactions)).
+
+The library finds a document ID that occurs twice only within one writer. The coordinator
+must give each document to one writer only. When two writers add the same document, the
+[version rule](builder.md#the-version-rule) of one batch decides which operation applies.
+
+The rules of [naming and timing](#naming-and-timing-rules) apply to the commit, not to the
+writers. A shared transaction must be committed within `maxTransactionSeconds` of its
+begin time, as every other transaction.
+
 ### Status
 
 **`Producer::status(index, commit_id)`** reports the result of a committed transaction:
@@ -348,6 +385,14 @@ changes/{indexId}/commits/{commitKsuid}.json        written once, last, by commi
 changes/{indexId}/synonyms/{sha256}.json            a synonym set, by write_synonyms
 ```
 
+A [shared transaction](#shared-transactions) writes more objects into its parts folder:
+
+```text
+changes/{indexId}/parts/{beginKsuid}/transaction.json           by share()
+changes/{indexId}/parts/{beginKsuid}/{writerKsuid}-00001.jsonl  a writer's parts
+changes/{indexId}/parts/{beginKsuid}/{writerKsuid}.json         by finish()
+```
+
 `{beginKsuid}` is a KSUID minted when the transaction begins. `{commitKsuid}`, the commit
 ID, is a KSUID minted when the transaction commits (see
 [identifiers](formats/README.md#identifiers)). A KSUID is a 4-byte timestamp in seconds
@@ -371,8 +416,10 @@ added:
      writes. The builder identifies a compressed part by the first two bytes of gzip,
      which no JSON Lines part starts with. The 64 MB limit applies to the uncompressed
      lines. The length and checksum in the commit record are those of the stored bytes.
-   * Named with five-digit numbers, consecutively from `00001`, so a transaction holds at
-     most 99,999 parts.
+   * Named with five-digit numbers, consecutively from `00001`. A transaction holds at
+     most 99,999 parts. In a [shared transaction](#shared-transactions), the name of each
+     part starts with the ID of its writer, and each writer numbers its parts from
+     `00001`. The commit record lists the parts of each writer together.
    * Written once with create-if-absent, as a single request (see
      [storage](storage.md#create-with-confirmation)), when each part is full, and never
      changed or overwritten. On S3 that is one `PutObject`, never a multipart upload.
@@ -411,7 +458,7 @@ from a listing of the parts folder, and verifies each part:
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `format` | Yes | The part and commit-record [format version](#format-versions), currently 1 |
+| `format` | Yes | The part and commit-record [format version](#format-versions): 1, or 2 for a shared transaction |
 | `begin` | Yes | The transaction's begin KSUID, which names its parts folder, `parts/{begin}/` |
 | `kind` | Yes | `changes` for a transaction from `begin`, or `replace` for one from `begin_replace` |
 | `version` | Yes | For `changes`, the transaction's begin time in milliseconds since the Unix epoch, which is the default version of its operations. For `replace`, the replace version |
@@ -446,10 +493,18 @@ the part.
 
 ### Format versions
 
-`format` is the version of the part and commit-record format together. The library writes
-the newest version it knows. A builder reads every format version it knows, and rejects
-(quarantines) a transaction with a newer one. A producer upgraded before its builders thus
-gets a clear failure, and its transactions are not misread.
+`format` is the version of the part and commit-record format together. A builder reads
+every format version it knows, and rejects (quarantines) a transaction with a newer one. A
+producer upgraded before its builders thus gets a clear failure, and its transactions are
+not misread.
+
+| Version | What it adds | The library writes it for |
+| --- | --- | --- |
+| 1 | Parts named `00001.jsonl` and up | A transaction of one process |
+| 2 | Parts named `{writer}-00001.jsonl` and up, grouped by writer | A [shared transaction](#shared-transactions) |
+
+The library writes version 1 when it can, so a builder that knows only version 1 reads
+every transaction that is not shared.
 
 ### Naming and timing rules
 

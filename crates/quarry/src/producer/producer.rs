@@ -1,12 +1,15 @@
 //! The producer API (docs/producers.md#the-producer-api): opening a transaction against an
 //! index's live schema, validating every operation as it is added, writing its parts and
-//! then its commit record, and reporting what became of a committed transaction.
+//! then its commit record, sharing a transaction among several writers, and reporting
+//! what became of a committed transaction.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -19,14 +22,14 @@ use crate::clock::{Clock, SystemClock};
 use crate::errors::{QuarryError, Result};
 use crate::formats::crc64nvme::crc64nvme_base64;
 use crate::formats::document_store::gzip;
-use crate::ids::ksuid::{generate_ksuid_at, Ksuid, RandomSource, SystemRandom};
+use crate::ids::ksuid::{generate_ksuid_at, is_ksuid, Ksuid, RandomSource, SystemRandom};
 use crate::manifest::manifest::{get_epoch_from_log_key, get_log_key, parse_manifest, EpochKind, Manifest};
 use crate::producer::format::{
-   encode_commit_record, encode_delete, encode_operation_line, encode_upsert, get_part_name, get_parts_folder, parse_commit_record,
-   parse_operation, validate_delete_where, CommitAnalysis, CommitKind, CommitRecord, DeleteWhere, Document, Filter, Operation, PartEntry,
-   TransactionIds, FORMAT_VERSION, MAX_PARTS, MAX_PART_BYTES, MAX_VERSION,
+   encode_commit_record, encode_delete, encode_operation_line, encode_upsert, get_part_name, get_parts_folder, get_shared_part_name,
+   parse_commit_record, parse_operation, validate_delete_where, CommitAnalysis, CommitKind, CommitRecord, DeleteWhere, Document, Filter,
+   Operation, PartEntry, TransactionIds, FORMAT_VERSION, MAX_PARTS, MAX_PART_BYTES, MAX_VERSION, PLAIN_FORMAT_VERSION,
 };
-use crate::schema::index_schema::{get_schema_hash, IndexSchema};
+use crate::schema::index_schema::{get_schema_hash, parse_index_schema, IndexSchema};
 use crate::storage::blob_store::{BlobStore, PutResult};
 use crate::storage::create_with_confirmation::create_with_confirmation;
 use crate::storage::keys::assert_valid_index_id;
@@ -38,6 +41,13 @@ use crate::synonyms::synonym_set::SynonymSet;
 const PART_ATTEMPTS: u32 = 5;
 const FIRST_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// Writer records that `commit_shared` reads at once.
+const WRITER_READ_CONCURRENCY: usize = 16;
+
+/// The object in a shared transaction's parts folder that its writers and its commit
+/// read (docs/producers.md#shared-transactions).
+const SHARED_RECORD_NAME: &str = "transaction.json";
 
 /// What became of a committed transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +166,7 @@ impl Producer {
       }
 
       Ok(Transaction {
+         writer: None,
          store: Arc::clone(&self.store),
          clock: Arc::clone(&self.clock),
          random: Arc::clone(&self.random),
@@ -181,6 +192,103 @@ impl Producer {
          has_explicit_version: false,
          has_default_scope_version: kind == CommitKind::Replace && setup.replace_version.is_none(),
       })
+   }
+
+   async fn read_shared_record(&self, index_id: &str, begin: &str) -> Result<SharedRecord> {
+      assert_valid_index_id(index_id)?;
+
+      if !is_ksuid(begin) {
+         return Err(invalid(format!("{begin} is not the begin ID of a transaction")));
+      }
+
+      let key = format!("{}{SHARED_RECORD_NAME}", get_parts_folder(index_id, begin));
+
+      match self.store.get(&key, None).await {
+         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| QuarryError::Other(format!("invalid shared transaction {key}: {err}"))),
+         Err(QuarryError::NotFound(_)) => Err(invalid(format!("index {index_id} has no shared transaction {begin}"))),
+         Err(err) => Err(err),
+      }
+   }
+
+   /// Join a shared transaction as one more writer. The writer validates what it adds
+   /// against the transaction's schema, writes its own parts, and adds only upserts and ID
+   /// deletes; its `finish` returns the writer ID that `commit_shared` takes.
+   pub async fn join(&self, index_id: &str, begin: &str) -> Result<Transaction> {
+      let shared = self.read_shared_record(index_id, begin).await?;
+      let schema = parse_index_schema(&shared.schema)?;
+      let writer = generate_ksuid_at(self.clock.now(), self.random.as_ref())?;
+
+      Ok(Transaction {
+         writer: Some(writer),
+         store: Arc::clone(&self.store),
+         clock: Arc::clone(&self.clock),
+         random: Arc::clone(&self.random),
+         index_id: index_id.to_string(),
+         begin: Ksuid::parse(begin)?,
+         begin_millis: shared.begin_millis,
+         kind: shared.commit.kind,
+         version: shared.commit.version,
+         schema_hash: get_schema_hash(&schema),
+         schema: Arc::new(schema),
+         new_schema: None,
+         live_settings: DEFAULT_SETTINGS,
+         ids: TransactionIds::default(),
+         buffer: Vec::new(),
+         buffer_operations: 0,
+         is_compressed: self.is_compressed,
+         parts: Vec::new(),
+         writes: Vec::new(),
+         delete_where: Vec::new(),
+         settings: None,
+         synonyms: None,
+         analysis: None,
+         has_explicit_version: false,
+         has_default_scope_version: shared.has_default_scope_version,
+      })
+   }
+
+   /// Commit a shared transaction with the parts of the named writers, in that order, and
+   /// return its commit ID. A writer that is not named, such as one whose process failed
+   /// and was run again, is left out, and garbage collection removes its parts.
+   pub async fn commit_shared(&self, index_id: &str, begin: &str, writers: &[String]) -> Result<Ksuid> {
+      let shared = self.read_shared_record(index_id, begin).await?;
+      let folder = get_parts_folder(index_id, begin);
+      let mut named = std::collections::HashSet::new();
+
+      for writer in writers {
+         if !is_ksuid(writer) || !named.insert(writer) {
+            return Err(invalid(format!("{writer} is not a writer ID, or is named twice")));
+         }
+      }
+
+      let reads: Vec<_> = writers
+         .iter()
+         .map(|writer| {
+            let store = Arc::clone(&self.store);
+            let key = format!("{folder}{writer}.json");
+            let writer = writer.clone();
+
+            async move {
+               match store.get(&key, None).await {
+                  Ok(bytes) => serde_json::from_slice::<WriterRecord>(&bytes)
+                     .map_err(|err| QuarryError::Other(format!("invalid writer record {key}: {err}"))),
+                  Err(QuarryError::NotFound(_)) => Err(invalid(format!("writer {writer} did not finish"))),
+                  Err(err) => Err(err),
+               }
+            }
+         })
+         .collect();
+      let records: Vec<WriterRecord> = stream::iter(reads).buffered(WRITER_READ_CONCURRENCY).try_collect().await?;
+      let parts: Vec<PartEntry> = records.into_iter().flat_map(|record| record.parts).collect();
+
+      if parts.len() > MAX_PARTS {
+         return Err(invalid(format!("a transaction holds at most {MAX_PARTS} parts")));
+      }
+
+      let record = CommitRecord { format: FORMAT_VERSION, parts, ..shared.commit };
+      let deadline = Duration::from_millis(shared.deadline_millis);
+
+      write_commit_record(self.store.as_ref(), self.clock.as_ref(), self.random.as_ref(), index_id, &record, deadline).await
    }
 
    /// Open a transaction. It reads the live manifest, and validates everything added to
@@ -330,6 +438,66 @@ struct TransactionSetup {
    replace_version: Option<u64>,
 }
 
+/// What `share` stores for the writers and the commit of a shared transaction: the
+/// commit record without its parts, the schema to validate against, and the rules that
+/// `begin` would give each writer.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SharedRecord {
+   commit: CommitRecord,
+   schema: Value,
+   begin_millis: u64,
+   has_default_scope_version: bool,
+   deadline_millis: u64,
+}
+
+/// What one writer of a shared transaction wrote: `{writer}.json` in the parts folder.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriterRecord {
+   parts: Vec<PartEntry>,
+}
+
+/// Write a commit record, which makes its transaction visible to builders, and return its
+/// commit ID. The ID is minted immediately before the write, and only that key is retried,
+/// until the commit deadline (docs/producers.md#retrying-a-write).
+async fn write_commit_record(
+   store: &dyn BlobStore,
+   clock: &dyn Clock,
+   random: &dyn RandomSource,
+   index_id: &str,
+   record: &CommitRecord,
+   deadline: Duration,
+) -> Result<Ksuid> {
+   let body = Bytes::from(encode_commit_record(record));
+
+   parse_commit_record(&body)?;
+
+   let commit = generate_ksuid_at(clock.now(), random)?;
+   let ends_at = Instant::now() + deadline;
+   let key = get_commit_record_key(index_id, commit.as_str());
+   let mut attempt = 0;
+
+   loop {
+      let result = tokio::time::timeout_at(ends_at, create_with_confirmation(store, &key, body.clone())).await;
+
+      match result {
+         Ok(Ok(PutResult::Created)) => return Ok(commit),
+         Ok(Ok(PutResult::Exists)) => return Err(QuarryError::Other(format!("another object already holds {key}"))),
+         Ok(Err(_)) | Err(_) => {}
+      }
+
+      let delay = get_retry_delay(attempt);
+
+      if Instant::now() + delay >= ends_at {
+         return Err(QuarryError::Other(format!("could not confirm commit record {key} within the commit deadline")));
+      }
+
+      attempt += 1;
+      tokio::time::sleep(delay).await;
+   }
+}
+
 /// A part write in progress, or one waiting for a runtime to run on.
 enum PartWrite {
    Running(JoinHandle<Result<()>>),
@@ -360,6 +528,8 @@ async fn write_part(store: Arc<dyn BlobStore>, key: String, body: Bytes) -> Resu
 /// not at all. Dropping it without committing abandons it: its parts are never applied,
 /// and garbage collection removes them.
 pub struct Transaction {
+   /// The writer ID of a transaction that joined a shared one, which names its parts.
+   writer: Option<Ksuid>,
    store: Arc<dyn BlobStore>,
    clock: Arc<dyn Clock>,
    random: Arc<dyn RandomSource>,
@@ -439,7 +609,10 @@ impl Transaction {
          return Err(invalid(format!("a transaction holds at most {MAX_PARTS} parts")));
       }
 
-      let name = get_part_name(self.parts.len() + 1);
+      let name = match &self.writer {
+         Some(writer) => get_shared_part_name(writer.as_str(), self.parts.len() + 1),
+         None => get_part_name(self.parts.len() + 1),
+      };
       let text = std::mem::take(&mut self.buffer);
       let body = Bytes::from(if self.is_compressed { gzip(&text, flate2::Compression::default())? } else { text });
       let key = format!("{}{name}", get_parts_folder(&self.index_id, self.begin.as_str()));
@@ -606,7 +779,7 @@ impl Transaction {
       let schema_hash = self.new_schema.is_none().then(|| self.schema_hash.clone());
 
       CommitRecord {
-         format: FORMAT_VERSION,
+         format: PLAIN_FORMAT_VERSION,
          begin: self.begin.as_str().to_string(),
          kind: self.kind,
          version: self.version,
@@ -626,36 +799,66 @@ impl Transaction {
    /// the transaction may or may not apply, and the caller writes the changes again in a
    /// new transaction.
    pub async fn commit(mut self) -> Result<Ksuid> {
+      if self.writer.is_some() {
+         return Err(invalid("a writer of a shared transaction finishes, and commit_shared commits the transaction"));
+      }
+
       self.seal_part()?;
       self.flush().await?;
 
       let deadline = self.get_deadline();
-      let body = Bytes::from(encode_commit_record(&self.take_commit_record()));
+      let record = self.take_commit_record();
 
-      parse_commit_record(&body)?;
+      write_commit_record(self.store.as_ref(), self.clock.as_ref(), self.random.as_ref(), &self.index_id, &record, deadline).await
+   }
 
-      let commit = generate_ksuid_at(self.clock.now(), self.random.as_ref())?;
-      let ends_at = Instant::now() + deadline;
-      let key = get_commit_record_key(&self.index_id, commit.as_str());
-      let mut attempt = 0;
+   /// Share the transaction among writers in other processes, and return its begin ID,
+   /// which `Producer::join` and `Producer::commit_shared` take. Its filter deletes,
+   /// settings, synonym selection, and analysis are set before it is shared; its upserts
+   /// and ID deletes come from the writers only.
+   pub async fn share(mut self) -> Result<Ksuid> {
+      if self.writer.is_some() || self.buffer_operations > 0 || !self.parts.is_empty() {
+         return Err(invalid("only a transaction with no upserts or deletes yet can be shared"));
+      }
 
-      loop {
-         let result = tokio::time::timeout_at(ends_at, create_with_confirmation(self.store.as_ref(), &key, body.clone())).await;
+      let shared = SharedRecord {
+         schema: serde_json::to_value(self.schema.as_ref()).map_err(QuarryError::other)?,
+         begin_millis: self.begin_millis,
+         has_default_scope_version: self.has_default_scope_version,
+         deadline_millis: self.get_deadline().as_millis() as u64,
+         commit: self.take_commit_record(),
+      };
+      let key = format!("{}{SHARED_RECORD_NAME}", get_parts_folder(&self.index_id, self.begin.as_str()));
+      let body = Bytes::from(serde_json::to_vec(&shared).map_err(QuarryError::other)?);
 
-         match result {
-            Ok(Ok(PutResult::Created)) => return Ok(commit),
-            Ok(Ok(PutResult::Exists)) => return Err(QuarryError::Other(format!("another object already holds {key}"))),
-            Ok(Err(_)) | Err(_) => {}
-         }
+      match create_with_confirmation(self.store.as_ref(), &key, body).await? {
+         PutResult::Created => Ok(self.begin.clone()),
+         PutResult::Exists => Err(QuarryError::Other(format!("another object already holds {key}"))),
+      }
+   }
 
-         let delay = get_retry_delay(attempt);
+   /// End a writer of a shared transaction: write its last part, wait for every part, and
+   /// record its parts. Returns the writer ID for `Producer::commit_shared`.
+   pub async fn finish(mut self) -> Result<Ksuid> {
+      let Some(writer) = self.writer.clone() else {
+         return Err(invalid("only a writer that joined a shared transaction finishes; commit this one"));
+      };
+      let has_shared_changes =
+         !self.delete_where.is_empty() || self.settings.is_some() || self.synonyms.is_some() || self.analysis.is_some();
 
-         if Instant::now() + delay >= ends_at {
-            return Err(QuarryError::Other(format!("could not confirm commit record {key} within the commit deadline")));
-         }
+      if has_shared_changes {
+         return Err(invalid("a writer of a shared transaction adds only upserts and ID deletes"));
+      }
 
-         attempt += 1;
-         tokio::time::sleep(delay).await;
+      self.seal_part()?;
+      self.flush().await?;
+
+      let key = format!("{}{}.json", get_parts_folder(&self.index_id, self.begin.as_str()), writer.as_str());
+      let body = Bytes::from(serde_json::to_vec(&WriterRecord { parts: std::mem::take(&mut self.parts) }).map_err(QuarryError::other)?);
+
+      match create_with_confirmation(self.store.as_ref(), &key, body).await? {
+         PutResult::Created => Ok(writer),
+         PutResult::Exists => Err(QuarryError::Other(format!("another object already holds {key}"))),
       }
    }
 }

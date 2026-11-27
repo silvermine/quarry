@@ -72,6 +72,9 @@ const response = await quarry.search({ index: 'articles', tokens: { exact: [ 'ha
      failures, and `InvalidArg` for an argument that the binding refuses.
    * **Transactions.** An invalid document rejects, and the transaction stays open without
      it. Await each call before the next call. After `commit`, the transaction is closed.
+   * **Shared transactions.** `share`, `join`, `finish`, and `commitShared` let several
+     processes write one transaction, such as a replace that loads a whole index (see
+     [shared transactions][shared]).
    * **Build and garbage collection.** `build` and `gc` run in the process, on a thread of
      their own, in the `single` [rebuild mode][rebuild-modes]. A
      function host with a time limit uses the build host in `lambda/bootstrap` for
@@ -86,6 +89,7 @@ response, and which indexes it copies at start.
 [producer-api]: https://github.com/silvermine/quarry/blob/master/docs/producers.md#the-producer-api
 [hosts]: https://github.com/silvermine/quarry/blob/master/docs/run-modes.md#hosts
 [lambda-hosts]: https://github.com/silvermine/quarry/blob/master/docs/run-modes.md#lambda-hosts
+[shared]: https://github.com/silvermine/quarry/blob/master/docs/producers.md#shared-transactions
 [types]: https://github.com/silvermine/quarry/blob/master/crates/quarry-node/index.d.ts
 [reader-protocol]: https://github.com/silvermine/quarry/blob/master/docs/query.md#reader-protocol
 [command]: https://github.com/silvermine/quarry/blob/master/docs/run-modes.md#the-command-line-tool

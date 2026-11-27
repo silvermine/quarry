@@ -21,8 +21,13 @@ use crate::ids::ksuid::is_ksuid;
 use crate::schema::index_schema::{AttributeKind, FieldDefinition, IndexSchema, PermissionField, Unit, Variant};
 use crate::synonyms::compile::is_synonym_set_hash;
 
-/// The part and commit-record format version this library writes and reads.
-pub const FORMAT_VERSION: u64 = 1;
+/// The newest part and commit-record format version this library reads. It writes
+/// `PLAIN_FORMAT_VERSION` for a transaction of one process, so a builder that knows only
+/// that version still reads it, and this version only for a shared transaction.
+pub const FORMAT_VERSION: u64 = 2;
+
+/// The format of a transaction of one process: parts named `00001.jsonl` and up.
+pub const PLAIN_FORMAT_VERSION: u64 = 1;
 
 /// A part's size limit: 64 MB.
 pub const MAX_PART_BYTES: usize = 64 * 1024 * 1024;
@@ -78,6 +83,43 @@ pub fn get_parts_folder(index_id: &str, begin: &str) -> String {
 /// Get the name of a part within its folder, numbered from 1.
 pub fn get_part_name(number: usize) -> String {
    format!("{number:05}.jsonl")
+}
+
+/// Get the name of a part that one writer of a shared transaction wrote, numbered from 1
+/// for each writer.
+pub fn get_shared_part_name(writer: &str, number: usize) -> String {
+   format!("{writer}-{number:05}.jsonl")
+}
+
+/// Whether the parts of a shared transaction are grouped by writer, each writer once,
+/// and named consecutively from 1 within each group.
+fn has_ordered_shared_parts(parts: &[PartEntry]) -> bool {
+   let mut writers = HashSet::new();
+   let mut current: Option<&str> = None;
+   let mut number = 0;
+
+   for part in parts {
+      let Some((writer, _)) = part.key.split_once('-').filter(|(writer, _)| is_ksuid(writer)) else {
+         return false;
+      };
+
+      if current != Some(writer) {
+         if !writers.insert(writer) {
+            return false;
+         }
+
+         current = Some(writer);
+         number = 0;
+      }
+
+      number += 1;
+
+      if part.key != get_shared_part_name(writer, number) {
+         return false;
+      }
+   }
+
+   true
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1346,7 +1388,10 @@ pub fn encode_commit_record(record: &CommitRecord) -> Vec<u8> {
 }
 
 fn check_commit_record(record: &CommitRecord) -> FormatResult<()> {
-   let has_ordered_parts = record.parts.iter().enumerate().all(|(index, part)| part.key == get_part_name(index + 1));
+   let has_ordered_parts = match record.format {
+      PLAIN_FORMAT_VERSION => record.parts.iter().enumerate().all(|(index, part)| part.key == get_part_name(index + 1)),
+      _ => has_ordered_shared_parts(&record.parts),
+   };
 
    if !is_ksuid(&record.begin) {
       return fail("commit record begin is not a KSUID", None);
@@ -1356,8 +1401,16 @@ fn check_commit_record(record: &CommitRecord) -> FormatResult<()> {
       return fail("commit record version is out of range", None);
    }
 
-   if record.parts.len() > MAX_PARTS || !has_ordered_parts {
+   if record.parts.len() > MAX_PARTS {
+      return fail(format!("a transaction holds at most {MAX_PARTS} parts"), None);
+   }
+
+   if !has_ordered_parts && record.format == PLAIN_FORMAT_VERSION {
       return fail("parts must be named consecutively from 00001.jsonl", None);
+   }
+
+   if !has_ordered_parts {
+      return fail("parts must be grouped by writer and named consecutively from {writer}-00001.jsonl", None);
    }
 
    if record.parts.iter().any(|part| part.bytes > MAX_PART_BYTES as u64) {
@@ -1396,7 +1449,7 @@ pub fn parse_commit_record(bytes: &[u8]) -> FormatResult<CommitRecord> {
    let record: CommitRecord =
       serde_json::from_value(json).map_err(|err| FormatError::new(format!("invalid commit record: {err}"), None))?;
 
-   if record.format != FORMAT_VERSION {
+   if !(PLAIN_FORMAT_VERSION..=FORMAT_VERSION).contains(&record.format) {
       return fail(format!("unknown format version {}", record.format), None);
    }
 
@@ -1663,7 +1716,7 @@ mod tests {
    #[test]
    fn round_trips_commit_records() {
       let mut record = CommitRecord {
-         format: FORMAT_VERSION,
+         format: PLAIN_FORMAT_VERSION,
          begin: "2Ia7Lk3oK0yJ6m1VnQx8pT5sRbE".to_string(),
          kind: CommitKind::Changes,
          version: 1_793_460_000_000,
@@ -1690,10 +1743,36 @@ mod tests {
       record.schema_hash = None;
       assert_eq!(parse_commit_record(&encode_commit_record(&record)).unwrap_err().reason, "schemaHash missing");
 
-      let newer = br#"{"format":2,"novel":true}"#;
+      let newer = br#"{"format":3,"novel":true}"#;
 
-      assert_eq!(parse_commit_record(newer).unwrap_err().reason, "unknown format version 2");
+      assert_eq!(parse_commit_record(newer).unwrap_err().reason, "unknown format version 3");
       assert!(parse_commit_record(br#"{"format":1}"#).unwrap_err().reason.starts_with("invalid commit record"));
+   }
+
+   #[test]
+   fn checks_the_part_names_of_shared_transactions() {
+      const A: &str = "2Ia7Lk3oK0yJ6m1VnQx8pT5sRbE";
+      const B: &str = "aWgEPTl1tmebfsQzFP4bxwgy80V";
+
+      let parse = |format: u64, keys: &[String]| {
+         let parts: Vec<Value> =
+            keys.iter().map(|key| serde_json::json!({ "key": key, "bytes": 1, "crc64nvme": "AA==", "operations": 1 })).collect();
+         let record =
+            serde_json::json!({ "format": format, "begin": A, "kind": "replace", "version": 1, "schemaHash": "sha256:9c", "parts": parts });
+
+         parse_commit_record(&serde_json::to_vec(&record).unwrap())
+      };
+      let names =
+         |names: &[(&str, usize)]| -> Vec<String> { names.iter().map(|(writer, number)| get_shared_part_name(writer, *number)).collect() };
+
+      assert!(parse(FORMAT_VERSION, &names(&[(A, 1), (A, 2), (B, 1)])).is_ok());
+      assert!(parse(FORMAT_VERSION, &[]).is_ok());
+      assert!(parse(FORMAT_VERSION, &names(&[(A, 1), (B, 1), (A, 2)])).is_err());
+      assert!(parse(FORMAT_VERSION, &names(&[(A, 1), (A, 3)])).is_err());
+      assert!(parse(FORMAT_VERSION, &names(&[(B, 2)])).is_err());
+      assert!(parse(FORMAT_VERSION, &[get_part_name(1)]).is_err());
+      assert!(parse(FORMAT_VERSION, &[format!("not-a-writer-{}", get_part_name(1))]).is_err());
+      assert!(parse(PLAIN_FORMAT_VERSION, &names(&[(A, 1)])).is_err());
    }
 
    fn normalize_numbers(value: Value) -> Value {

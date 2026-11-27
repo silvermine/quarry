@@ -192,6 +192,20 @@ export class Quarry {
     */
    beginReplace(indexId: string, options?: ReplaceOptions): Promise<Transaction>;
 
+   /**
+    * Joins a shared transaction as one more writer, by the begin ID that its `share`
+    * resolved with (docs/producers.md#shared-transactions). The writer adds only upserts
+    * and ID deletes, and ends with `finish`.
+    */
+   join(indexId: string, begin: string): Promise<Transaction>;
+
+   /**
+    * Commits a shared transaction with the parts of the writers that `writers` names, in
+    * that order, and resolves with the commit ID. Each writer ID is one that a `finish`
+    * resolved with; a writer that is not named adds nothing.
+    */
+   commitShared(indexId: string, begin: string, writers: string[]): Promise<string>;
+
    /** What became of a committed transaction. */
    status(indexId: string, commitId: string): Promise<TransactionStatus>;
 
@@ -278,4 +292,18 @@ export class Transaction {
     * cannot be used afterwards, whether or not the commit succeeded.
     */
    commit(): Promise<string>;
+
+   /**
+    * Shares a transaction that has no upserts or deletes yet among writers in other
+    * processes, and resolves with its begin ID, which `join` and `commitShared` take. Its
+    * filter deletes, settings, and analysis are the ones set before this call. The
+    * transaction cannot be used afterwards.
+    */
+   share(): Promise<string>;
+
+   /**
+    * Ends a writer that `join` made: writes its parts and resolves with its writer ID, for
+    * `commitShared`. The transaction cannot be used afterwards.
+    */
+   finish(): Promise<string>;
 }

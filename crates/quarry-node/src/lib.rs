@@ -131,6 +131,10 @@ impl Quarry {
       to_json(&self.get_opened()?.producer.set_settings(&index_id, &settings).await?.as_str())
    }
 
+   async fn try_commit_shared(&self, index_id: String, begin: String, writers: Vec<String>) -> Settled {
+      to_json(&self.get_opened()?.producer.commit_shared(&index_id, &begin, &writers).await?.as_str())
+   }
+
    async fn try_search(&self, request: String) -> Settled {
       let request: SearchRequest = from_json(&request, "a search request")?;
       let response = self.get_opened()?.engine.search(request).await?;
@@ -243,6 +247,12 @@ impl Quarry {
       settle(self.try_set_settings(index_id, settings).await)
    }
 
+   /// Resolves with the commit ID of a shared transaction, with the parts of `writers`.
+   #[napi]
+   pub async fn commit_shared(&self, index_id: String, begin: String, writers: Vec<String>) -> Result<JsOutcome> {
+      settle(self.try_commit_shared(index_id, begin, writers).await)
+   }
+
    #[napi]
    pub async fn search(&self, request: String) -> Result<JsOutcome> {
       settle(self.try_search(request).await)
@@ -307,6 +317,11 @@ impl Transaction {
       Ok(None)
    }
 
+   async fn try_join(&self, index_id: String, begin: String) -> Settled {
+      *self.open.lock().await = Some(self.producer.join(&index_id, &begin).await?);
+      Ok(None)
+   }
+
    /// Runs one change against the transaction, which stays open whether or not the
    /// change is valid.
    async fn change(&self, run: impl FnOnce(&mut OpenTransaction) -> quarry::errors::Result<()>) -> Settled {
@@ -365,6 +380,18 @@ impl Transaction {
 
       to_json(&transaction.commit().await?.as_str())
    }
+
+   async fn try_share(&self) -> Settled {
+      let transaction = self.open.lock().await.take().ok_or_else(not_open)?;
+
+      to_json(&transaction.share().await?.as_str())
+   }
+
+   async fn try_finish(&self) -> Settled {
+      let transaction = self.open.lock().await.take().ok_or_else(not_open)?;
+
+      to_json(&transaction.finish().await?.as_str())
+   }
 }
 
 #[napi]
@@ -378,6 +405,12 @@ impl Transaction {
    #[napi]
    pub async fn begin_replace(&self, index_id: String, options: Option<String>) -> Result<JsOutcome> {
       settle(self.try_begin_replace(index_id, options).await)
+   }
+
+   /// Joins the shared transaction that `begin` names, as one more writer.
+   #[napi]
+   pub async fn join(&self, index_id: String, begin: String) -> Result<JsOutcome> {
+      settle(self.try_join(index_id, begin).await)
    }
 
    #[napi]
@@ -415,5 +448,18 @@ impl Transaction {
    #[napi]
    pub async fn commit(&self) -> Result<JsOutcome> {
       settle(self.try_commit().await)
+   }
+
+   /// Resolves with the begin ID that writers join. The transaction is empty afterwards.
+   #[napi]
+   pub async fn share(&self) -> Result<JsOutcome> {
+      settle(self.try_share().await)
+   }
+
+   /// Resolves with the writer ID of a writer of a shared transaction. The transaction is
+   /// empty afterwards.
+   #[napi]
+   pub async fn finish(&self) -> Result<JsOutcome> {
+      settle(self.try_finish().await)
    }
 }
