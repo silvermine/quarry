@@ -236,7 +236,11 @@ impl BuildHost {
 
       let indexes = self.list_indexes(&event.payload).await.map_err(failure)?;
       let mut records = Vec::new();
+      let mut errors = Vec::new();
 
+      // An index that fails does not stop the others, or one index with a lasting fault
+      // would keep every index after it from building in each sweep. The invocation still
+      // fails at the end, so the event is retried and the failure is reported.
       for index in indexes {
          match engine.build(&index).await {
             Ok(built) => records.extend(built.iter().map(|record| serde_json::to_value(record).unwrap_or_default())),
@@ -244,13 +248,18 @@ impl BuildHost {
                println!("{}", Value::Array(records));
                return Err(diagnostic(YIELD_ERROR, err));
             }
-            Err(err) => return Err(failure(format!("build of {index} failed: {err}"))),
+            Err(err) => errors.push(format!("build of {index} failed: {err}")),
          }
       }
 
       let records = Value::Array(records);
 
       println!("{records}");
+
+      if !errors.is_empty() {
+         return Err(failure(errors.join("; ")));
+      }
+
       Ok(records)
    }
 }
