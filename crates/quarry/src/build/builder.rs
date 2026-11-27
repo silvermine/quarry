@@ -172,6 +172,9 @@ pub enum JobResult {
    /// The transaction cannot apply: a part, a line, or a survivor fails, or its tasks
    /// failed `mergeFailureLimit` times.
    Rejected(Rejection),
+
+   /// A different builder committed epoch N + 1, so this job can never commit.
+   Stale,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -612,6 +615,9 @@ enum Built {
 
    /// A merge task has failed `mergeFailureLimit` times, so merges are suspended.
    MergeRejected,
+
+   /// A different builder committed epoch N + 1 while the job ran.
+   Stale,
 }
 
 /// Content ready to commit, whatever kind of epoch built it.
@@ -998,6 +1004,7 @@ impl Builder {
 
             // Merges are now suspended, so the next pass builds a delta if one is due.
             Built::MergeRejected => return Ok(Step::Again),
+            Built::Stale => return Ok(Step::Record(get_stale_record(index_id, epoch))),
          }
       }
 
@@ -1035,6 +1042,7 @@ impl Builder {
 
                return Ok(Step::Record(Box::new(failed.with_outcome(BuildOutcome::Failed, "a single-pass job left tasks unfinished"))));
             }
+            Built::Stale => return Ok(Step::Record(get_stale_record(index_id, epoch))),
          },
       };
 
@@ -1118,6 +1126,7 @@ impl Builder {
                JobResult::Built(base) => *base,
                JobResult::InProgress { phases_ms } => return Ok(Built::InProgress(phases_ms)),
                JobResult::Rejected(_) => return Ok(Built::MergeRejected),
+               JobResult::Stale => return Ok(Built::Stale),
             };
             let mut content = self.assemble_base(snapshot, base, EpochKind::Merge, None, Vec::new(), ChangeCounts::default());
 
@@ -1196,6 +1205,7 @@ impl Builder {
             let base = match result {
                JobResult::Built(base) => *base,
                JobResult::InProgress { phases_ms } => return Ok(Built::InProgress(phases_ms)),
+               JobResult::Stale => return Ok(Built::Stale),
                JobResult::Rejected(rejection) => {
                   rejections.push(rejection);
 
@@ -1578,6 +1588,14 @@ impl Builder {
 
       Ok(record)
    }
+}
+
+/// The record of a job that stopped because a different builder committed its epoch.
+fn get_stale_record(index_id: &str, epoch: u64) -> Box<BuildRecord> {
+   let mut lost = BuildRecord::new(index_id, epoch, BuildOutcome::CommitLost);
+
+   lost.conflicts.commits_lost = 1;
+   Box::new(lost.with_outcome(BuildOutcome::CommitLost, "another builder committed this epoch while the job ran"))
 }
 
 fn add_counts(changes: &mut ChangeCounts, counts: &DeltaCounts) {
@@ -2292,6 +2310,85 @@ mod tests {
          builder_id: Some(id.to_string()),
          ..BuilderOptions::new(harness.durable.clone(), harness.serving.clone())
       })
+   }
+
+   /// A host on which a different builder rolls the index back to epoch 1, so it commits
+   /// a new epoch, after the coordinator gives out its first stage and before it runs.
+   struct RollingBackHost {
+      rollback: Arc<Builder>,
+      inner: FanOutHost,
+      is_done: std::sync::atomic::AtomicBool,
+   }
+
+   #[async_trait]
+   impl BuilderHost for RollingBackHost {
+      fn can_merge(&self) -> bool {
+         true
+      }
+
+      fn can_merge_in_process(&self) -> bool {
+         false
+      }
+
+      async fn run_rebuild_tasks(&self, tasks: &[RebuildTask]) -> Option<Result<()>> {
+         let rollback = self.rollback.clone();
+
+         if !self.is_done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let rolled = tokio::task::spawn_blocking(move || {
+               let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+               runtime.block_on(rollback.rollback("news", 1))
+            });
+
+            assert_eq!(rolled.await.unwrap().unwrap().outcome, BuildOutcome::Committed);
+         }
+
+         self.inner.run_rebuild_tasks(tasks).await
+      }
+   }
+
+   #[tokio::test]
+   async fn a_job_whose_epoch_another_builder_committed_stops_as_a_lost_commit() {
+      let harness = Harness::new();
+      let schema = parse_index_schema(schema_json()).unwrap();
+      let mut replace = harness.producer.begin_replace("news", Some(schema), None).await.unwrap();
+
+      replace.upsert(&document("a", "c-1"), None).unwrap();
+      replace.set_settings(&[("maxOpsPerEpoch".to_string(), 1000.0)].into_iter().collect()).unwrap();
+      replace.commit().await.unwrap();
+      harness.build("build-a").await;
+      harness.clock.advance(1_000);
+      harness.write(&[("b", "c-1")], &[]).await;
+      harness.build("build-a").await;
+      harness.clock.advance(1_000);
+
+      let large = write_documents(&harness, "d", 1001).await;
+      let worker = Arc::new(harness.builder("build-c-task", Arc::new(UnlimitedHost)));
+      let host = RollingBackHost {
+         rollback: Arc::new(harness.builder("build-r", Arc::new(UnlimitedHost))),
+         inner: FanOutHost { worker, markers: Markers::default() },
+         is_done: Default::default(),
+      };
+      let coordinator = Builder::new(BuilderOptions {
+         clock: Some(harness.clock.clone()),
+         host: Some(Arc::new(host)),
+         rebuild_mode: Some(RebuildMode::Parallel),
+         builder_id: Some("build-c".to_string()),
+         ..BuilderOptions::new(harness.durable.clone(), harness.serving.clone())
+      });
+
+      // The job on epoch N stops when it finds epoch N + 1, and its tasks do not fail.
+      let parent = harness.newest().await.epoch;
+      let records = coordinator.build("news").await.unwrap();
+
+      assert_eq!(outcomes(&records), vec![(BuildOutcome::CommitLost, None)]);
+      assert_eq!(records[0].epoch, parent + 1);
+      assert_eq!(harness.newest().await.epoch, parent + 1);
+      assert_eq!(harness.status(&large).await, Status::Pending);
+
+      // The next builder replays what the rollback undid and starts a new job.
+      harness.build("build-a").await;
+      assert!(matches!(harness.status(&large).await, Status::Applied { epoch } if epoch > parent + 1));
    }
 
    #[test]

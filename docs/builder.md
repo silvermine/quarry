@@ -1100,6 +1100,15 @@ of every slice is stored at one salt, the coordinator claims epoch N + 1 and com
 The commit adopts the segments of the slices as they are. The folder stays until garbage
 collection deletes it.
 
+A job is **stale** when a different builder commits epoch N + 1 while the job runs. For
+example, a different coordinator of the same job commits it, or a delta that started
+before the folder of the job existed commits. A stale job can never commit. Before each
+stage, the coordinator does a `head` of the log entry of epoch N + 1. When the entry
+exists, the coordinator stops the job and returns the build record outcome `commitLost`. A
+runner that gets a task of a stale job finds that the newest epoch is later than the epoch
+of the task. The runner does not run the task, and it does not fail. The next invocation
+starts a new job on the newest epoch.
+
 #### Options
 
 `rebuild_mode`, `rebuild_budget_millis`, and `max_segment_units` are builder options. The

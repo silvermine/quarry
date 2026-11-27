@@ -35,6 +35,7 @@ use crate::build::segment_writer::{is_term_key_collision, write_segment, PairWor
 use crate::build::settings::IndexSettings;
 use crate::errors::{QuarryError, Result};
 use crate::ids::ksuid::{generate_ksuid, SystemRandom};
+use crate::manifest::manifest::get_log_key;
 use crate::manifest::segment_entry::{get_segment_entry_json, SegmentEntry, SegmentKind};
 use crate::producer::format::{CommitKind, ParsedOperation};
 use crate::schema::index_schema::{get_schema_hash, list_pair_variants, FieldDefinition, IndexSchema, Unit};
@@ -407,6 +408,9 @@ enum Progress {
 
    /// Tasks are left, and a different runner holds each of them.
    Held,
+
+   /// A different builder committed epoch N + 1, so the job can never commit.
+   Stale,
    Ready,
    Rejected(Rejection),
 }
@@ -796,6 +800,13 @@ impl<'a> RebuildJob<'a> {
 
    /// Run one task and store its output.
    async fn run_task(&self, task: &RebuildTask) -> Result<()> {
+      // The job was opened on the newest epoch, which a different builder committed
+      // after the task was given out. The task's job can never commit, and its
+      // coordinator stops it, so the task has nothing to do.
+      if task.commit == self.name && task.parent_epoch < self.get_parent_epoch() {
+         return Ok(());
+      }
+
       if task.parent_epoch != self.get_parent_epoch() || task.commit != self.name {
          return Err(QuarryError::Other(format!("task {} is for another job than this epoch's", task.get_name())));
       }
@@ -1501,13 +1512,20 @@ impl<'a> RebuildJob<'a> {
    }
 
    /// Run tasks until every one is done, the job is rejected, a different runner holds
-   /// every task left, or, in serial mode, the budget has passed. Every invocation that
-   /// finds a task free finishes at least one task, so a job always advances.
+   /// every task left, a different builder commits epoch N + 1, or, in serial mode, the
+   /// budget has passed. Every invocation that finds a task free finishes at least one
+   /// task, so a job always advances.
    async fn advance(&self, mode: RebuildMode, phases: &mut IndexMap<String, f64>) -> Result<Option<Progress>> {
       let started = self.ctx.clock.now();
       let mut ran = 0usize;
 
       loop {
+         // Without this check, the runners of a stale job's tasks do nothing, and the
+         // coordinator gives out the same tasks again and again.
+         if self.is_stale().await? {
+            return Ok(Some(Progress::Stale));
+         }
+
          let tasks = match self.list_pending_tasks().await? {
             Progress::Tasks(tasks) => tasks,
             done => return Ok(Some(done)),
@@ -1544,6 +1562,13 @@ impl<'a> RebuildJob<'a> {
       }
    }
 
+   /// Whether epoch N + 1 is committed, so the job, which builds it, can never commit.
+   async fn is_stale(&self) -> Result<bool> {
+      let key = format!("{}{}", get_index_prefix(self.ctx.index_id), get_log_key(self.get_parent_epoch() + 1));
+
+      Ok(self.ctx.durable.head(&key).await?.is_some())
+   }
+
    async fn is_collision(&self, task: &RebuildTask) -> Result<bool> {
       let output = self.outputs.read::<WriteOutput>(&self.get_key(RebuildStage::Write, task.index, task.salt)).await?;
 
@@ -1572,6 +1597,7 @@ async fn run_job(ctx: &JobContext<'_>, transaction: Option<&PendingTransaction>,
 
    match job.advance(mode, &mut phases).await? {
       None | Some(Progress::Tasks(_) | Progress::Held) => Ok(JobResult::InProgress { phases_ms: phases }),
+      Some(Progress::Stale) => Ok(JobResult::Stale),
       Some(Progress::Rejected(rejection)) => Ok(JobResult::Rejected(rejection)),
       Some(Progress::Ready) => {
          let started = ctx.clock.now();
@@ -1871,6 +1897,7 @@ mod tests {
             match run_merge(&context, mode).await.unwrap() {
                JobResult::Built(base) => return (*base, invocation),
                JobResult::InProgress { .. } => {}
+               JobResult::Stale => panic!("the merge went stale"),
                JobResult::Rejected(rejection) => panic!("the merge was rejected: {rejection:?}"),
             }
          }
