@@ -23,7 +23,7 @@
       "node": ">=24"
    },
    "devDependencies": {
-      "@silvermine/standardization": "2.2.3",
+      "@silvermine/standardization": "3.0.1",
       "check-node-version": "4.2.1"
    }
 }
