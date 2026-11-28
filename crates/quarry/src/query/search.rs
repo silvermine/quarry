@@ -943,8 +943,9 @@ async fn find_unknown_word<'a>(
 
    let terms = plan_typed_terms(segments, &view.schema, request, &request.fields, &unknown_word.variant, tokens).await?;
 
-   // Nested forms share their units, so a word's count is its most common form's.
-   let is_unknown = tokens.iter().any(|position| {
+   // Nested forms share their units, so a word's count is its most common form's. An empty
+   // position is no word, so it is never an unknown one.
+   let is_unknown = tokens.iter().filter(|position| !position.is_empty()).any(|position| {
       let units = position
          .tokens()
          .iter()

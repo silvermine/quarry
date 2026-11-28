@@ -32,7 +32,7 @@ use crate::formats::lexical::postings::{encode_posting_list, Posting, POSTINGS_P
 use crate::formats::lexical::term_key::{get_keyword_variant, get_term_key};
 use crate::formats::permissions::{build_string_table, encode_permission_index, encode_string_table, AccessEntry, AttributeSpec, Audience};
 use crate::formats::segment_meta::{encode_segment_meta, is_meta_section};
-use crate::formats::token_position::{list_distinct_words, TokenPosition};
+use crate::formats::token_position::{get_field_length, list_distinct_words, TokenPosition};
 use crate::formats::vectors::{
    build_partitions, encode_partition_directory, encode_rescore_matrix, encode_row_map, encode_signature_matrix, get_signature,
    quantize_int8, PartitioningOptions, RowOwner, NO_CHILD,
@@ -694,7 +694,7 @@ fn collect_terms(
          for token in positions.iter().flat_map(TokenPosition::tokens) {
             collector.count(plan.variant, plan.is_child, token, true, plan.has_positions)?;
          }
-         lengths[ordinal as usize] = positions.len() as u32;
+         lengths[ordinal as usize] = get_field_length(positions) as u32;
          Ok(())
       })?;
 

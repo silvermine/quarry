@@ -16,7 +16,7 @@ use serde_json::{Map, Number, Value};
 use crate::build::segment_writer::{SegmentChild, SegmentDocument, Tokens};
 use crate::errors::QuarryError;
 use crate::formats::permissions::{AccessEntry, Audience, AudienceAttribute};
-use crate::formats::token_position::{TokenList, MAX_ALTERNATIVES};
+use crate::formats::token_position::{has_no_tokens, TokenList, MAX_ALTERNATIVES};
 use crate::ids::ksuid::is_ksuid;
 use crate::schema::index_schema::{AttributeKind, FieldDefinition, IndexSchema, PermissionField, Unit, Variant};
 use crate::synonyms::compile::is_synonym_set_hash;
@@ -869,12 +869,17 @@ fn parse_tokens(value: &Value, variants: &IndexMap<String, Variant>, place: &str
          return fail(format!("{place}.{variant} is a pair variant, which the builder derives; send its source variant instead"), line);
       }
 
-      let Ok(positions) = TokenList::deserialize(tokens) else {
+      let Ok(mut positions) = TokenList::deserialize(tokens) else {
          return fail(
-            format!("{place}.{variant} must be an array of tokens, each a string or at most {MAX_ALTERNATIVES} alternatives"),
+            format!("{place}.{variant} must be an array of tokens, each a string, at most {MAX_ALTERNATIVES} alternatives, or null"),
             line,
          );
       };
+
+      // A list of only empty positions holds no token, the same as an empty list.
+      if has_no_tokens(&positions) {
+         positions.clear();
+      }
 
       result.insert(variant.clone(), positions);
    }
@@ -1545,6 +1550,16 @@ mod tests {
       assert_eq!(document.fields["published"], FieldValue::Date("2026-04-01".to_string()));
       assert_eq!(document.children[0].vectors["passage"], vec![0.5; 32]);
       assert_eq!(encode_upsert(&document, 5).to_string(), upsert().to_string());
+   }
+
+   #[test]
+   fn names_null_in_the_reason_for_a_bad_token_list() {
+      let reason = reason_of(with("fields", serde_json::json!({ "title": { "exact": [ "storm", [] ] } })));
+
+      assert_eq!(
+         reason,
+         format!("title.exact must be an array of tokens, each a string, at most {MAX_ALTERNATIVES} alternatives, or null")
+      );
    }
 
    #[test]

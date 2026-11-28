@@ -94,9 +94,11 @@ Impact-ordered scoring with block maxima is the established approach in high-per
 lexical search. Quarry uses it where every skipped block is also a skipped network
 request. The skipping rules are in [ranking](../ranking.md#lexical-retrieval).
 
-**Positions** record where each token occurs in a field value (word 0, 1, 2, and so on).
-They have one purpose: to find phrases. "Solar panel efficiency" as a phrase means that
-those three tokens occur adjacent to each other, in order. Only positions can prove that.
+**Positions** record where each token occurs in a field value: position 0, 1, 2, and so
+on, as the producer sent them, with any
+[empty positions](../producers.md#empty-positions). They have one purpose: to find
+phrases. "Solar panel efficiency" as a phrase means that those three tokens occur adjacent
+to each other, in order. Only positions can prove that.
 
 Positions are large. Thus they are in separate files, and a query reads them only when it
 needs them, which is only for a short list of candidates. After fusion makes a ranked
@@ -113,7 +115,7 @@ is an ordinary posting space, and the builder derives its tokens. The builder ma
 order-independent token for each adjacent pair of distinct source tokens that includes one
 of the common words of the segment. Where a source position holds alternatives, every
 combination across the two positions makes a pair, and alternatives at one position never
-pair with each other.
+pair with each other. An empty position pairs with nothing, so no pair forms across it.
 
 The terms of a pair variant use the same dictionary and posting formats. Their impacts are
 calculated as for any other variant, and they have no positions. The key input of a pair
@@ -333,10 +335,11 @@ The terms are:
      in the field variant.
    * tf(*t*, *d*) is the number of positions that hold *t* in the field variant of unit
      *d*.
-   * len(*d*) is the position count of unit *d* in the field variant, so alternatives at
-     one position count one time ([Producers](../producers.md#token-positions)). avgLen is
-     the total positions of the variant divided by the number of units in which the
-     variant is non-empty. A variant with no non-empty units uses avgLen = 1.
+   * len(*d*) is the count of positions that hold a token in unit *d* in the field
+     variant. Alternatives at one position count one time, and
+     [empty positions](../producers.md#empty-positions) do not count. avgLen is the total
+     of len(*d*) for the variant divided by the number of units in which the variant holds
+     a token. A variant with no such units uses avgLen = 1.
    * *k₁* and *b* are the schema's `bm25` constants.
 
 **Per-segment scale.** Every segment calculates its own `impactScale` from its own

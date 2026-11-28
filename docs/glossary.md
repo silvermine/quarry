@@ -100,6 +100,7 @@ segment. The entry for "term" gives the two meanings.
 | Eligible | Not tombstoned, passes every filter, and visible under the permission predicate. Eligibility is checked one time for each document, before collection | [Ranking](ranking.md) |
 | Embedded Metric Format (EMF) | A CloudWatch log-line format that holds both the metrics and the full record. **Planned, not built:** the remote metrics sink that writes each record as one such line | [Observability](observability.md#sinks) |
 | Embedding | A numeric vector, made by a model, that represents the meaning of a text. It is computed outside Quarry | [Vectors](formats/vectors.md) |
+| Empty position | A token position that holds no token, sent as `null`. It adds distance between words, but it is not a word and does not add to the field length | [Producers](producers.md#empty-positions) |
 | Engine posting space | A field variant that the engine writes itself, `{field}.kw` (indexed keywords). Its postings store impact 1, have no part in `impactScale`, and are never scored. [Keyword matching](ranking.md#keyword-matching) reads them. **Planned, not built:** a query that reads them as filters | [Lexical](formats/lexical.md#impacts) |
 | Entry field | A keyword field that the permission field of the schema names in `entryFields`. Only access entries hold it | [Permissions](formats/permissions.md#access-entries) |
 | Epoch | One complete, immutable, numbered version of an index. The manifest of epoch *N* is commit-log entry *N* | [Builder](builder.md) |

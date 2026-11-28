@@ -1,5 +1,5 @@
-//! End-to-end checks of several alternative tokens at one position: documents and requests
-//! with alternatives, on a small index built in memory.
+//! End-to-end checks of token positions: documents and requests with several alternative
+//! tokens at one position, or with empty positions, on a small index built in memory.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -406,4 +406,216 @@ async fn highlights_list_where_each_query_word_occurs() {
    let response = engine.search(serde_json::from_value(without).unwrap()).await.unwrap();
 
    assert!(response.hits[0].highlights.is_none());
+}
+
+async fn get_highlights(engine: &Engine, tokens: Value) -> Value {
+   let request = json!({ "index": "test", "tokens": { "forms": tokens }, "highlight": {} });
+   let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+
+   serde_json::to_value(&response.hits[0].highlights).unwrap()
+}
+
+#[tokio::test]
+async fn empty_positions_do_not_change_a_score_from_postings() {
+   let gapped = build_engine(vec![make_document("a", json!([null, "run", null, null, "fast", null]))]).await;
+   let plain = build_engine(vec![make_document("a", json!(["run", "fast"]))]).await;
+   let request = || words_only(json!(["run", "fast"]));
+
+   assert_eq!(list_lexical(&gapped, request()).await, list_lexical(&plain, request()).await);
+   assert_eq!(list_lexical(&gapped, words_only(json!(["run", null, "fast"]))).await, list_lexical(&plain, request()).await);
+}
+
+#[tokio::test]
+async fn an_empty_position_keeps_two_words_apart_for_phrases() {
+   // More filler keeps the two words below the pair variant's common share.
+   let mut documents = vec![
+      make_document("together", json!(["run", "fast"])),
+      make_document("gap", json!(["run", null, "fast"])),
+      make_document("far", json!(["run", null, null, null, null, "fast"])),
+   ];
+
+   documents.extend((0..6).map(|index| make_document(&format!("extra{index}"), json!([format!("extra{index}")]))));
+
+   let engine = build_engine(documents).await;
+   let flat = json!(["run", "fast"]);
+
+   assert!(get_phrase_gain(&engine, flat.clone(), "adjacent", "together").await > 0.9);
+   assert_eq!(get_phrase_gain(&engine, flat.clone(), "adjacent", "gap").await, 0.0);
+
+   let together = get_phrase_gain(&engine, flat.clone(), "proximity", "together").await;
+   let gap = get_phrase_gain(&engine, flat.clone(), "proximity", "gap").await;
+   let far = get_phrase_gain(&engine, flat.clone(), "proximity", "far").await;
+
+   // Each empty position between the words costs one, and four reach the default maxGap.
+   assert!(gap > 0.0 && gap < together, "{gap} {together}");
+   assert_eq!(far, 0.0);
+}
+
+#[tokio::test]
+async fn query_words_on_two_sides_of_an_empty_position_are_not_adjacent() {
+   let engine = build_engine(vec![make_document("together", json!(["run", "fast"]))]).await;
+   let adjacent = get_phrase_gain(&engine, json!(["run", null, "fast"]), "adjacent", "together").await;
+   let proximity = get_phrase_gain(&engine, json!(["run", null, "fast"]), "proximity", "together").await;
+   let flat = get_phrase_gain(&engine, json!(["run", "fast"]), "proximity", "together").await;
+
+   assert_eq!(adjacent, 0.0);
+   assert!(proximity > 0.0 && proximity < flat, "{proximity} {flat}");
+}
+
+#[tokio::test]
+async fn pair_terms_do_not_form_across_an_empty_position() {
+   let engine = build_engine(vec![
+      make_document("a", json!(["the", "run"])),
+      make_document("b", json!(["the", null, "run"])),
+      make_document("c", json!(["the", "walk"])),
+      make_document("d", json!(["the", "swim"])),
+   ])
+   .await;
+   let request = json!({
+      "tokens": { "forms": [ "the", "run" ] },
+      "phrase": { "enabled": false },
+      "boosts": { "title.forms": 1e-9 },
+   });
+   let scores = list_lexical(&engine, request).await;
+
+   assert!(scores["a"] > 0.1, "{}", scores["a"]);
+   assert!(scores["b"] < 1e-6, "{}", scores["b"]);
+}
+
+#[tokio::test]
+async fn an_empty_position_is_no_word_to_exact_matching() {
+   let engine = build_engine(vec![
+      make_document("gap", json!(["run", "x", "x", "x", "x", "x", "x", "x", null, "fast"])),
+      make_document("other", json!(["run", "run", "run"])),
+      make_document("f1", json!(["fast"])),
+      make_document("f2", json!(["fast"])),
+   ])
+   .await;
+
+   for tokens in [json!(["run", "fast"]), json!(["run", null, "fast"]), json!([null, "run", "fast", null])] {
+      let loose = search(&engine, words_only(tokens.clone())).await;
+      let exact = search(&engine, json!({ "tokens": { "forms": tokens.clone() }, "match": "exact" })).await;
+
+      // The loose order puts the other document first, so only the exact tier lifts gap.
+      assert_eq!(loose[0].0, "other", "{tokens} {loose:?}");
+      assert_eq!(exact[0].0, "gap", "{tokens}");
+   }
+}
+
+#[tokio::test]
+async fn an_empty_position_is_no_word_to_field_matching() {
+   let engine = build_engine(vec![make_document("title", json!(["run", null, "fast", null]))]).await;
+   let request = |tokens: Value| {
+      json!({
+         "tokens": { "forms": tokens },
+         "phrase": { "enabled": false },
+         "fieldMatch": [ { "field": "title", "variant": "forms", "weight": 1.0, "minSimilarity": 1.0 } ],
+      })
+   };
+
+   for tokens in [json!(["run", "fast"]), json!(["run", null, "fast"])] {
+      let with = list_scores(&engine, request(tokens.clone())).await;
+      let without = list_scores(&engine, words_only(tokens.clone())).await;
+
+      assert!(with["title"] - without["title"] > 0.9, "{tokens}");
+   }
+}
+
+#[tokio::test]
+async fn highlights_report_positions_as_sent_with_their_gaps() {
+   let engine = build_engine(vec![make_document("a", json!([null, "run", null, "fast", null]))]).await;
+
+   assert_eq!(
+      get_highlights(&engine, json!(["run", null, "fast"])).await,
+      json!([ { "field": "title", "variant": "forms", "positions": [1, 3] } ])
+   );
+}
+
+#[tokio::test]
+async fn word_rules_ignore_empty_positions() {
+   let engine =
+      build_engine(vec![make_document("run", json!(["run", null, "fast"])), make_document("walk", json!(["walk", "fast"]))]).await;
+   let request = |rules: Value| {
+      let mut request = json!({ "tokens": { "forms": [ "fast" ] } });
+
+      request.as_object_mut().unwrap().extend(rules.as_object().unwrap().clone());
+      request
+   };
+
+   let required = list_sorted_ids(&engine, request(json!({ "required": { "forms": [ null, "run", null ] } }))).await;
+   let excluded = list_sorted_ids(&engine, request(json!({ "excluded": { "forms": [ "run", null ] } }))).await;
+   let any = list_sorted_ids(&engine, request(json!({ "requiredAny": [ { "forms": [ null, "run" ] } ] }))).await;
+   let minimum = list_sorted_ids(
+      &engine,
+      json!({ "tokens": { "forms": [ "run", null, "fast", null ] }, "minimumShouldMatch": { "variant": "forms", "value": 2 } }),
+   )
+   .await;
+
+   assert_eq!(required, vec!["run"]);
+   assert_eq!(excluded, vec!["walk"]);
+   assert_eq!(any, vec!["run"]);
+   assert_eq!(minimum, vec!["run"]);
+}
+
+#[tokio::test]
+async fn a_list_of_only_empty_positions_is_an_empty_list() {
+   let engine = build_engine(vec![make_document("empty", json!([null, null])), make_document("a", json!(["run"]))]).await;
+   let index = json!("test");
+   let parse = |request: Value| -> SearchRequest {
+      let mut request = request;
+
+      request["index"] = index.clone();
+      serde_json::from_value(request).unwrap()
+   };
+
+   assert!(list_sorted_ids(&engine, words_only(json!(["run"]))).await == vec!["a"]);
+   assert!(engine.search(parse(json!({ "tokens": { "forms": [ null ] }, "match": "exact" }))).await.is_err());
+   assert!(engine.search(parse(json!({ "tokens": { "forms": [ "run" ] }, "requiredAny": [ { "forms": [ null ] } ] }))).await.is_err());
+   assert!(engine.search(parse(json!({ "tokens": { "forms": [ null, null ] } }))).await.unwrap().hits.is_empty());
+}
+
+#[tokio::test]
+async fn an_empty_position_is_null_and_never_an_empty_array() {
+   let durable: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+   let producer = Producer::new(durable);
+   let schema = parse_index_schema(get_schema()).unwrap();
+   let mut transaction = producer.begin_replace("test", Some(schema), Some(1)).await.unwrap();
+
+   assert!(transaction.upsert_value(&make_document("a", json!([null, "x", null])), Some(1)).is_ok());
+   assert!(transaction.upsert_value(&make_document("b", json!([null])), Some(1)).is_ok());
+   assert!(transaction.upsert_value(&make_document("c", json!(["x", []])), Some(1)).is_err());
+   assert!(transaction.upsert_value(&make_document("d", json!([["x", null]])), Some(1)).is_err());
+   assert!(serde_json::from_value::<SearchRequest>(json!({ "index": "test", "tokens": { "forms": [ "x", null ] } })).is_ok());
+   assert!(serde_json::from_value::<SearchRequest>(json!({ "index": "test", "tokens": { "forms": [ [ "x", null ] ] } })).is_err());
+}
+
+#[tokio::test]
+async fn merging_keeps_empty_positions() {
+   let durable: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+   let serving: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+   let producer = Producer::new(durable.clone());
+   let schema = parse_index_schema(get_schema()).unwrap();
+   let mut first = producer.begin_replace("test", Some(schema.clone()), Some(1)).await.unwrap();
+
+   first.upsert_value(&make_document("a", json!([null, "run", null, "fast"])), Some(1)).unwrap();
+   for document in &list_filler() {
+      first.upsert_value(document, Some(1)).unwrap();
+   }
+   first.commit().await.unwrap();
+
+   let engine = Engine::new(EngineOptions::new(durable, serving));
+
+   engine.build("test").await.unwrap();
+
+   // A replace with the same schema rebuilds every document from its stored source.
+   let mut second = producer.begin("test").await.unwrap();
+
+   second.upsert_value(&make_document("b", json!(["ran", "far"])), Some(2)).unwrap();
+   second.commit().await.unwrap();
+   engine.build("test").await.unwrap();
+
+   assert_eq!(
+      get_highlights(&engine, json!(["run", "fast"])).await,
+      json!([ { "field": "title", "variant": "forms", "positions": [1, 3] } ])
+   );
 }

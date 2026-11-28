@@ -593,7 +593,7 @@ into a vector.
 | --- | --- | --- |
 | `index` | The index identifier, `[a-z0-9-]{1,64}` | Required |
 | `epoch` | An epoch number to pin, or `null` for the newest epoch | `null` |
-| `tokens` | Query tokens keyed by variant name. Each variant's tokens apply to every searched field that declares that variant, in order (order matters for phrases). An entry is one token, or an array of alternatives for one word, as in [documents](producers.md#token-positions) ([Ranking](ranking.md#words-with-alternatives)). A pair variant takes no tokens of its own: its pair tokens come from its source variant's ([Ranking](ranking.md#pair-terms)) | No lexical retrieval |
+| `tokens` | Query tokens keyed by variant name. Each variant's tokens apply to every searched field that declares that variant, in order (order matters for phrases). An entry is one token, an array of alternatives for one word, or `null` for an [empty position](producers.md#empty-positions), as in [documents](producers.md#token-positions) ([Ranking](ranking.md#words-with-alternatives)). A pair variant takes no tokens of its own: its pair tokens come from its source variant's ([Ranking](ranking.md#pair-terms)) | No lexical retrieval |
 | `fields` | The text fields to search | Every `text` field in the schema |
 | `boosts` | Weights keyed by field variant (`{field}.{variant}`); a boost replaces that variant's schema weight for this query | The schema's weights |
 | `vector` | `field`, a vector field in the schema, and `f32`, base64 of exactly that field's `dims` little-endian float32 values | No vector retrieval |
@@ -677,6 +677,12 @@ The engine never clamps or ignores an out-of-range value.
      count in the `adjacent` phrase check, which uses the token sequence as given. Pair
      terms and the `proximity` phrase check use distinct words: entries that hold the same
      alternatives, in any order, are one word.
+   * **Empty positions.** Every list of tokens takes `null` entries: `tokens`, `required`,
+     `excluded`, and each entry of `requiredAny`. An empty position is no word, so the
+     plan, word rules, exact matching, and field matching skip it. In `tokens`, it still
+     takes its place, so two words on its two sides are not adjacent for the phrase checks
+     ([Ranking](ranking.md#empty-positions)). A list of only `null` entries is the same as
+     an empty list. Thus an entry of `requiredAny` with only `null` entries names no word.
    * **Filters.** A `keyword` field takes one of `anyOf`, `noneOf`, and `startsWith`, each
      an array of strings. With `anyOf`, a document passes when any of its values is in the
      array. With `noneOf`, a document passes when none of its values is in the array, so a
@@ -694,7 +700,7 @@ The engine never clamps or ignores an out-of-range value.
 
      | What | Limit |
      | --- | --- |
-     | Positions in each variant of `tokens`, `required`, `excluded`, and each entry of `requiredAny` | 1,000 |
+     | Positions in each variant of `tokens`, `required`, `excluded`, and each entry of `requiredAny`, empty positions included | 1,000 |
      | Entries of `requiredAny`, each of which names at least one word | 100 |
      | `filters` | 100 |
      | Values of one filter | 10,000 |
@@ -880,8 +886,10 @@ contains `highlights`, one entry per field variant that holds a query word:
 ```
 
    * **Positions** are the indexes of the producer's token positions for the value of that
-     field, ascending, each listed once. The producer analyzed the text. Thus the caller
-     maps each position back to the span of text that it came from, and marks that span.
+     field, ascending, each listed once. They count
+     [empty positions](producers.md#empty-positions) as the producer sent them. The
+     producer analyzed the text. Thus the caller maps each position back to the span of
+     text that it came from, and marks that span.
    * **Words** are the tokens of the request for the variant, with any one-word synonym
      that expanded them ([Synonyms](synonyms.md)). A position that holds any alternative
      of a word counts.

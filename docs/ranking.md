@@ -283,6 +283,16 @@ score(d)        the sum of its terms' contributions, with each word's alternativ
    * **Pair terms from two words** with alternatives are alternatives of each other in the
      same way.
 
+### Empty positions
+
+A position in a document or a request can be an
+[empty position](producers.md#empty-positions), which holds no token. It is not a word, so
+it adds no term to the plan. The field length that BM25 normalizes by counts only the
+positions that hold a token ([Impacts](formats/lexical.md#impacts)). Thus a producer can
+add empty positions to its documents, and the scores of the variants that it sends stay
+the same. Only the rules that measure distance count empty positions: the derived
+[pair terms](#pair-terms) and [phrase rescore](#phrase-rescore).
+
 ### Pair terms
 
 BM25 weighs a word by its rarity. Thus a phrase made only of common words, such as a
@@ -306,11 +316,13 @@ pair(a, b)     the token that sorts first by UTF-16 code units, then U+0000, the
                   so pair(a, b) = pair(b, a)
 indexed        in each value or child, for each adjacent pair of source positions, for each
                   combination (tᵢ, tᵢ₊₁) of their alternatives with tᵢ ≠ tᵢ₊₁ and at least one
-                  of them common: pair(tᵢ, tᵢ₊₁), once per position pair, and all at one position
+                  of them common: pair(tᵢ, tᵢ₊₁), once per position pair, and all at one position;
+                  an empty position has no alternatives, so no pair forms across it
 queried        for each segment g, with g's own common words: the distinct query words of the
-                  source variant, u₀ … uₙ₋₁ in order of first occurrence; for each i < j, in that
-                  order, for each combination of their alternatives that has two distinct
-                  tokens with at least one common: pair(uᵢ, uⱼ), once
+                  source variant, u₀ … uₙ₋₁ in order of first occurrence, with no empty
+                  positions; for each i < j, in that order, for each combination of their
+                  alternatives that has two distinct tokens with at least one common:
+                  pair(uᵢ, uⱼ), once
                when n > 8, only the pairs with j − i ≤ 3
 ```
 
@@ -328,7 +340,10 @@ queried        for each segment g, with g's own common words: the distinct query
      phrase matches in whatever order the searcher types the words. Searchers frequently
      remember the word order of a phrase incorrectly, and pair terms still work when they
      do. A long query pairs only tokens that are near each other, so its pair count grows
-     linearly with its length, not with the square of its length.
+     linearly with its length, not with the square of its length. Thus an empty position
+     in a query does not stop its pairs: query pairs never need adjacent words.
+   * **No pair across a gap in a document.** Two words on the two sides of an empty
+     position are not adjacent, so a document makes no pair term from them.
    * **Each segment has its own common words.** Which words are common depends on the
      documents. Thus each base segment, from a rebuild or a merge, derives its list from
      its own documents. A delta uses the list of the epoch's first base segment, so that
@@ -752,7 +767,7 @@ for a field that the caller names:
 similarity      s = 2 × shared / (query words + field words)
                 counting distinct words of the entry's variant, in any order; a query word is
                 shared when the field holds any of its alternatives, and shared is at most
-                the smaller count
+                the smaller count; an empty position is no word on either side
 bonus           when s >= minSimilarity:
                    fused(d) += weight × (s − minSimilarity) / (1 − minSimilarity)
                 when minSimilarity is 1 and s is 1:
@@ -845,13 +860,13 @@ spelling (typically lowercased surface forms). A pair variant is exact when its 
 variant is exact.
 
 A document is an **exact match** when every word of every exact variant for which the
-request sends tokens is present in that variant of at least one searched field. The word
-can be in the document itself or in any of its children. A word with alternatives is
-present when any of them is present. Each word is tested independently: one word can be in
-one field and another word in a different field, or in a different child, and the document
-still matches. The test uses only the tokens that the request sent, so the derived tokens
-of a pair variant never count toward it. Exact matching is a test of presence, so it never
-changes a score.
+request sends tokens is present in that variant of at least one searched field. An empty
+position is no word, so it needs no match. The word can be in the document itself or in
+any of its children. A word with alternatives is present when any of them is present. Each
+word is tested independently: one word can be in one field and another word in a
+different field, or in a different child, and the document still matches. The test uses
+only the tokens that the request sent, so the derived tokens of a pair variant never count
+toward it. Exact matching is a test of presence, so it never changes a score.
 
 ### Rules
 
@@ -938,8 +953,9 @@ phrase          for each d in the top `window` by fused score (only these can ga
    * Positions are 0-based [token position](producers.md#token-positions) indexes in one
      field value, or in one child for a child-unit field. A word with alternatives
      occupies every position that holds any of them, in the query and in the document, so
-     alternatives add no distance. Two tokens co-occur only in one value or one child,
-     never across a child boundary.
+     alternatives add no distance. An [empty position](producers.md#empty-positions) is a
+     position, so it adds one position of distance. Two tokens co-occur only in one value
+     or one child, never across a child boundary.
    * **Only the best child counts.** For a child-unit field, both modes look only in the
      best child of the document ([Fusion](#fusion)), which is the child where the query's
      words matched best. For a document with no best child, both modes check every child.
@@ -951,7 +967,8 @@ phrase          for each d in the top `window` by fused score (only these can ga
 
 ```text
 adjacent        pairs = for each positions-enabled variant v with two or more query tokens,
-                   the adjacent pairs (tᵢ, tᵢ₊₁) of tokens[v];  totalPairs = their count
+                   the adjacent pairs (tᵢ, tᵢ₊₁) of tokens[v] where neither is an empty
+                   position;  totalPairs = their count
                 a pair of variant v matches if, in any searched field of d (one of the
                    request's fields) with v positions-enabled, some position p of tᵢ has
                    p + 1 among the positions of tᵢ₊₁ in the same value or child
@@ -962,9 +979,11 @@ adjacent        pairs = for each positions-enabled variant v with two or more qu
 
 ```text
 pairs           for each positions-enabled variant v with two or more distinct query words:
-                   u₀ … uₙ₋₁ = the distinct words of tokens[v], in order of first occurrence;
+                   u₀ … uₙ₋₁ = the distinct words of tokens[v], in order of first occurrence,
+                   with no empty positions;
                    every pair (uᵢ, uⱼ) with i < j, or, when n > 8, only those with j − i ≤ 3
-neighbor        a pair is a query neighbor when uⱼ directly follows uᵢ somewhere in tokens[v]
+neighbor        a pair is a query neighbor when uⱼ directly follows uᵢ somewhere in tokens[v],
+                   with no empty position between them
 cost            in one value or child, with positions P of uᵢ and Q of uⱼ:
                    the least, over p in P and q in Q, of q − p − 1 when q > p, p − q when q < p,
                    or 1 when q = p (an in-order neighbor costs 0, a swapped neighbor or a shared

@@ -1,5 +1,6 @@
-//! Tokens by position: each entry of a token list is one word of the text, holding one token
-//! or several alternatives for that word (docs/producers.md#token-positions).
+//! Tokens by position: each entry of a token list is one position of the text, holding one
+//! token, several alternatives for one word, or no token
+//! (docs/producers.md#token-positions).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -14,12 +15,15 @@ use crate::schema::canonical_json::{write_js_string, JsJson};
 /// reads, so a position this large is a producer's mistake rather than a word's forms.
 pub const MAX_ALTERNATIVES: usize = 64;
 
-/// One position of a token list, as JSON a string or an array of alternatives. Alternatives
-/// are distinct and unordered, and at least two: fewer are always `One`.
+/// One position of a token list, as JSON a string, an array of alternatives, or `null`.
+/// Alternatives are distinct and unordered, and at least two: fewer are always `One`. An
+/// `Empty` position holds no word but still takes its place, so the words on its two sides
+/// are not neighbors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenPosition {
    One(String),
    Many(Box<[String]>),
+   Empty,
 }
 
 /// A value's or child's tokens for one variant, in text order.
@@ -60,12 +64,18 @@ impl TokenPosition {
       }
    }
 
-   /// List this position's alternatives.
+   /// List this position's alternatives: none for an empty position.
    pub fn tokens(&self) -> &[String] {
       match self {
          TokenPosition::One(token) => std::slice::from_ref(token),
          TokenPosition::Many(tokens) => tokens,
+         TokenPosition::Empty => &[],
       }
+   }
+
+   /// Whether this position holds no token.
+   pub fn is_empty(&self) -> bool {
+      matches!(self, TokenPosition::Empty)
    }
 
    /// Get a key that two positions with alternatives share when they hold the same ones, in
@@ -107,6 +117,18 @@ impl PartialEq<&str> for TokenPosition {
    }
 }
 
+/// Whether a token list holds no token: it has no positions, or only empty ones.
+pub fn has_no_tokens(positions: &[TokenPosition]) -> bool {
+   positions.iter().all(TokenPosition::is_empty)
+}
+
+/// Get the length of a token list as BM25 measures it: the positions that hold a token. An
+/// empty position takes a place in the text but is not a word, so a producer that adds
+/// them does not change a unit's length (docs/formats/lexical.md#impacts).
+pub fn get_field_length(positions: &[TokenPosition]) -> usize {
+   positions.iter().filter(|position| !position.is_empty()).count()
+}
+
 /// List every position's alternatives, distinct, in first-seen order.
 pub fn list_distinct_tokens(positions: &[TokenPosition]) -> Vec<&str> {
    let mut seen: HashSet<&str> = HashSet::with_capacity(positions.len());
@@ -115,7 +137,8 @@ pub fn list_distinct_tokens(positions: &[TokenPosition]) -> Vec<&str> {
 }
 
 /// List the distinct words: positions holding the same alternatives are one word, in
-/// first-seen order. A word that shares only some alternatives with another stays its own.
+/// first-seen order. A word that shares only some alternatives with another stays its own,
+/// and an empty position is no word.
 pub fn list_distinct_words(positions: &[TokenPosition]) -> Vec<&TokenPosition> {
    let mut seen_tokens: HashSet<&str> = HashSet::with_capacity(positions.len());
    let mut seen_keys: HashSet<Vec<&str>> = HashSet::new();
@@ -125,6 +148,7 @@ pub fn list_distinct_words(positions: &[TokenPosition]) -> Vec<&TokenPosition> {
       .filter(|position| match position {
          TokenPosition::One(token) => seen_tokens.insert(token),
          TokenPosition::Many(_) => seen_keys.insert(position.get_word_key()),
+         TokenPosition::Empty => false,
       })
       .collect()
 }
@@ -141,7 +165,7 @@ pub fn list_token_groups(positions: &[TokenPosition]) -> Vec<Vec<&str>> {
    let mut groups: Vec<Vec<&str>> = Vec::with_capacity(positions.len());
    let mut owners: HashMap<&str, usize> = HashMap::with_capacity(positions.len());
 
-   for position in positions {
+   for position in positions.iter().filter(|position| !position.is_empty()) {
       let tokens = position.tokens();
       let target = tokens.iter().filter_map(|token| owners.get(token.as_str()).copied()).min().unwrap_or(groups.len());
 
@@ -178,6 +202,7 @@ impl Serialize for TokenPosition {
    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
       match self {
          TokenPosition::One(token) => serializer.serialize_str(token),
+         TokenPosition::Empty => serializer.serialize_unit(),
          TokenPosition::Many(tokens) => {
             let mut sequence = serializer.serialize_seq(Some(tokens.len()))?;
 
@@ -197,7 +222,15 @@ impl<'de> Visitor<'de> for TokenPositionVisitor {
    type Value = TokenPosition;
 
    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-      formatter.write_str("a token or an array of alternative tokens")
+      formatter.write_str("a token, an array of alternative tokens, or null")
+   }
+
+   fn visit_unit<E: serde::de::Error>(self) -> Result<TokenPosition, E> {
+      Ok(TokenPosition::Empty)
+   }
+
+   fn visit_none<E: serde::de::Error>(self) -> Result<TokenPosition, E> {
+      Ok(TokenPosition::Empty)
    }
 
    fn visit_str<E: serde::de::Error>(self, token: &str) -> Result<TokenPosition, E> {
@@ -230,6 +263,7 @@ impl JsJson for TokenPosition {
       match self {
          TokenPosition::One(token) => write_js_string(token, out),
          TokenPosition::Many(tokens) => tokens.write_js_json(out),
+         TokenPosition::Empty => out.push_str("null"),
       }
    }
 }
@@ -272,6 +306,37 @@ mod tests {
       assert_eq!(serde_json::to_string(&positions).unwrap(), text);
       assert_eq!(serde_json::to_string(&positions[1]).unwrap(), r#"["b","c"]"#);
       assert_eq!(positions[1].to_js_json(), r#"["b","c"]"#);
+   }
+
+   #[test]
+   fn null_reads_as_an_empty_position_and_writes_back_as_null() {
+      let text = r#"[null,"a",null,["b","c"],null]"#;
+      let positions = parse(text);
+
+      assert_eq!(positions[0], TokenPosition::Empty);
+      assert!(positions[0].tokens().is_empty());
+      assert_eq!(serde_json::to_string(&positions).unwrap(), text);
+      assert_eq!(positions.to_js_json(), text);
+   }
+
+   #[test]
+   fn empty_positions_are_neither_words_nor_length() {
+      let positions = parse(r#"[null,"a",null,"a",["b","c"],null]"#);
+      let words: Vec<&[String]> = list_distinct_words(&positions).into_iter().map(TokenPosition::tokens).collect();
+
+      assert_eq!(words, [&["a".to_string()][..], &["b".to_string(), "c".to_string()][..]]);
+      assert_eq!(list_distinct_tokens(&positions), vec!["a", "b", "c"]);
+      assert_eq!(list_token_groups(&positions), vec![vec!["a"], vec!["b", "c"]]);
+      assert_eq!(get_field_length(&positions), 3);
+      assert!(!TokenPosition::Empty.is_same_word(&TokenPosition::Empty));
+   }
+
+   #[test]
+   fn a_list_of_only_empty_positions_holds_no_token() {
+      assert!(has_no_tokens(&parse("[]")));
+      assert!(has_no_tokens(&parse("[null,null]")));
+      assert!(!has_no_tokens(&parse(r#"[null,"a"]"#)));
+      assert_eq!(get_field_length(&parse("[null,null]")), 0);
    }
 
    #[test]

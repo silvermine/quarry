@@ -119,6 +119,19 @@ test('commits a replace, builds it, and reads it back', async () => {
    assert.deepEqual(got.documents[0].stored, { title: 'Harbor Ferry Returns' });
 });
 
+test('takes null as an empty position in documents and requests', async () => {
+   const transaction = await quarry.beginReplace('gaps', { schema: SCHEMA });
+
+   await transaction.upsert({ id: 'gap', fields: { title: { exact: [ 'harbor', null, 'bridge' ] } } });
+   await transaction.commit();
+   await quarry.build('gaps');
+
+   const response = await quarry.search({ index: 'gaps', tokens: { exact: [ 'harbor', null, 'bridge' ] }, highlight: {} });
+
+   assert.deepEqual(response.hits.map((hit) => { return hit.id; }), [ 'gap' ]);
+   assert.deepEqual(response.hits[0].highlights, [ { field: 'title', variant: 'exact', positions: [ 0, 2 ] } ]);
+});
+
 test('shares a replace among writers, and commits it once', async () => {
    const begin = await (await quarry.beginReplace('shared', { schema: SCHEMA, replaceVersion: 0 })).share(),
          first = await quarry.join('shared', begin),

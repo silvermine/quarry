@@ -668,7 +668,7 @@ A **delete** names the document and a version:
 | `id` | Non-empty UTF-8 string of at most 512 bytes, unique within the index. It is the stable document key, and the final ranking tie-break compares it as bytes |
 | `op` | `"upsert"` or `"delete"` |
 | `version` | An integer that never decreases for a document, on the index's one version scale. The API takes it as a `u64`, and the index stores it as a `u64`. In a part or a commit record it is a JSON number. As an interchange rule, it must be from 0 to 2⁵³ − 1, the integers that every JSON implementation reads exactly, so the library refuses a larger one. Always present in a part: the library writes the caller's version or the transaction's begin time. Two different bodies for one document must never share a version. See [versions](#versions) and [the version rule](builder.md#the-version-rule) |
-| Text fields | An object keyed by variant name. Each value is the array of that variant's [token positions](#token-positions) in text order: an entry is one token, or an array of alternative tokens for one word. A [pair variant](ranking.md#pair-terms) is never sent: the builder derives its tokens from its source variant |
+| Text fields | An object keyed by variant name. Each value is the array of that variant's [token positions](#token-positions) in text order: an entry is one token, an array of alternative tokens for one word, or `null` for an empty position. A [pair variant](ranking.md#pair-terms) is never sent: the builder derives its tokens from its source variant |
 | `keyword` fields | Always an array of strings, even for one value |
 | `date` fields | An ISO 8601 date (`YYYY-MM-DD`, meaning midnight UTC) or a date-time with an offset; stored as milliseconds since the Unix epoch, UTC |
 | `number` fields | A JSON number |
@@ -684,9 +684,12 @@ a date upserts it again with new audiences, or deletes it, when that date arrive
 
 ### Token positions
 
-The index of an entry in a variant's array is the position of the entry. Positions are
-therefore always 0, 1, 2, and so on, with one position for each word of the text. An entry
-with several tokens holds alternatives for that one word, all at its position:
+The index of an entry in a variant's array is the position of the entry. The first entry
+is at position 0, the next at position 1, and so on. An entry is one of three things:
+
+   * A string: one token, one word of the text.
+   * An array of tokens: alternatives for one word, all at its position.
+   * `null`: an **empty position**, which holds no token.
 
 ```json
 { "title": { "forms": [ [ "running", "run" ], "quickly" ] } }
@@ -698,15 +701,51 @@ are a set, with no order and no primary form. Repeats are dropped. An entry can 
 1 to 64 distinct tokens. An array of plain strings means one token per position, as it
 always has.
 
-Everything that measures a text counts positions: the field length that BM25 normalizes by
-([Lexical format](formats/lexical.md#impacts)), and phrase distance. Each alternative has
-its own postings, its own document frequency, and its own impact.
+Each alternative has its own postings, its own document frequency, and its own impact.
 
 A multi-word synonym cannot use alternatives, because an entry holds single tokens for one
 position, and an index records only the position of a token. Send multi-word synonyms
-[at query time](synonyms.md). An analyzer that numbers positions itself (for example, one
-that leaves gaps at punctuation) groups its tokens by position and sends them in order.
-Its position numbers are not sent.
+[at query time](synonyms.md).
+
+#### Empty positions
+
+An analyzer that numbers positions itself can leave gaps. For example, it can leave an
+empty position at punctuation or at a sentence break, or between two values of one field.
+Send each gap as one `null` entry for each missing position number:
+
+```json
+{ "title": { "baseline": [ "a", null, "b" ] } }
+```
+
+Here `a` is at position 0 and `b` is at position 2. The two words are not adjacent.
+
+An empty position takes a place in the text, but it is not a word. The rules are:
+
+   * **Distance counts it.** Phrase distance, the proximity cost, `phrase.maxGap`, and
+     the `adjacent` phrase mode all count empty positions
+     ([Phrase rescore](ranking.md#phrase-rescore)). Two words on the two sides of an
+     empty position are never neighbors.
+   * **Length does not count it.** The field length that BM25 normalizes by counts only
+     the positions that hold a token ([Lexical format](formats/lexical.md#impacts)). Thus
+     each variant that the producer sends scores the same with or without empty
+     positions.
+   * **It is no word.** Word counts (`wordCounts`),
+     [field matching](ranking.md#field-matching),
+     [exact matching](ranking.md#exact-matching), and [word rules](query.md#word-rules)
+     count only the positions that hold a token.
+   * **It breaks pairs.** A [pair term](ranking.md#pair-terms) never forms across an empty
+     position.
+   * **Positions stay as sent.** An empty position at the start moves every later word to
+     a higher position. [Highlights](query.md#highlights) report the positions as sent.
+     Each empty position in a row adds one position of distance. Empty positions at the
+     end change nothing.
+   * **A list of only empty positions is empty.** A list that holds only `null` entries
+     holds no token. It is the same as an empty list.
+
+An empty position is always `null`. An empty array (`[]`) is not an empty position: it is
+an invalid entry, and the library refuses it. `null` cannot be one of the alternatives in
+an array. A builder that does not know empty positions rejects a transaction that sends
+them, so upgrade the builders before the producers.
 
 ## Quarantine
 

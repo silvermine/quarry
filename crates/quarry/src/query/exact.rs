@@ -21,12 +21,16 @@ pub struct ExactCandidate {
 /// A (variant, token) pair, the key exact matches are grouped by.
 type TokenKey<'a> = (&'a str, &'a str);
 
-/// List each exact word as the (variant, token) keys that satisfy it: any of its alternatives.
+/// List each exact word as the (variant, token) keys that satisfy it: any of its
+/// alternatives. An empty position is no word, so nothing needs to hold it.
 fn list_required_words(exact_tokens: &Tokens) -> Vec<Vec<TokenKey<'_>>> {
    exact_tokens
       .iter()
       .flat_map(|(variant, positions)| {
-         positions.iter().map(move |position| position.tokens().iter().map(|token| (variant.as_str(), token.as_str())).collect())
+         positions
+            .iter()
+            .filter(|position| !position.is_empty())
+            .map(move |position| position.tokens().iter().map(|token| (variant.as_str(), token.as_str())).collect())
       })
       .collect()
 }

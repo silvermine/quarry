@@ -67,12 +67,13 @@ let hash = producer.write_synonyms("articles", set).await?;
 
 `compile_synonym_set` analyzes every term once per variant. An analysis returns tokens by
 position, as [token lists](producers.md#token-positions) do: a position is one token or
-several alternative forms of one word, and the set keeps every form. Terms that analyze to
-the same tokens become one term, so `box, boxes` adds nothing to a stemmed variant. An
-alternative equal to its own term is dropped. For each distinct token sequence, the set
-stores the union, in rule order, of the alternatives of every rule in which the sequence
-appears. A variant with no entries is omitted, and queries on that variant get nothing
-from the set.
+several alternative forms of one word, and the set keeps every form. A rule term is a
+sequence of words, so the set drops the [empty positions](producers.md#empty-positions)
+that an analysis returns. Terms that analyze to the same tokens become one term, so
+`box, boxes` adds nothing to a stemmed variant. An alternative equal to its own term is
+dropped. For each distinct token sequence, the set stores the union, in rule order, of the
+alternatives of every rule in which the sequence appears. A variant with no entries is
+omitted, and queries on that variant get nothing from the set.
 
 The compiled set is JSON:
 
@@ -91,9 +92,9 @@ The compiled set is JSON:
 }
 ```
 
-A word in `from` or `to` is a string, or an array of its forms. A query finds an entry
-through any one form of each of the entry's words. The forms of one word in an alternative
-score as one word ([Scoring](#scoring)).
+A word in `from` or `to` is a string, or an array of its forms, never `null`. A query
+finds an entry through any one form of each of the entry's words. The forms of one word in
+an alternative score as one word ([Scoring](#scoring)).
 
 ### Warnings
 
@@ -158,7 +159,8 @@ hash, and expands the tokens of each variant:
 
 ```text
 for each variant v the request sends tokens for, with entries in the set:
-   scan tokens[v] from the left; at each position, take the longest sequence with an entry
+   scan tokens[v] from the left; at each position, take the longest sequence with an entry;
+      a sequence never includes an empty position, so a rule never matches across one
    the entry contributes its first maxExpansions alternatives that add a token not sent
    each token of those alternatives that the request does not already send for v, and that
       no earlier match added, becomes a synonym term standing for the matched sequence

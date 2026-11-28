@@ -11,7 +11,7 @@ use crate::formats::document_store::Tokens;
 use crate::formats::fast_values::FastValueKind;
 pub use crate::formats::permissions::Claim;
 use crate::formats::permissions::MAX_ATTRIBUTES;
-use crate::formats::token_position::TokenPosition;
+use crate::formats::token_position::{has_no_tokens, TokenPosition};
 use crate::producer::format::decode_lenient_base64;
 use crate::query::sort::SortScalar;
 use crate::schema::index_schema::{
@@ -642,7 +642,7 @@ fn assert_request_sizes(request: &SearchRequest) -> Result<()> {
    assert_count("requiredAny", required_any.len(), MAX_REQUIRED_ANY)?;
 
    for entry in required_any {
-      if entry.values().all(|positions| positions.is_empty()) {
+      if entry.values().all(|positions| has_no_tokens(positions)) {
          return Err(invalid("invalid search request: each entry of requiredAny names a word"));
       }
 
@@ -1027,6 +1027,16 @@ fn resolve_paging(request: &SearchRequest, schema: &IndexSchema) -> Result<(usiz
    Ok((k, from, depth, vector_depth))
 }
 
+/// Make each variant's list of only empty positions an empty list, which it is the same
+/// as, so a check for a variant's tokens sees none.
+fn clear_empty_lists(tokens: Option<&Tokens>) -> Tokens {
+   tokens
+      .into_iter()
+      .flatten()
+      .map(|(variant, positions)| (variant.clone(), if has_no_tokens(positions) { Vec::new() } else { positions.clone() }))
+      .collect()
+}
+
 pub(crate) fn list_exact_tokens(tokens: &Tokens, schema: &IndexSchema) -> Tokens {
    let exact = list_exact_variants(schema);
 
@@ -1223,7 +1233,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
 
    assert_fields_and_boosts(request, &fields, schema)?;
 
-   let tokens = request.tokens.clone().unwrap_or_default();
+   let tokens = clear_empty_lists(request.tokens.as_ref());
    let exact_tokens = list_exact_tokens(&tokens, schema);
    let match_mode = resolve_match(request, schema, &exact_tokens)?;
    let vector = resolve_vector(request, schema)?;
@@ -1259,9 +1269,9 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
    }
 
    let word_rules = WordRules {
-      required: request.required.clone().unwrap_or_default(),
-      required_any: request.required_any.clone().unwrap_or_default(),
-      excluded: request.excluded.clone().unwrap_or_default(),
+      required: clear_empty_lists(request.required.as_ref()),
+      required_any: request.required_any.iter().flatten().map(|forms| clear_empty_lists(Some(forms))).collect(),
+      excluded: clear_empty_lists(request.excluded.as_ref()),
       minimum_should_match: request.minimum_should_match.clone().or_else(|| defaults.minimum_should_match.clone()),
    };
 

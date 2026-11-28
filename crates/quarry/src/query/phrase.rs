@@ -131,7 +131,8 @@ pub fn join_synonym_tokens<'a>(request: &'a NormalizedRequest, synonym_terms: &H
 }
 
 /// List the adjacent word pairs of every variant that has positions in at least one
-/// searched field and two or more query words, in variant order then word order.
+/// searched field and two or more query words, in variant order then word order. Two words
+/// with an empty position between them are not adjacent.
 pub fn list_phrase_pairs(schema: &IndexSchema, request: &NormalizedRequest, phrase_tokens: &Tokens) -> Vec<PhrasePair> {
    let mut pairs = Vec::new();
 
@@ -153,7 +154,8 @@ pub fn list_phrase_pairs(schema: &IndexSchema, request: &NormalizedRequest, phra
          continue;
       }
 
-      for window in tokens.windows(2) {
+      // An empty position between two words keeps them apart, so they make no pair.
+      for window in tokens.windows(2).filter(|window| !window[0].is_empty() && !window[1].is_empty()) {
          pairs.push(PhrasePair {
             variant: variant.clone(),
             first: window[0].tokens().to_vec(),
@@ -775,6 +777,16 @@ mod tests {
          pairs.iter().map(|pair| (pair.first[0].as_str(), pair.second[0].as_str(), pair.is_query_adjacent)).collect();
 
       assert_eq!(listed, vec![("a", "b", true), ("a", "c", false), ("b", "c", true)]);
+   }
+
+   #[test]
+   fn an_empty_position_keeps_query_words_from_being_neighbors() {
+      let tokens: Vec<TokenPosition> = serde_json::from_value(serde_json::json!(["a", null, "b", "c"])).unwrap();
+      let pairs = list_proximity_pairs("v", &tokens);
+      let listed: Vec<(&str, &str, bool)> =
+         pairs.iter().map(|pair| (pair.first[0].as_str(), pair.second[0].as_str(), pair.is_query_adjacent)).collect();
+
+      assert_eq!(listed, vec![("a", "b", false), ("a", "c", false), ("b", "c", true)]);
    }
 
    #[test]

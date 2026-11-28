@@ -239,6 +239,16 @@ mod tests {
    }
 
    #[test]
+   fn an_empty_position_breaks_text_pairs_but_not_query_pairs() {
+      let common = set(&["of"]);
+      let positions: TokenList = serde_json::from_value(serde_json::json!(["lake", null, "of", "bay", null])).unwrap();
+      let query = list_query_pairs(&positions, &common).into_iter().map(|pair| pair.token).collect::<Vec<_>>();
+
+      assert_eq!(list_text_pairs(&positions, &common), vec!["bay\u{0}of"]);
+      assert_eq!(query, vec!["lake\u{0}of", "bay\u{0}of"]);
+   }
+
+   #[test]
    fn chooses_common_words() {
       let units = vec![vec!["a", "b", "c", "c"], vec!["b", "c"], vec!["c", "d"], vec!["b"]];
 

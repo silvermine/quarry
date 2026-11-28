@@ -192,7 +192,12 @@ impl EntryBuilder {
 fn analyze_terms(terms: &[String], analyze: Analyzer) -> Vec<Vec<TokenPosition>> {
    let mut seen: HashSet<String> = HashSet::new();
 
-   terms.iter().map(|term| analyze(term)).filter(|words| !words.is_empty() && seen.insert(get_word_sequence_key(words))).collect()
+   // A rule term is a sequence of words, so it keeps no empty position.
+   terms
+      .iter()
+      .map(|term| analyze(term).into_iter().filter(|word| !word.is_empty()).collect::<Vec<TokenPosition>>())
+      .filter(|words| !words.is_empty() && seen.insert(get_word_sequence_key(words)))
+      .collect()
 }
 
 /// Compile rules for the variants that use them. Each term is analyzed with its variant's
@@ -446,6 +451,17 @@ mod tests {
       // "crates" and "crate" share a stem, but not every form, so they stay two words.
       assert!(json.contains(r#"{"from":[["boxes","box"]],"to":[[["crates","crat"]]]}"#), "{json}");
       assert!(json.contains(r#"{"from":[["crates","crat"]],"to":[[["boxes","box"]],[["crate","crat"]]]}"#), "{json}");
+   }
+
+   #[test]
+   fn drops_the_empty_positions_an_analysis_gives() {
+      let rules = parse_solr_synonyms("u.s., usa\n").unwrap();
+      let gaps =
+         |term: &str| term.split('.').map(|part| if part.is_empty() { TokenPosition::Empty } else { TokenPosition::from(part) }).collect();
+      let analyze: IndexMap<String, Analyzer> = IndexMap::from([("loose".to_string(), &gaps as Analyzer)]);
+      let set = compile_synonym_set(&rules, &analyze);
+
+      assert_eq!(set.variants["loose"][0], SynonymEntry { from: words(&["u", "s"]), to: vec![words(&["usa"])] });
    }
 
    #[test]

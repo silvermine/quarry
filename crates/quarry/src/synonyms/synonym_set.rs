@@ -53,7 +53,9 @@ pub fn get_synonym_set_key(hash: &str) -> String {
 }
 
 fn is_valid_sequence(words: &[TokenPosition]) -> bool {
-   !words.is_empty() && words.iter().flat_map(TokenPosition::tokens).all(|token| !token.is_empty())
+   !words.is_empty()
+      && words.iter().all(|word| !word.is_empty())
+      && words.iter().flat_map(TokenPosition::tokens).all(|token| !token.is_empty())
 }
 
 /// Parse and validate a serialized set.
@@ -85,6 +87,8 @@ mod tests {
       assert_eq!(set.variants["loose"][0].to, vec![vec![TokenPosition::from("television")]]);
       assert!(parse_synonym_set(br#"{"formatVersion":1,"variants":{"loose":[{"from":[],"to":[["x"]]}]}}"#).is_err());
       assert!(parse_synonym_set(br#"{"formatVersion":2,"variants":{}}"#).is_err());
+      assert!(parse_synonym_set(br#"{"formatVersion":1,"variants":{"loose":[{"from":["a",null,"b"],"to":[["x"]]}]}}"#).is_err());
+      assert!(parse_synonym_set(br#"{"formatVersion":1,"variants":{"loose":[{"from":["a"],"to":[[null]]}]}}"#).is_err());
       assert_eq!(get_sequence_key(&["a", "b"]), "a\u{0}b");
 
       let forms: Vec<TokenPosition> = serde_json::from_str(r#"["a", ["c", "b"]]"#).unwrap();

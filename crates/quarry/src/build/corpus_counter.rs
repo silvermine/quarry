@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::build::segment_writer::{CorpusStatistics, CorpusTerm, PairWords, SegmentDocument, Tokens};
 use crate::errors::Result;
 use crate::formats::lexical::pairs::{choose_common_words_by_frequency, compare_utf16, list_text_pairs};
-use crate::formats::token_position::{list_distinct_tokens, TokenPosition};
+use crate::formats::token_position::{get_field_length, list_distinct_tokens, TokenPosition};
 use crate::schema::index_schema::{list_pair_variants, FieldDefinition, IndexSchema, Unit};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -221,13 +221,15 @@ fn count(
    field_variant: &str,
    positions: &[TokenPosition],
 ) {
-   if positions.is_empty() {
+   let length = get_field_length(positions);
+
+   if length == 0 {
       return;
    }
 
    let totals = lengths.entry_ref(field_variant).or_default();
 
-   totals.tokens += positions.len() as u64;
+   totals.tokens += length as u64;
    totals.units += 1;
 
    let frequencies = frequencies.entry_ref(field_variant).or_default();
