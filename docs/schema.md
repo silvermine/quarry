@@ -27,8 +27,8 @@ each variant.
 
 A variant can instead be a **pair variant**, which names another variant of the same field
 as its source (`pairsOf`). Producers send no tokens for a pair variant; the builder
-derives them. For each adjacent pair of distinct source tokens that includes a common
-word, the builder indexes one pair token that ignores the order of the pair. BM25 scores
+derives them. For each two neighboring distinct source tokens that include a common word,
+the builder indexes one pair token that ignores the order of the pair. BM25 scores
 the pair token like any term. Without pair tokens, a phrase made only of common words gets
 almost no weight from BM25. A document that quotes such a phrase can then rank too low for
 phrase rescoring to reach it. A pair of adjacent common words is rare enough to have
@@ -169,6 +169,7 @@ match `[a-z][a-z0-9_]*`. Names that begin with an underscore are reserved for th
 | `pairsOf` | text variant | Makes this a [pair variant](ranking.md#pair-terms) whose tokens the builder derives from the named variant of the same field |
 | `commonShare` | pair variant | A token is a common word when it appears in more than this share of a segment's units; greater than 0 and less than 1; default 0.05 |
 | `maxCommonWords` | pair variant | The maximum number of common words that a segment keeps, the most frequent first; an integer from 1 to 4,096; default 256 |
+| `maxEmptyBetween` | pair variant | The maximum number of [empty positions](producers.md#empty-positions) between two source positions that [pair](ranking.md#pair-terms); an integer from 0 to 8; default 0, so only adjacent positions pair |
 | `bm25` | text variant | This variant's own `k1` (at least 0) and `b` (from 0 to 1). When one is omitted, the index-wide [`bm25`](#other-top-level-keys) value applies. A short field such as a title frequently needs a different `b` from long passages |
 | `fast` | `keyword`, `date`, `number` | `true` to write a fast-value column; required for any field used in request `filters`, `facets`, `sort`, or `collapse`, or in `tieBreak` or recency |
 | `indexed` | `keyword` | `true` to write postings under `{field}.kw`, which [`keywordMatch`](ranking.md#keyword-matching) reads. **Planned, not built:** using them to drive a filter's candidates. A filter still needs `fast` |
@@ -259,7 +260,8 @@ validated against the same limits ([query execution](query.md#request)):
    * Every variant `weight` is finite and greater than 0.
    * A pair variant's `pairsOf` names a variant of the same field that is not itself a
      pair variant. A pair variant cannot have `positions`, because a pair token carries no
-     word order that phrase rescoring can check.
+     word order that phrase rescoring can check. Only a pair variant can have
+     `maxEmptyBetween`.
    * `breadthBonus.perExtraChild` and `breadthBonus.cap` are finite and at least 0.
    * Every field named in `tieBreak`, in `adjustments.recency.field`, or in
      `adjustments.recency.appliesTo` is declared `fast: true`. A `tieBreak` field is a

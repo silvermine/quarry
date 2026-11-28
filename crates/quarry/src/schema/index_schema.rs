@@ -25,6 +25,11 @@ pub const MAX_DEPTH: usize = 10_000;
 /// The most results a query reaches: `from + k`.
 pub const MAX_RESULTS: usize = 1000;
 
+/// The most empty positions a pair variant can pair across. A producer that marks a
+/// break between values with a longer run of empty positions keeps pairs from crossing
+/// it.
+pub const MAX_EMPTY_BETWEEN: u32 = 8;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum Unit {
@@ -60,6 +65,12 @@ pub struct Variant {
    /// For a pair variant: the most common words a segment keeps.
    #[serde(default = "default_max_common_words")]
    pub max_common_words: u32,
+
+   /// For a pair variant: the most empty positions that can be between two source
+   /// positions that pair. Omitted means 0, so that a schema without it means what it
+   /// meant before.
+   #[serde(default, skip_serializing_if = "is_zero")]
+   pub max_empty_between: u32,
 
    /// BM25 parameters for this variant, each falling back to the index-wide value.
    #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -748,6 +759,18 @@ fn check_structure(schema: &IndexSchema, problems: &mut Vec<String>) {
                   (1..=4096).contains(&config.max_common_words),
                   "must be an integer from 1 to 4096",
                );
+               check_range(
+                  problems,
+                  &format!("{path}.maxEmptyBetween"),
+                  config.max_empty_between <= MAX_EMPTY_BETWEEN,
+                  &format!("must be an integer from 0 to {MAX_EMPTY_BETWEEN}"),
+               );
+               check_range(
+                  problems,
+                  &format!("{path}.maxEmptyBetween"),
+                  config.pairs_of.is_some() || config.max_empty_between == 0,
+                  "applies only to a pair variant",
+               );
             }
          }
          FieldDefinition::Vector(vector) => {
@@ -1290,6 +1313,10 @@ fn is_default_list_weight(value: &f64) -> bool {
 
 fn is_true(value: &bool) -> bool {
    *value
+}
+
+fn is_zero(value: &u32) -> bool {
+   *value == 0
 }
 
 fn is_default_phrase_max_gap(value: &f64) -> bool {

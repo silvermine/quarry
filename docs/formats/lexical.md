@@ -112,10 +112,9 @@ that enable them in the [schema](../schema.md).
 
 **Pair terms** need no structure of their own. A [pair variant](../ranking.md#pair-terms)
 is an ordinary posting space, and the builder derives its tokens. The builder makes one
-order-independent token for each adjacent pair of distinct source tokens that includes one
-of the common words of the segment. Where a source position holds alternatives, every
-combination across the two positions makes a pair, and alternatives at one position never
-pair with each other. An empty position pairs with nothing, so no pair forms across it.
+order-independent token for each two neighboring distinct source tokens that include one
+of the common words of the segment. [Ranking](../ranking.md#pair-terms) specifies which
+positions are neighbors and how alternatives combine.
 
 The terms of a pair variant use the same dictionary and posting formats. Their impacts are
 calculated as for any other variant, and they have no positions. The key input of a pair

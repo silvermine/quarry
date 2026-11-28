@@ -1,4 +1,4 @@
-//! Pair terms: order-independent keys for adjacent tokens where at least one token is a
+//! Pair terms: order-independent keys for neighboring tokens where at least one token is a
 //! common word, so a phrase made of common words becomes a rare term BM25 can weigh
 //! (docs/ranking.md#pair-terms).
 
@@ -36,25 +36,39 @@ pub fn get_pair_token(first: &str, second: &str) -> String {
    key
 }
 
-/// List the pair tokens of one value or child, in order: one position per adjacent pair of
-/// positions that yields a pair, holding a pair for each combination of their alternatives
-/// that has two distinct tokens and includes a common word. `positions` are the source
-/// variant's. Alternatives at one position never pair with each other.
-pub fn list_text_pairs(positions: &[TokenPosition], common: &HashSet<String>) -> TokenList {
-   positions
-      .windows(2)
-      .filter_map(|pair| {
-         let tokens: Vec<String> = pair[0]
-            .tokens()
-            .iter()
-            .flat_map(|first| pair[1].tokens().iter().map(move |second| (first.as_str(), second.as_str())))
-            .filter(|(first, second)| first != second && (common.contains(*first) || common.contains(*second)))
-            .map(|(first, second)| get_pair_token(first, second))
-            .collect();
+/// List the pair tokens of one value or child, in order: one position per pair of
+/// neighboring positions that yields a pair, holding a pair for each combination of their
+/// alternatives that has two distinct tokens and includes a common word. Two positions
+/// that hold tokens are neighbors when at most `max_empty_between` empty positions, and
+/// nothing else, are between them. `positions` are the source variant's. Alternatives at
+/// one position never pair with each other.
+pub fn list_text_pairs(positions: &[TokenPosition], common: &HashSet<String>, max_empty_between: usize) -> TokenList {
+   let mut pairs: TokenList = Vec::new();
+   let mut previous: Option<(usize, &TokenPosition)> = None;
 
-         TokenPosition::from_generated(tokens)
-      })
-      .collect()
+   for (at, position) in positions.iter().enumerate().filter(|(_, position)| !position.is_empty()) {
+      if let Some((was, first)) = previous.replace((at, position)) {
+         let is_neighbor = at - was - 1 <= max_empty_between;
+
+         pairs.extend(is_neighbor.then(|| list_position_pairs(first, position, common)).flatten());
+      }
+   }
+
+   pairs
+}
+
+/// Get the pair tokens of two positions as one position: every combination of their
+/// alternatives that has two distinct tokens and includes a common word, or `None`.
+fn list_position_pairs(first: &TokenPosition, second: &TokenPosition, common: &HashSet<String>) -> Option<TokenPosition> {
+   let tokens: Vec<String> = first
+      .tokens()
+      .iter()
+      .flat_map(|a| second.tokens().iter().map(move |b| (a.as_str(), b.as_str())))
+      .filter(|(a, b)| a != b && (common.contains(*a) || common.contains(*b)))
+      .map(|(a, b)| get_pair_token(a, b))
+      .collect();
+
+   TokenPosition::from_generated(tokens)
 }
 
 /// Choose the common words from per-unit token lists: tokens in more than `share` of the
@@ -169,6 +183,10 @@ mod tests {
       words.iter().map(|word| word.to_string()).collect()
    }
 
+   fn parse(positions: serde_json::Value) -> TokenList {
+      serde_json::from_value(positions).unwrap()
+   }
+
    fn list_flat_query_pairs(tokens: &[&str], common: &HashSet<String>) -> Vec<String> {
       let positions: TokenList = tokens.iter().map(|token| TokenPosition::from(*token)).collect();
 
@@ -196,7 +214,7 @@ mod tests {
    #[test]
    fn query_pairs_from_two_words_with_alternatives_share_a_group() {
       let common = set(&["the"]);
-      let positions: TokenList = serde_json::from_value(serde_json::json!(["the", ["run", "ran"], "fast"])).unwrap();
+      let positions = parse(serde_json::json!(["the", ["run", "ran"], "fast"]));
       let pairs = list_query_pairs(&positions, &common);
 
       assert_eq!(
@@ -211,7 +229,7 @@ mod tests {
 
    #[test]
    fn alternatives_of_one_query_word_never_pair() {
-      let positions: TokenList = serde_json::from_value(serde_json::json!([["the", "of"]])).unwrap();
+      let positions = parse(serde_json::json!([["the", "of"]]));
 
       assert!(list_query_pairs(&positions, &set(&["the", "of"])).is_empty());
    }
@@ -222,16 +240,19 @@ mod tests {
 
       let flat = |tokens: &[&str]| -> TokenList { tokens.iter().map(|token| TokenPosition::from(*token)).collect() };
 
-      assert_eq!(list_text_pairs(&flat(&["lake", "of", "the", "bay", "bay"]), &common), vec!["lake\u{0}of", "of\u{0}the", "bay\u{0}the"]);
-      assert!(list_text_pairs(&flat(&["the", "the"]), &common).is_empty());
-      assert!(list_text_pairs(&[], &common).is_empty());
+      assert_eq!(
+         list_text_pairs(&flat(&["lake", "of", "the", "bay", "bay"]), &common, 0),
+         vec!["lake\u{0}of", "of\u{0}the", "bay\u{0}the"]
+      );
+      assert!(list_text_pairs(&flat(&["the", "the"]), &common, 0).is_empty());
+      assert!(list_text_pairs(&[], &common, 0).is_empty());
    }
 
    #[test]
    fn pairs_cross_positions_and_never_pair_within_one() {
       let common = set(&["of"]);
-      let positions: TokenList = serde_json::from_value(serde_json::json!([["lake", "lakes"], "of", ["bay", "bays"], "x"])).unwrap();
-      let pairs = list_text_pairs(&positions, &common);
+      let positions = parse(serde_json::json!([["lake", "lakes"], "of", ["bay", "bays"], "x"]));
+      let pairs = list_text_pairs(&positions, &common, 0);
 
       assert_eq!(pairs.len(), 2);
       assert_eq!(pairs[0].tokens(), ["lake\u{0}of", "lakes\u{0}of"]);
@@ -241,11 +262,52 @@ mod tests {
    #[test]
    fn an_empty_position_breaks_text_pairs_but_not_query_pairs() {
       let common = set(&["of"]);
-      let positions: TokenList = serde_json::from_value(serde_json::json!(["lake", null, "of", "bay", null])).unwrap();
+      let positions = parse(serde_json::json!(["lake", null, "of", "bay", null]));
       let query = list_query_pairs(&positions, &common).into_iter().map(|pair| pair.token).collect::<Vec<_>>();
 
-      assert_eq!(list_text_pairs(&positions, &common), vec!["bay\u{0}of"]);
+      assert_eq!(list_text_pairs(&positions, &common, 0), vec!["bay\u{0}of"]);
       assert_eq!(query, vec!["lake\u{0}of", "bay\u{0}of"]);
+   }
+
+   #[test]
+   fn text_pairs_form_across_at_most_the_allowed_empty_positions() {
+      let common = set(&["of"]);
+      let positions = parse(serde_json::json!(["lake", null, "of", null, null, "bay", "of"]));
+
+      // Without the setting, only adjacent positions pair.
+      assert_eq!(list_text_pairs(&positions, &common, 0), vec!["bay\u{0}of"]);
+
+      // One empty position can be crossed, a run of two cannot.
+      assert_eq!(list_text_pairs(&positions, &common, 1), vec!["lake\u{0}of", "bay\u{0}of"]);
+      assert_eq!(list_text_pairs(&positions, &common, 2), vec!["lake\u{0}of", "bay\u{0}of", "bay\u{0}of"]);
+
+      // Leading and trailing empty positions pair with nothing.
+      assert_eq!(list_text_pairs(&parse(serde_json::json!([null, "of", null, "bay", null])), &common, 1), vec!["bay\u{0}of"]);
+   }
+
+   #[test]
+   fn text_pairs_across_an_empty_position_combine_alternatives_at_either_side() {
+      let common = set(&["of"]);
+      let positions = parse(serde_json::json!([["lake", "lakes"], null, "of", null, ["bay", "of"]]));
+      let pairs = list_text_pairs(&positions, &common, 1);
+
+      assert_eq!(pairs.len(), 2);
+      assert_eq!(pairs[0].tokens(), ["lake\u{0}of", "lakes\u{0}of"]);
+      // "of" next to "of" makes no pair, so only "bay" pairs at the second position.
+      assert_eq!(pairs[1].tokens(), ["bay\u{0}of"]);
+   }
+
+   #[test]
+   fn query_pairs_ignore_empty_positions_even_in_long_queries() {
+      let common = set(&["the"]);
+      let spaced =
+         parse(serde_json::json!(["the", null, "a", null, "b", null, "c", null, "d", null, "e", null, "f", null, "g", null, "h"]));
+      let plain = parse(serde_json::json!(["the", "a", "b", "c", "d", "e", "f", "g", "h"]));
+      let tokens = |positions: &TokenList| list_query_pairs(positions, &common).into_iter().map(|pair| pair.token).collect::<Vec<_>>();
+
+      // Nearby means nearby words, so empty positions do not shrink a long query's pairs.
+      assert_eq!(tokens(&spaced), tokens(&plain));
+      assert_eq!(tokens(&spaced), vec!["a\u{0}the", "b\u{0}the", "c\u{0}the"]);
    }
 
    #[test]

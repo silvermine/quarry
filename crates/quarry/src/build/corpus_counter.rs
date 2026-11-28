@@ -162,8 +162,8 @@ impl CorpusCounter {
       let empty = HashSet::new();
 
       for_each_unit(schema, document, |field_variant, _tokens, source| {
-         if let Some(source_tokens) = source {
-            let pairs = list_text_pairs(source_tokens, commons.get(field_variant).unwrap_or(&empty));
+         if let Some((source_tokens, max_empty_between)) = source {
+            let pairs = list_text_pairs(source_tokens, commons.get(field_variant).unwrap_or(&empty), max_empty_between);
 
             count(lengths, frequencies, field_variant, &pairs);
          }
@@ -240,11 +240,11 @@ fn count(
 }
 
 /// Visit each text unit's variants: the variant, its tokens, and for a pair variant its
-/// source variant's tokens.
+/// source variant's tokens with the most empty positions that a pair crosses.
 fn for_each_unit(
    schema: &IndexSchema,
    document: &SegmentDocument,
-   mut visit: impl FnMut(&str, &[TokenPosition], Option<&[TokenPosition]>),
+   mut visit: impl FnMut(&str, &[TokenPosition], Option<(&[TokenPosition], usize)>),
 ) {
    for (field_name, field) in &schema.fields {
       let FieldDefinition::Text(field) = field else {
@@ -259,7 +259,7 @@ fn for_each_unit(
       for text in texts {
          for ((variant, config), field_variant) in field.variants.iter().zip(&names) {
             let get = |name: &str| text.and_then(|tokens| tokens.get(name)).map(Vec::as_slice).unwrap_or(&[]);
-            let source = config.pairs_of.as_deref().map(get);
+            let source = config.pairs_of.as_deref().map(|source| (get(source), config.max_empty_between as usize));
 
             visit(field_variant, get(variant), source);
          }

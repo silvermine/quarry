@@ -733,8 +733,8 @@ An empty position takes a place in the text, but it is not a word. The rules are
      [field matching](ranking.md#field-matching),
      [exact matching](ranking.md#exact-matching), and [word rules](query.md#word-rules)
      count only the positions that hold a token.
-   * **It breaks pairs.** A [pair term](ranking.md#pair-terms) never forms across an empty
-     position.
+   * **It breaks pairs.** A [pair term](ranking.md#pair-terms) forms across empty
+     positions only as far as the pair variant's `maxEmptyBetween` allows.
    * **Positions stay as sent.** An empty position at the start moves every later word to
      a higher position. [Highlights](query.md#highlights) report the positions as sent.
      Each empty position in a row adds one position of distance. Empty positions at the

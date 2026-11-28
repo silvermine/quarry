@@ -314,10 +314,12 @@ common words   for each segment and pair variant: the source variant's tokens fo
                   entry's pairWords
 pair(a, b)     the token that sorts first by UTF-16 code units, then U+0000, then the other;
                   so pair(a, b) = pair(b, a)
-indexed        in each value or child, for each adjacent pair of source positions, for each
-                  combination (tᵢ, tᵢ₊₁) of their alternatives with tᵢ ≠ tᵢ₊₁ and at least one
-                  of them common: pair(tᵢ, tᵢ₊₁), once per position pair, and all at one position;
-                  an empty position has no alternatives, so no pair forms across it
+neighbors      two source positions that hold tokens, with only empty positions between them,
+                  and at most maxEmptyBetween of those
+indexed        in each value or child, for each two neighbors, for each combination (tᵢ, tⱼ)
+                  of their alternatives with tᵢ ≠ tⱼ and at least one of them common:
+                  pair(tᵢ, tⱼ), once per two neighbors, and all at one position; an empty
+                  position has no alternatives, so it pairs with nothing
 queried        for each segment g, with g's own common words: the distinct query words of the
                   source variant, u₀ … uₙ₋₁ in order of first occurrence, with no empty
                   positions; for each i < j, in that order, for each combination of their
@@ -342,8 +344,12 @@ queried        for each segment g, with g's own common words: the distinct query
      do. A long query pairs only tokens that are near each other, so its pair count grows
      linearly with its length, not with the square of its length. Thus an empty position
      in a query does not stop its pairs: query pairs never need adjacent words.
-   * **No pair across a gap in a document.** Two words on the two sides of an empty
-     position are not adjacent, so a document makes no pair term from them.
+   * **A gap in a document stops pairs, up to a limit.** Two words on the two sides of an
+     empty position are not adjacent. By default, a document makes no pair term from them.
+     A producer that puts an empty position between every two words, for example at each
+     separator, sets `maxEmptyBetween` on the pair variant ([Schema](schema.md)) to the
+     number of empty positions that it puts between two words of one phrase. A longer
+     run of empty positions, such as the gap between two values, still stops every pair.
    * **Each segment has its own common words.** Which words are common depends on the
      documents. Thus each base segment, from a rebuild or a merge, derives its list from
      its own documents. A delta uses the list of the epoch's first base segment, so that

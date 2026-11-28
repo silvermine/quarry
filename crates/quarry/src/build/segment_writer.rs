@@ -596,6 +596,7 @@ struct TextPlan<'a> {
    is_child: bool,
    has_positions: bool,
    pairs_of: Option<&'a str>,
+   max_empty_between: usize,
    common: HashSet<String>,
 }
 
@@ -610,7 +611,7 @@ fn for_each_text_unit(
    let mut visit_text = |text: Option<&Tokens>, ordinal: u32| -> Result<()> {
       match plan.pairs_of {
          None => visit(ordinal, get_unit_tokens(text, plan.variant_name)),
-         Some(source) => visit(ordinal, &list_text_pairs(get_unit_tokens(text, source), &plan.common)),
+         Some(source) => visit(ordinal, &list_text_pairs(get_unit_tokens(text, source), &plan.common, plan.max_empty_between)),
       }
    };
 
@@ -676,6 +677,7 @@ fn collect_terms(
             is_child: field.unit == Unit::Child,
             has_positions: config.positions,
             pairs_of: config.pairs_of.as_deref(),
+            max_empty_between: config.max_empty_between as usize,
             common,
          });
       }

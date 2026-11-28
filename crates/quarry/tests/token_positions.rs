@@ -39,10 +39,14 @@ fn list_filler() -> Vec<Value> {
 }
 
 async fn build_engine(documents: Vec<Value>) -> Engine {
+   build_engine_with(get_schema(), documents).await
+}
+
+async fn build_engine_with(schema: Value, documents: Vec<Value>) -> Engine {
    let durable: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
    let serving: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
    let producer = Producer::new(durable.clone());
-   let schema = parse_index_schema(get_schema()).unwrap();
+   let schema = parse_index_schema(schema).unwrap();
    let mut transaction = producer.begin_replace("test", Some(schema), Some(1)).await.unwrap();
 
    for document in documents.iter().chain(&list_filler()) {
@@ -460,6 +464,62 @@ async fn query_words_on_two_sides_of_an_empty_position_are_not_adjacent() {
 
    assert_eq!(adjacent, 0.0);
    assert!(proximity > 0.0 && proximity < flat, "{proximity} {flat}");
+}
+
+#[tokio::test]
+async fn pair_terms_form_across_as_many_empty_positions_as_the_variant_allows() {
+   let mut schema = get_schema();
+
+   schema["fields"]["title"]["variants"]["pairs"]["maxEmptyBetween"] = json!(1);
+
+   let engine = build_engine_with(
+      schema,
+      vec![
+         make_document("a", json!(["the", null, "run"])),
+         make_document("b", json!(["the", null, null, "run"])),
+         make_document("c", json!(["the", "walk"])),
+         make_document("d", json!(["the", "swim"])),
+      ],
+   )
+   .await;
+   let request = |tokens: Value| {
+      json!({
+         "tokens": { "forms": tokens },
+         "phrase": { "enabled": false },
+         "boosts": { "title.forms": 1e-9 },
+      })
+   };
+   let scores = list_lexical(&engine, request(json!(["the", "run"]))).await;
+
+   assert!(scores["a"] > 0.1, "{}", scores["a"]);
+   assert!(scores["b"] < 1e-6, "{}", scores["b"]);
+
+   // A query's empty positions change none of its pairs.
+   assert_eq!(list_lexical(&engine, request(json!(["the", null, "run", null]))).await, scores);
+}
+
+#[test]
+fn max_empty_between_is_a_bounded_pair_variant_setting() {
+   let with = |variant: &str, value: Value| {
+      let mut schema = get_schema();
+
+      schema["fields"]["title"]["variants"][variant]["maxEmptyBetween"] = value;
+      parse_index_schema(schema)
+   };
+
+   assert!(with("pairs", json!(0)).is_ok());
+   assert!(with("pairs", json!(8)).is_ok());
+   assert!(with("pairs", json!(9)).is_err());
+   assert!(with("pairs", json!(-1)).is_err());
+   assert!(with("forms", json!(1)).is_err());
+
+   // Left out or 0, the setting is not in the stored schema, so existing schemas and
+   // manifests keep their bytes.
+   let stored = |schema| serde_json::to_string(&schema).unwrap();
+
+   assert!(!stored(parse_index_schema(get_schema()).unwrap()).contains("maxEmptyBetween"));
+   assert!(!stored(with("pairs", json!(0)).unwrap()).contains("maxEmptyBetween"));
+   assert!(stored(with("pairs", json!(1)).unwrap()).contains("\"maxEmptyBetween\":1"));
 }
 
 #[tokio::test]
