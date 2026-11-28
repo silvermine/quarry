@@ -113,7 +113,7 @@ with two attributes.
          "kind": "vector",
          "unit": "child",
          "dims": 1024,
-         "partitioning": { "minRows": 50000, "maxPartitions": 768, "kmeansPasses": 2 }
+         "partitioning": { "minRows": 50000, "maxPartitions": 768, "kmeansPasses": 4 }
       },
       "audiences": {
          "kind": "permission",
@@ -174,7 +174,7 @@ match `[a-z][a-z0-9_]*`. Names that begin with an underscore are reserved for th
 | `indexed` | `keyword` | `true` to write postings under `{field}.kw`, which [`keywordMatch`](ranking.md#keyword-matching) reads. **Planned, not built:** using them to drive a filter's candidates. A filter still needs `fast` |
 | `dims` | `vector` | Dimension count of the embeddings; a multiple of 32 |
 | `rescoreDims` | `vector` | Leading dimensions kept in the int8 rescore rows; at most `dims`, and `dims` when omitted. Keep the default unless the embedding model is trained so that its leading dimensions carry most of the signal ([Vectors](formats/vectors.md#why-int8-rescore-vectors)) |
-| `partitioning` | `vector` | `minRows` (default 50,000), `maxPartitions` (default 768), and `kmeansPasses` (default 2) for the [partition build](formats/vectors.md#partition-build); each can be omitted |
+| `partitioning` | `vector` | `minRows` (default 50,000), `maxPartitions` (default 768), and `kmeansPasses` (default 4) for the [partition build](formats/vectors.md#partition-build); each can be omitted |
 | `similarity` | `vector` | How a request's `vectors` score this field unless the request says otherwise: `weight`, `floor`, and optionally `unknownWordWeight` ([Ranking](ranking.md#similarity-scoring)). None when omitted |
 | `predicate` | `permission` | The permission predicate; the stock one is `subset-match` |
 | `defaultVisibility` | `permission` | `public` or `none`, for documents with no audiences |

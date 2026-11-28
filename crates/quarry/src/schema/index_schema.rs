@@ -1221,7 +1221,7 @@ fn default_max_partitions() -> u32 {
 }
 
 fn default_kmeans_passes() -> u32 {
-   2
+   4
 }
 
 fn default_child() -> Unit {
