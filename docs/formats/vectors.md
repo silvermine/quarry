@@ -72,18 +72,34 @@ its cache, so every query reads only the rows that it rescores.
 
 A scan of every signature is satisfactory for a small field, but the cost increases
 linearly with the row count. The solution is to group similar vectors. At build time,
-similar vectors are grouped into partitions, and one centroid signature represents each
-partition. At query time, the engine compares the query with the centroids (hundreds of
-comparisons), picks the nearest partitions, and scans only those partitions. The number of
-rows scanned (`vectorScanTarget`) is a per-request control. It trades recall, the fraction
-of the true nearest rows found, for latency.
+similar vectors are grouped into partitions, and one centroid represents each partition.
+At query time, the engine compares the query with the centroids (hundreds of comparisons),
+picks the nearest partitions, and scans only those partitions. The number of rows scanned
+(`vectorScanTarget`) is a per-request control. It trades recall, the fraction of the true
+nearest rows found, for latency.
 
 This is an inverted file index (IVF), the standard approach to approximate
 nearest-neighbor search that partitions the space. Quarry builds it with k-means
-clustering that runs directly in Hamming space over the binary signatures. Centroids are
-majority-vote bit patterns, so the build and the search use the same bit arithmetic. Rows
+clustering in sign space: each row is the sign vector of its signature (1 where a bit is
+set, −1 where it is not), and each centroid is an int8 vector over every dimension. Rows
 are stored sorted by partition. Thus each partition is one contiguous range of the binary
 matrix and of the int8 matrix, which is the best shape for ranged reads.
+
+The centroids have these properties for these reasons:
+
+   * **They are real-valued, not bit patterns.** A centroid that keeps how strongly its
+     members agree on each dimension ranks partitions better than a majority-vote bit
+     pattern, which keeps only the sign of that agreement. Queries are frequently short
+     and far from every document, so their nearest rows spread over many partitions, and
+     the partition order is important.
+   * **They come only from the signatures.** A merge copies the signature and the int8
+     copy of each row, not the original vector
+     ([document store](document-store.md#row-groups)). Thus a merge, and every slice of a
+     rebuild, can calculate the partitions again from the data that it has.
+   * **They are deterministic.** Assignment and ranking are exact integer dot products.
+     Each centroid, and the query that ranks them, is quantized with the fixed `f64` rule
+     of the int8 rescore matrix. Thus every builder gets the same partitions, and every
+     query worker gets the same probe order.
 
 By design, Quarry does not use a graph index such as Hierarchical Navigable Small World
 (HNSW). A graph search makes many dependent pointer hops, and each hop must be complete
@@ -162,12 +178,19 @@ ranges.
 
 ## Partition directory (BSVP)
 
-After the header (record count *P*, the number of partitions):
+After the header (format version 2, flags 0, record count *P*, the number of
+partitions):
 
 | Offset | Size | Contents |
 | --- | --- | --- |
 | 16 | 4(*P* + 1) | `u32` offsets[*P* + 1]: offsets[*p*] is the first row of partition *p*, and offsets[*P*] is the row count |
-| 16 + 4(*P* + 1) | *P* × *dims*/8 | *P* centroid signatures, in the binary signature layout |
+| 16 + 4(*P* + 1) | *P* × *dims* | *P* int8 centroids, *dims* `i8` values each |
+
+Builders write only version 2. Readers also read version 1, which builds before int8
+centroids wrote. Version 1 has the same offsets, followed by *P* centroid signatures of
+*dims*/8 bytes each, in the binary signature layout, in place of the int8 centroids. A
+query ranks the partitions of a version 1 directory by Hamming distance from the query
+signature, ascending, with ties to the lower partition.
 
 Partition *p* is rows offsets[*p*] to offsets[*p* + 1] − 1. An empty partition has equal
 offsets. When *P* = 0, the file is absent, and a query scans the field flat. The manifest
@@ -187,14 +210,19 @@ document ordinal, then child index.
       base that is sliced for memory is never left without partitions. For example, a
       hypothetical field of 5,000,000 rows has √rows ≈ 2,236, so with `maxPartitions` =
       768, *P* = 768.
-   2. Seed centroid *p* with the signature of input row ⌊*p* × rows / *P*⌋.
-   3. Do these steps `kmeansPasses` times. Assign every row to its nearest centroid by
-      Hamming distance, with ties to the lowest *p*. After every pass except the last,
-      calculate each centroid again by majority vote: bit *b* is 1 when 2 × (members with
-      bit *b* set) ≥ members. Then seed the centroid of each empty partition again from a
-      row chosen at random, and go through empty partitions in ascending *p*. No reseed
-      follows the last pass, so a partition that is empty after the last pass stays empty
-      (its offsets are equal).
+   2. Seed centroid *p* from input row ⌊*p* × rows / *P*⌋. A row seeds a centroid with its
+      sign vector *s*, where *s*ᵢ is 1 when bit *i* of the signature is set and −1 when it
+      is not, quantized over all *dims* components with the rule of the
+      [int8 rescore matrix](#int8-rescore-matrix-bsvq).
+   3. Do these steps `kmeansPasses` times. Assign every row to the centroid *c* with the
+      greatest score Σᵢ *s*ᵢ *c*ᵢ over all *dims* components, with ties to the lowest *p*.
+      The score is an exact integer. After every pass except the last, calculate each
+      centroid again: sum the sign vectors of its members component by component, and
+      quantize the sums with the same rule. Then seed the centroid of each empty partition
+      again from a row chosen at random, and go through empty partitions in ascending *p*.
+      No reseed follows the last pass, so a partition that is empty after the last pass
+      stays empty (its offsets are equal). The directory keeps the centroids of the last
+      pass.
    4. Stable-sort rows by (partition, input order), and write the binary matrix, int8
       matrix, row map, and directory in that order.
 

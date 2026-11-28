@@ -67,12 +67,14 @@ relative.
 | Offset | Size | Type | Field |
 | --- | --- | --- | --- |
 | 0 | 4 | ASCII | Magic: the file type code below |
-| 4 | 2 | u16 | Format version, currently 1 |
+| 4 | 2 | u16 | Format version of the file type: 1, unless the format of the file type gives another |
 | 6 | 2 | u16 | Flags, type-specific; 0 unless a format says otherwise |
 | 8 | 4 | u32 | Record count; its meaning is given per file type |
 | 12 | 4 | u32 | Reserved, 0 |
 
-No file type defines header flags in format version 1, so the flags field is always 0.
+A file type that uses the flags defines them in its format, as the
+[delete versions](document-store.md#delete-versions-bsdv) file does. In every other file
+type, the flags are 0.
 
 | Magic | File | Record count means | Specified in |
 | --- | --- | --- | --- |
@@ -343,4 +345,7 @@ checksum value, which is the form that S3 reports.
    * Reserved fields are written as zero and ignored on read.
    * New file types and new manifest keys can be added without a version change. A reader
      ignores manifest keys that it does not know.
-   * A change to an existing layout changes the format version of that file type.
+   * A change to an existing layout changes the format version of that file type. A
+     reader can continue to read the earlier versions, as it does for the
+     [partition directory](vectors.md#partition-directory-bsvp). A builder writes only the
+     newest version.

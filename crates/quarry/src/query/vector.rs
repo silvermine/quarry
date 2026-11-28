@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 
 use crate::errors::Result;
-use crate::formats::vectors::{get_int8_similarity, get_signature, hamming, quantize_int8, PartitionDirectory, NO_CHILD};
+use crate::formats::vectors::{
+   get_int8_dot, get_int8_similarity, get_signature, hamming, quantize_int8, Centroids, PartitionDirectory, NO_CHILD,
+};
 use crate::manifest::segment_entry::VectorFieldRecord;
 use crate::query::request::{NormalizedRequest, QueryVector};
 use crate::query::segment_reader::RowRange;
@@ -207,19 +209,39 @@ fn list_nearest_positions_per_document(
    positions
 }
 
-fn rank_partitions(signature: &[u8], centroids: &[u8], offsets: &[u32], width: usize) -> Vec<usize> {
-   let count = offsets.len() - 1;
-   let mut ranked: Vec<(u32, usize)> = (0..count).map(|p| (hamming(signature, &centroids[p * width..(p + 1) * width]), p)).collect();
+/// The query vector, with its signature, for ranking partitions.
+struct ProbeQuery<'a> {
+   values: &'a [f32],
+   signature: &'a [u8],
+}
 
-   // Partitions are distinct, so the unstable sort by (distance, partition) has one
-   // possible result: nearest first, ties by partition.
+/// Rank partitions nearest first, ties by partition: by Hamming distance to signature
+/// centroids, or by descending dot product with int8 centroids.
+fn rank_partitions(query: &ProbeQuery<'_>, centroids: &Centroids, count: usize) -> Vec<usize> {
+   // Partitions are distinct, so each unstable sort by (key, partition) has one possible
+   // result.
+   let mut ranked: Vec<(i64, usize)> = match centroids {
+      Centroids::Signatures(signatures) => {
+         let width = query.signature.len();
+
+         (0..count).map(|p| (i64::from(hamming(query.signature, &signatures[p * width..(p + 1) * width])), p)).collect()
+      }
+      Centroids::Int8(vectors) => {
+         // The centroids have every dimension, so the query is quantized over all of them.
+         let dims = query.values.len();
+         let int8 = quantize_int8(query.values, dims);
+
+         (0..count).map(|p| (-i64::from(get_int8_dot(&int8, &vectors[p * dims..(p + 1) * dims])), p)).collect()
+      }
+   };
+
    ranked.sort_unstable();
-   ranked.into_iter().map(|(_distance, p)| p).collect()
+   ranked.into_iter().map(|(_key, p)| p).collect()
 }
 
 /// The nearest partitions until their row counts reach the probe target, ascending by
 /// first row, or every row for an unpartitioned field.
-fn get_probe_ranges(directory: Option<&PartitionDirectory>, rows: usize, signature: &[u8], width: usize, target: usize) -> Vec<ProbeRange> {
+fn get_probe_ranges(directory: Option<&PartitionDirectory>, rows: usize, query: &ProbeQuery<'_>, target: usize) -> Vec<ProbeRange> {
    let directory = match directory {
       Some(directory) => directory,
       None => return vec![ProbeRange { start: 0, count: rows }],
@@ -228,7 +250,7 @@ fn get_probe_ranges(directory: Option<&PartitionDirectory>, rows: usize, signatu
    let mut ranges: Vec<ProbeRange> = Vec::new();
    let mut scanned = 0usize;
 
-   for p in rank_partitions(signature, &directory.centroids, &directory.offsets, width) {
+   for p in rank_partitions(query, &directory.centroids, directory.offsets.len() - 1) {
       if scanned >= target {
          break;
       }
@@ -249,12 +271,12 @@ fn get_probe_ranges(directory: Option<&PartitionDirectory>, rows: usize, signatu
 async fn choose_probe_ranges(
    segment: &SegmentState,
    record: &VectorFieldRecord,
-   signature: &[u8],
+   query: &ProbeQuery<'_>,
    target: usize,
 ) -> Result<Vec<ProbeRange>> {
    let directory = segment.reader.get_partition_directory(record).await?;
 
-   Ok(get_probe_ranges(directory.as_deref(), record.rows as usize, signature, record.dims as usize / 8, target))
+   Ok(get_probe_ranges(directory.as_deref(), record.rows as usize, query, target))
 }
 
 /// The per-segment budgets: how many rows to keep for rescoring (the oversample) and how
@@ -385,7 +407,8 @@ pub async fn search_segment_vectors(
       epoch_rows as f64,
    );
 
-   let ranges = choose_probe_ranges(segment, record, &signature, target).await?;
+   let probe = ProbeQuery { values: &query.values, signature: &signature };
+   let ranges = choose_probe_ranges(segment, record, &probe, target).await?;
 
    // The probed rows' owners come with their signatures, in the same round, and nearby
    // partitions share reads.
@@ -495,6 +518,59 @@ mod tests {
    }
 
    #[test]
+   fn ranks_int8_centroids_by_descending_dot_product_with_ties_to_the_lower_partition() {
+      // The query quantizes to (114, -57), so the dot products are 57, 399, 399, and -171.
+      let query = ProbeQuery { values: &[2.0, -1.0], signature: &[0; 4] };
+      let centroids = Centroids::Int8(vec![1, 1, 3, -1, 4, 1, -1, 1]);
+
+      assert_eq!(rank_partitions(&query, &centroids, 4), vec![1, 2, 0, 3]);
+
+      // Signature centroids from segments built before int8 centroids still rank by
+      // Hamming distance: 2, 0, 1, and 0 bits from the query.
+      let signatures = Centroids::Signatures([[0b11, 0, 0, 0], [0; 4], [0b100, 0, 0, 0], [0; 4]].concat());
+
+      assert_eq!(rank_partitions(&query, &signatures, 4), vec![1, 3, 2, 0]);
+   }
+
+   #[test]
+   fn probes_the_nearest_partitions_until_the_target_in_row_order() {
+      let directory = PartitionDirectory { offsets: vec![0, 2, 5, 9], centroids: Centroids::Int8(vec![-1, 0, 1, 0, 0, 1]) };
+      let query = ProbeQuery { values: &[1.0, 0.0], signature: &[0; 4] };
+      let starts = |target| get_probe_ranges(Some(&directory), 9, &query, target).iter().map(|r| (r.start, r.count)).collect::<Vec<_>>();
+
+      // The query quantizes to (127, 0): dot products -127, 127, and 0, so partition 1,
+      // then 2, then 0.
+      assert_eq!(starts(1), vec![(2, 3)]);
+      assert_eq!(starts(4), vec![(2, 3), (5, 4)]);
+      assert_eq!(starts(9), vec![(0, 2), (2, 3), (5, 4)]);
+      assert_eq!(get_probe_ranges(None, 9, &query, 1).len(), 1);
+   }
+
+   #[test]
+   fn reads_both_directory_versions_and_probes_each_its_own_way() {
+      use crate::formats::vectors::encode_partition_directory;
+
+      let offsets = vec![0, 2, 5];
+      // Version 1: signature centroids 0 and 3 bits from the query, so partition 0 first.
+      let signatures =
+         PartitionDirectory { offsets: offsets.clone(), centroids: Centroids::Signatures([[0u8; 4], [0b111, 0, 0, 0]].concat()) };
+      // Version 2: int8 centroids with dot products -127 x 3 and 127 x 3, so partition 1.
+      let int8 = PartitionDirectory { offsets, centroids: Centroids::Int8([[-3i8; 32], [3i8; 32]].concat()) };
+      let values = [1.0f32; 32];
+      let query = ProbeQuery { values: &values, signature: &[0; 4] };
+
+      for (directory, version, nearest) in [(signatures, 1u16, 0usize), (int8, 2, 2)] {
+         let bytes = encode_partition_directory(&directory);
+         let parsed = parse_partition_directory(&bytes, 32).unwrap();
+         let first = get_probe_ranges(Some(&parsed), 5, &query, 1)[0].start;
+
+         assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), version);
+         assert_eq!(parsed, directory);
+         assert_eq!(first, nearest);
+      }
+   }
+
+   #[test]
    fn folds_rows_into_documents_by_maximum_similarity_in_first_met_order() {
       let selected = vec![
          SelectedRow { row: 0, document: 5, child: 0 },
@@ -569,7 +645,7 @@ mod tests {
             let depth = result["depth"].as_f64().unwrap();
             let signature = get_signature(&queries[qi]);
             let (oversample, target) = get_budgets(rows as f64, depth, QueryDefaults::default().vector_oversample, 48000.0, epoch_rows);
-            let ranges = get_probe_ranges(Some(&directory), rows, &signature, width, target);
+            let ranges = get_probe_ranges(Some(&directory), rows, &ProbeQuery { values: &queries[qi], signature: &signature }, target);
             let scanned: Vec<&[u8]> =
                ranges.iter().map(|r| &binary[HEADER_SIZE + r.start * width..HEADER_SIZE + (r.start + r.count) * width]).collect();
             let owners: Vec<&[u8]> =

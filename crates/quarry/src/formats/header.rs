@@ -74,8 +74,14 @@ pub struct FileHeader {
 /// Write the 16-byte header that begins every binary object. The record count's meaning
 /// depends on the file type.
 pub fn write_header(writer: &mut ByteWriter, magic: Magic, record_count: u32, flags: u16) {
+   write_header_version(writer, magic, CURRENT_FORMAT_VERSION, record_count, flags);
+}
+
+/// Write a header with a format version of the file type's own, for a file type whose
+/// layout has changed since `CURRENT_FORMAT_VERSION`.
+pub fn write_header_version(writer: &mut ByteWriter, magic: Magic, version: u16, record_count: u32, flags: u16) {
    writer.write_bytes(magic.as_str().as_bytes());
-   writer.write_u16(CURRENT_FORMAT_VERSION);
+   writer.write_u16(version);
    writer.write_u16(flags);
    writer.write_u32(record_count);
    writer.write_u32(0);
@@ -84,6 +90,12 @@ pub fn write_header(writer: &mut ByteWriter, magic: Magic, record_count: u32, fl
 /// Read and check the header at the start of a binary object; fails with `CorruptData`
 /// when the magic code or version is wrong.
 pub fn read_header(bytes: &[u8], expected: Magic) -> Result<FileHeader> {
+   read_header_versions(bytes, expected, &[CURRENT_FORMAT_VERSION])
+}
+
+/// Read and check a header whose file type has several known format versions; fails with
+/// `CorruptData` when the magic code is wrong or the version is not one of `versions`.
+pub fn read_header_versions(bytes: &[u8], expected: Magic, versions: &[u16]) -> Result<FileHeader> {
    let mut reader = ByteReader::new(bytes);
    let magic = reader.read_bytes(4)?;
    let version = reader.read_u16()?;
@@ -94,7 +106,7 @@ pub fn read_header(bytes: &[u8], expected: Magic) -> Result<FileHeader> {
       return Err(QuarryError::CorruptData(format!("expected a {} file but found magic \"{}\"", expected, String::from_utf8_lossy(magic))));
    }
 
-   if version != CURRENT_FORMAT_VERSION {
+   if !versions.contains(&version) {
       return Err(QuarryError::CorruptData(format!("unsupported {} format version {}", expected, version)));
    }
 
@@ -129,6 +141,18 @@ mod tests {
       write_header(&mut writer, Magic::FastValues, 42, 3);
       assert_eq!(writer.as_bytes(), &header("BSFV", 1, 3, 42)[..]);
       assert_eq!(writer.len(), HEADER_SIZE);
+   }
+
+   #[test]
+   fn reads_and_writes_a_file_type_s_own_versions() {
+      let mut writer = ByteWriter::new();
+
+      write_header_version(&mut writer, Magic::PartitionDirectory, 2, 5, 0);
+      assert_eq!(writer.as_bytes(), &header("BSVP", 2, 0, 5)[..]);
+      assert_eq!(read_header_versions(&header("BSVP", 2, 0, 5), Magic::PartitionDirectory, &[1, 2]).unwrap().version, 2);
+      assert_eq!(read_header_versions(&header("BSVP", 1, 0, 5), Magic::PartitionDirectory, &[1, 2]).unwrap().version, 1);
+      assert!(read_header_versions(&header("BSVP", 3, 0, 5), Magic::PartitionDirectory, &[1, 2]).is_err());
+      assert!(read_header(&header("BSVP", 2, 0, 5), Magic::PartitionDirectory).is_err());
    }
 
    #[test]

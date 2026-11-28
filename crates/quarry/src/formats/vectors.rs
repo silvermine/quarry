@@ -1,12 +1,12 @@
 //! Vector field objects (docs/formats/vectors.md): sign signatures, int8 rescore rows,
-//! the row map, and the IVF partition directory, with the deterministic Hamming-space
-//! k-means that builds the partitions.
+//! the row map, and the IVF partition directory, with the deterministic sign-space k-means
+//! that builds the partitions.
 
 use md5::{Digest, Md5};
 
 use crate::errors::{QuarryError, Result};
 use crate::formats::byte_writer::ByteWriter;
-use crate::formats::header::{read_header, write_header, Magic, HEADER_SIZE};
+use crate::formats::header::{read_header, read_header_versions, write_header, write_header_version, Magic, HEADER_SIZE};
 
 pub const NO_CHILD: u32 = 0xffff_ffff;
 
@@ -178,33 +178,57 @@ pub fn parse_row_map(bytes: &[u8]) -> Result<Vec<RowOwner>> {
       .collect())
 }
 
-/// IVF partitions: `offsets[p]` is the first row of partition p, `offsets[P]` the row
-/// count, and `centroids` holds P signatures of dims / 8 bytes each.
+/// The partition directory format version with P signature centroids, which builds before
+/// int8 centroids wrote and readers still read.
+pub const SIGNATURE_CENTROIDS_VERSION: u16 = 1;
+
+/// The partition directory format version with P int8 centroids of dims components.
+pub const INT8_CENTROIDS_VERSION: u16 = 2;
+
+/// A partition directory's centroids, which also decide how a query ranks partitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Centroids {
+   /// P signatures of dims / 8 bytes each, ranked by Hamming distance. Builders no
+   /// longer write them; segments built before int8 centroids still hold them.
+   Signatures(Vec<u8>),
+
+   /// P int8 vectors of dims components each, ranked by dot product with the int8 query.
+   Int8(Vec<i8>),
+}
+
+/// IVF partitions: `offsets[p]` is the first row of partition p, and `offsets[P]` the row
+/// count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionDirectory {
    pub offsets: Vec<u32>,
-   pub centroids: Vec<u8>,
+   pub centroids: Centroids,
 }
 
 pub fn encode_partition_directory(directory: &PartitionDirectory) -> Vec<u8> {
    let partition_count = directory.offsets.len() - 1;
-   let mut writer = ByteWriter::with_capacity(HEADER_SIZE + (4 * directory.offsets.len()) + directory.centroids.len());
+   let (version, centroid_bytes): (u16, Vec<u8>) = match &directory.centroids {
+      Centroids::Signatures(signatures) => (SIGNATURE_CENTROIDS_VERSION, signatures.clone()),
+      Centroids::Int8(vectors) => (INT8_CENTROIDS_VERSION, vectors.iter().map(|value| *value as u8).collect()),
+   };
+   let mut writer = ByteWriter::with_capacity(HEADER_SIZE + (4 * directory.offsets.len()) + centroid_bytes.len());
 
-   write_header(&mut writer, Magic::PartitionDirectory, partition_count as u32, 0);
+   write_header_version(&mut writer, Magic::PartitionDirectory, version, partition_count as u32, 0);
 
    for offset in &directory.offsets {
       writer.write_u32(*offset);
    }
 
-   writer.write_bytes(&directory.centroids);
+   writer.write_bytes(&centroid_bytes);
    writer.into_bytes()
 }
 
 pub fn parse_partition_directory(bytes: &[u8], dims: usize) -> Result<PartitionDirectory> {
-   let header = read_header(bytes, Magic::PartitionDirectory)?;
+   let header = read_header_versions(bytes, Magic::PartitionDirectory, &[SIGNATURE_CENTROIDS_VERSION, INT8_CENTROIDS_VERSION])?;
    let count = header.record_count as usize;
    let centroids_at = HEADER_SIZE + (4 * (count + 1));
-   let end = centroids_at + (count * (dims / 8));
+   let is_int8 = header.version == INT8_CENTROIDS_VERSION;
+   let centroid_width = if is_int8 { dims } else { dims / 8 };
+   let end = centroids_at + (count * centroid_width);
 
    if bytes.len() < end {
       return Err(QuarryError::CorruptData("partition directory is truncated".to_string()));
@@ -215,8 +239,11 @@ pub fn parse_partition_directory(bytes: &[u8], dims: usize) -> Result<PartitionD
    }
 
    let offsets = (0..=count).map(|i| u32_at(bytes, HEADER_SIZE + (4 * i))).collect();
+   let stored = &bytes[centroids_at..end];
+   let centroids =
+      if is_int8 { Centroids::Int8(stored.iter().map(|byte| *byte as i8).collect()) } else { Centroids::Signatures(stored.to_vec()) };
 
-   Ok(PartitionDirectory { offsets, centroids: bytes[centroids_at..end].to_vec() })
+   Ok(PartitionDirectory { offsets, centroids })
 }
 
 /// Deterministic random numbers for partition builds: SplitMix64 seeded with the first
@@ -288,29 +315,94 @@ pub fn get_partition_count(rows: usize, options: &PartitioningOptions) -> usize 
 struct KMeansInput<'a> {
    signatures: &'a [u8],
    rows: usize,
-
-   /// Signature width in bytes.
-   width: usize,
+   dims: usize,
 
    /// Partition count.
    count: usize,
 }
 
-fn assign_rows(input: &KMeansInput<'_>, centroids: &[u8], assignment: &mut [u32]) {
-   let width = input.width;
+/// Expand a signature into its sign vector: 1 where the bit is set, -1 where it is not.
+fn expand_signature(signature: &[u8], signs: &mut [i8]) {
+   for (i, sign) in signs.iter_mut().enumerate() {
+      *sign = if signature[i >> 3] & (1 << (i & 7)) != 0 { 1 } else { -1 };
+   }
+}
+
+/// Get the int8 centroid that one row seeds: its sign vector, quantized as a row is.
+fn get_seed_centroid(signature: &[u8], dims: usize) -> Vec<i8> {
+   let mut signs = vec![0i8; dims];
+
+   expand_signature(signature, &mut signs);
+   quantize_int8(&signs.iter().map(|sign| f32::from(*sign)).collect::<Vec<f32>>(), dims)
+}
+
+/// Get the exact integer dot product of two int8 vectors of equal length.
+#[inline]
+pub fn get_int8_dot(a: &[i8], b: &[i8]) -> i32 {
+   // Independent lanes let the compiler vectorize the sum; integer addition is exact in
+   // any order.
+   let mut lanes = [0i32; 32];
+   let a_wide = a.chunks_exact(32);
+   let b_wide = b.chunks_exact(32);
+   let rest: i32 = a_wide.remainder().iter().zip(b_wide.remainder()).map(|(x, y)| i32::from(*x) * i32::from(*y)).sum();
+
+   for (x, y) in a_wide.zip(b_wide) {
+      for lane in 0..32 {
+         lanes[lane] += i32::from(x[lane]) * i32::from(y[lane]);
+      }
+   }
+
+   lanes.iter().sum::<i32>() + rest
+}
+
+/// Get the dot product of a sign vector (each component 1 or -1) and an int8 vector, the
+/// same integer `get_int8_dot` gives. Each product is at most 127 in magnitude, so a
+/// 16-bit lane holds the sum of 256 of them; summing in blocks of 256 per lane, then in
+/// 32 bits, is exact and lets the compiler use lanes twice as many as 32-bit ones.
+#[inline]
+fn get_sign_dot(signs: &[i8], centroid: &[i8]) -> i32 {
+   const LANES: usize = 32;
+   const BLOCK: usize = LANES * 256;
+
+   let mut total = 0i32;
+
+   for (sign_block, centroid_block) in signs.chunks(BLOCK).zip(centroid.chunks(BLOCK)) {
+      let mut lanes = [0i16; LANES];
+      let sign_wide = sign_block.chunks_exact(LANES);
+      let centroid_wide = centroid_block.chunks_exact(LANES);
+      let rest: i32 =
+         sign_wide.remainder().iter().zip(centroid_wide.remainder()).map(|(sign, value)| i32::from(*sign) * i32::from(*value)).sum();
+
+      for (sign, value) in sign_wide.zip(centroid_wide) {
+         for lane in 0..LANES {
+            lanes[lane] += i16::from(sign[lane]) * i16::from(value[lane]);
+         }
+      }
+
+      total += lanes.iter().map(|lane| i32::from(*lane)).sum::<i32>() + rest;
+   }
+
+   total
+}
+
+fn assign_rows(input: &KMeansInput<'_>, centroids: &[i8], assignment: &mut [u32]) {
+   let KMeansInput { signatures, dims, count, .. } = *input;
+   let width = dims / 8;
+   let mut signs = vec![0i8; dims];
 
    for (row, slot) in assignment.iter_mut().enumerate() {
-      let signature = &input.signatures[row * width..(row + 1) * width];
       let mut best = 0usize;
-      let mut best_distance = u32::MAX;
+      let mut best_score = i32::MIN;
+
+      expand_signature(&signatures[row * width..(row + 1) * width], &mut signs);
 
       // A strict comparison keeps the lowest partition on a tie.
-      for (p, centroid) in centroids.chunks_exact(width).take(input.count).enumerate() {
-         let distance = hamming(signature, centroid);
+      for (p, centroid) in centroids.chunks_exact(dims).take(count).enumerate() {
+         let score = get_sign_dot(&signs, centroid);
 
-         if distance < best_distance {
+         if score > best_score {
             best = p;
-            best_distance = distance;
+            best_score = score;
          }
       }
 
@@ -318,16 +410,16 @@ fn assign_rows(input: &KMeansInput<'_>, centroids: &[u8], assignment: &mut [u32]
    }
 }
 
-fn recompute_centroids(input: &KMeansInput<'_>, assignment: &[u32], random: &mut SplitMix64) -> Vec<u8> {
-   let KMeansInput { signatures, rows, width, count } = *input;
-   let bits = width * 8;
-   let mut bit_counts = vec![0u32; count * bits];
+fn recompute_centroids(input: &KMeansInput<'_>, assignment: &[u32], random: &mut SplitMix64) -> Vec<i8> {
+   let KMeansInput { signatures, rows, dims, count } = *input;
+   let width = dims / 8;
+   let mut bit_counts = vec![0u32; count * dims];
    let mut members = vec![0u32; count];
-   let mut centroids = vec![0u8; count * width];
+   let mut centroids = Vec::with_capacity(count * dims);
 
    for (row, p) in assignment.iter().enumerate().take(rows) {
       let p = *p as usize;
-      let counts = &mut bit_counts[p * bits..(p + 1) * bits];
+      let counts = &mut bit_counts[p * dims..(p + 1) * dims];
 
       members[p] += 1;
 
@@ -335,9 +427,7 @@ fn recompute_centroids(input: &KMeansInput<'_>, assignment: &[u32], random: &mut
          let mut remaining = *byte;
 
          while remaining != 0 {
-            let bit = remaining.trailing_zeros() as usize;
-
-            counts[(byte_index * 8) + bit] += 1;
+            counts[(byte_index * 8) + remaining.trailing_zeros() as usize] += 1;
             remaining &= remaining - 1;
          }
       }
@@ -347,25 +437,30 @@ fn recompute_centroids(input: &KMeansInput<'_>, assignment: &[u32], random: &mut
       if members[p] == 0 {
          let source = random.next_below(rows);
 
-         centroids[p * width..(p + 1) * width].copy_from_slice(&signatures[source * width..(source + 1) * width]);
+         centroids.extend(get_seed_centroid(&signatures[source * width..(source + 1) * width], dims));
          continue;
       }
 
-      for bit in 0..bits {
-         if 2 * u64::from(bit_counts[(p * bits) + bit]) >= u64::from(members[p]) {
-            centroids[(p * width) + (bit >> 3)] |= 1 << (bit & 7);
-         }
-      }
+      // The sum of the members' signs on a dimension is (members with the bit set) minus
+      // (members without it), at most the member count in magnitude. f32 holds it
+      // exactly while a partition has fewer than 2^24 members; past that, the conversion
+      // rounds the same way in every build. The quantization scales away the count.
+      let sums: Vec<f32> =
+         bit_counts[p * dims..(p + 1) * dims].iter().map(|set| ((2 * i64::from(*set)) - i64::from(members[p])) as f32).collect();
+
+      centroids.extend(quantize_int8(&sums, dims));
    }
 
    centroids
 }
 
-/// Partition a field's rows with Hamming-space k-means (docs/formats/vectors.md): seed
-/// centroids from evenly spaced rows, assign each row to its nearest centroid (ties to the
-/// lowest partition), recompute centroids by majority vote between passes, then order
-/// rows stably by partition. The signatures seed the generator that reseeds empty
-/// partitions; the directory is `None` when the field is unpartitioned.
+/// Partition a field's rows with sign-space k-means (docs/formats/vectors.md): each row is
+/// the sign vector of its signature, each centroid an int8 vector. Seed centroids from
+/// evenly spaced rows, assign each row to the centroid with the greatest integer dot
+/// product (ties to the lowest partition), recompute each centroid between passes as the
+/// quantized sum of its members, then order rows stably by partition. The signatures seed
+/// the generator that reseeds empty partitions; the directory is `None` when the field is
+/// unpartitioned.
 pub fn build_partitions(signatures: &[u8], rows: usize, dims: usize, options: &PartitioningOptions) -> PartitionResult {
    let count = get_partition_count(rows, options);
    let width = dims / 8;
@@ -375,14 +470,14 @@ pub fn build_partitions(signatures: &[u8], rows: usize, dims: usize, options: &P
    }
 
    let mut random = SplitMix64::for_signatures(signatures);
-   let input = KMeansInput { signatures, rows, width, count };
-   let mut centroids = vec![0u8; count * width];
+   let input = KMeansInput { signatures, rows, dims, count };
+   let mut centroids = Vec::with_capacity(count * dims);
    let mut assignment = vec![0u32; rows];
 
    for p in 0..count {
       let source = (p * rows) / count;
 
-      centroids[p * width..(p + 1) * width].copy_from_slice(&signatures[source * width..(source + 1) * width]);
+      centroids.extend(get_seed_centroid(&signatures[source * width..(source + 1) * width], dims));
    }
 
    for pass in 0..options.kmeans_passes {
@@ -413,7 +508,7 @@ pub fn build_partitions(signatures: &[u8], rows: usize, dims: usize, options: &P
       *slot += 1;
    }
 
-   PartitionResult { order, directory: Some(PartitionDirectory { offsets, centroids }) }
+   PartitionResult { order, directory: Some(PartitionDirectory { offsets, centroids: Centroids::Int8(centroids) }) }
 }
 
 #[cfg(test)]
@@ -486,11 +581,29 @@ mod tests {
       dir.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
       assert_eq!(
          parse_partition_directory(&dir, 32).unwrap(),
-         PartitionDirectory { offsets: vec![0, 3, 5], centroids: vec![1, 2, 3, 4, 5, 6, 7, 8] }
+         PartitionDirectory { offsets: vec![0, 3, 5], centroids: Centroids::Signatures(vec![1, 2, 3, 4, 5, 6, 7, 8]) }
       );
 
       dir.push(0);
       assert!(parse_partition_directory(&dir, 32).is_err());
+
+      // In format version 2, each centroid has one signed byte per dimension.
+      let mut int8_dir = header(b"BSVP", 1);
+
+      int8_dir[4] = 2;
+
+      for value in [0u32, 4] {
+         int8_dir.extend_from_slice(&value.to_le_bytes());
+      }
+
+      int8_dir.extend((0..32).map(|i| (i as i8 - 16) as u8));
+      assert_eq!(
+         parse_partition_directory(&int8_dir, 32).unwrap(),
+         PartitionDirectory { offsets: vec![0, 4], centroids: Centroids::Int8((0..32).map(|i| i as i8 - 16).collect()) }
+      );
+
+      int8_dir[4] = 3;
+      assert!(parse_partition_directory(&int8_dir, 32).is_err());
    }
 
    #[test]
@@ -515,20 +628,64 @@ mod tests {
    }
 
    #[test]
-   fn builds_partitions_with_reseeding() {
-      let signatures = [0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0x0f, 0, 0, 0, 0xff, 0xff, 0, 0x01];
-      let options = PartitioningOptions { min_rows: 0, max_partitions: 4, kmeans_passes: 3 };
+   fn builds_partitions_in_sign_space_with_int8_centroids() {
+      // Rows 0, 1, and 4 lean to bits 0 to 15; rows 2, 3, and 5 to bits 16 to 31. Seeds
+      // are rows 0 and 3, each sign quantized to 22 (127 / sqrt(32), rounded).
+      let signatures = [0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0xff, 0xff, 0x0f, 0, 0, 0, 0xff, 0x7f];
+      let options = PartitioningOptions { min_rows: 0, max_partitions: 2, kmeans_passes: 2 };
       let result = build_partitions(&signatures, 6, 32, &options);
       let directory = result.directory.unwrap();
+      // Partition 0 sums to 3 on bits 0 to 15, -1 on bits 16 to 19, and -3 on the rest:
+      // norm 16, so 127 x 3 / 16 rounds to 24 and 127 / 16 to 8. Partition 1 sums to -3,
+      // 3 on bits 16 to 30, and 1 on bit 31: norm sqrt(280), so 23 and 8.
+      let first = [vec![24; 16], vec![-8; 4], vec![-24; 12]].concat();
+      let second = [vec![-23; 16], vec![23; 15], vec![8]].concat();
 
-      assert_eq!(result.order, vec![0, 1, 5, 2, 3, 4]);
-      assert_eq!(directory.offsets, vec![0, 2, 3, 5, 6]);
-      assert_eq!(hex::encode(&directory.centroids), "ffff0000ffff00010000ffff0f000000");
+      assert_eq!(result.order, vec![0, 1, 4, 2, 3, 5]);
+      assert_eq!(directory.offsets, vec![0, 3, 6]);
+      assert_eq!(directory.centroids, Centroids::Int8([first, second].concat()));
       assert_eq!(parse_partition_directory(&encode_partition_directory(&directory), 32).unwrap(), directory);
 
       let unpartitioned = build_partitions(&signatures, 6, 32, &PartitioningOptions { min_rows: 7, ..options });
 
       assert_eq!(unpartitioned, PartitionResult { order: vec![0, 1, 2, 3, 4, 5], directory: None });
+   }
+
+   #[test]
+   fn reseeds_empty_partitions_and_leaves_them_empty_after_the_last_pass() {
+      // Identical rows all go to partition 0, so partitions 1 and 2 are reseeded, and a
+      // reseed from an identical row cannot win a tie against partition 0.
+      let signatures = [0x0f, 0, 0xff, 0x80].repeat(4);
+      let options = PartitioningOptions { min_rows: 0, max_partitions: 3, kmeans_passes: 3 };
+      let result = build_partitions(&signatures, 4, 32, &options);
+      let directory = result.directory.unwrap();
+      let seed = get_seed_centroid(&signatures[..4], 32);
+
+      assert_eq!(result.order, vec![0, 1, 2, 3]);
+      assert_eq!(directory.offsets, vec![0, 4, 4, 4]);
+      assert_eq!(directory.centroids, Centroids::Int8(seed.repeat(3)));
+   }
+
+   #[test]
+   fn sign_dot_matches_int8_dot_across_lane_blocks() {
+      let dims = 8192 + 96;
+      let signs: Vec<i8> = (0..dims).map(|i| if (i * 7) % 3 == 0 { 1 } else { -1 }).collect();
+      let extreme = vec![-127i8; dims];
+      let mixed: Vec<i8> = (0..dims).map(|i| ((i * 37) % 255) as i32 - 127).map(|v| v as i8).collect();
+
+      assert_eq!(get_sign_dot(&signs, &extreme), get_int8_dot(&signs, &extreme));
+      assert_eq!(get_sign_dot(&signs, &mixed), get_int8_dot(&signs, &mixed));
+      assert_eq!(get_sign_dot(&vec![1; dims], &vec![127; dims]), 127 * dims as i32);
+   }
+
+   #[test]
+   fn int8_dot_is_exact_over_any_length() {
+      let a: Vec<i8> = (0..70).map(|i| (i as i8).wrapping_mul(3)).collect();
+      let b: Vec<i8> = (0..70).map(|i| 127 - (i as i8)).collect();
+      let expected: i32 = a.iter().zip(&b).map(|(x, y)| i32::from(*x) * i32::from(*y)).sum();
+
+      assert_eq!(get_int8_dot(&a, &b), expected);
+      assert_eq!(get_int8_dot(&[-127; 64], &[-127; 64]), 64 * 16129);
    }
 
    #[test]

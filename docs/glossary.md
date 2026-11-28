@@ -51,7 +51,7 @@ segment. The entry for "term" gives the two meanings.
 | Builder loop | The numbered procedure that one build invocation runs for one index. The procedure repeats until nothing is due or pending | [Builder](builder.md) |
 | Candidate | A document or a child that a retriever found and that the collector examines | [Ranking](ranking.md) |
 | Capability check | Step 4 of the builder loop. A host declares the kinds of epoch that it can run and the time that it has left. A host never claims a kind that it cannot finish in the build limit of that kind. Instead, it builds a delta or exits | [Builder](builder.md#the-builder-loop) |
-| Centroid | The representative binary signature of a vector partition, computed by majority vote of its members | [Vectors](formats/vectors.md) |
+| Centroid | The representative int8 vector of a vector partition, computed from the sign vectors of its members | [Vectors](formats/vectors.md) |
 | Change source | The thing that wakes a builder for an index: S3 event notifications, a file-system watcher, a poller, or the scheduled sweep. Wake-ups are only hints | [Run modes](run-modes.md) |
 | Checksum | The full-object CRC64NVME of each object. The manifest records it as base64 of the big-endian 8-byte value. Reads and mirroring verify it | [Format conventions](formats/README.md) |
 | Child | One entry of a child-unit field, such as a passage. It has a `key` that is unique in its document and an optional `anchor` | [Schema](schema.md) |
@@ -141,7 +141,7 @@ segment. The entry for "term" gives the two meanings.
 | Inverse document frequency (IDF) | A weight that makes rare terms count more | [Lexical](formats/lexical.md) |
 | Inverted file index (IVF) | A structure that divides vectors into groups, each led by a centroid. A query scans only the groups nearest to it | [Vectors](formats/vectors.md) |
 | `k` | The number of results that a request returns. `from + k` must not be more than 1,000 | [Query](query.md) |
-| k-means | A clustering method that repeatedly assigns items to their nearest centroid and then computes the centroids again. Quarry runs it in Hamming space | [Vectors](formats/vectors.md) |
+| k-means | A clustering method that repeatedly assigns items to their nearest centroid and then computes the centroids again. Quarry runs it in sign space, on the sign vectors of the signatures | [Vectors](formats/vectors.md) |
 | k-nearest neighbors (k-NN) | A search that finds the *k* stored vectors nearest to a query vector | [Vectors](formats/vectors.md) |
 | Keyword field | A field of exact string values. It is stored as a fast-value column and, when `indexed`, as postings under `{field}.kw` | [Schema](schema.md) |
 | Keyword match | A bonus for a document that holds one of the exact values of a keyword field. It is read from the indexed postings of the field | [Ranking](ranking.md#keyword-matching) |

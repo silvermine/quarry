@@ -534,7 +534,7 @@ signature, an int8 rescore copy of its leading dimensions, and a row map entry t
 its document and child ([Vector formats](formats/vectors.md)). The engine does these
 steps:
 
-   1. It compares the signature of the query with the centroid of each partition.
+   1. It compares the query with the centroid of each partition.
    2. It probes the nearest partitions until it has scanned sufficient rows.
    3. Among the rows of eligible documents, it keeps a large oversample of the nearest
       signatures.
@@ -550,7 +550,9 @@ setting, so a deployment can tune it without a rebuild.
 ```text
 share      = this segment's rows / the epoch's rows for the field
 oversample = min(rows, max(depth, ⌈vectorOversample × depth × share⌉))
-rank partitions by Hamming(query signature, centroid) ascending, ties to the lower partition
+rank partitions by dot(int8 query over all dims, int8 centroid) descending, ties to the
+   lower partition (by Hamming(query signature, centroid) ascending for a directory of
+   centroid signatures)
 probe partitions in that order until their row counts sum to
    max(6 × oversample, ⌈vectorScanTarget × share⌉)
    (a field with no partition directory is scanned flat: every row)
@@ -586,8 +588,10 @@ reads: read the probed rows' row map entries with their signatures, in the same 
      is multiplied by 127, then divided by the norm of those components, then rounded half
      away from zero, and then clamped to −127…127, in that order. The builder quantizes
      rows in exactly the same way
-     ([int8 rescore matrix](formats/vectors.md#int8-rescore-matrix-bsvq)). The engine
-     rejects a query vector that has a non-finite component (NaN or ±∞).
+     ([int8 rescore matrix](formats/vectors.md#int8-rescore-matrix-bsvq)). The partition
+     probe uses a second int8 query, quantized in the same way over all `dims` components,
+     because the centroids have all of them. The engine rejects a query vector that has a
+     non-finite component (NaN or ±∞).
    * **The defaults** are a scan target of 48,000 rows (`queryDefaults.vectorScanTarget`)
      and an oversample factor of 8 (`queryDefaults.vectorOversample`). The arithmetic is
      as follows. At the default depth of 100, the oversample is 800 rows and 6 × 800 =
