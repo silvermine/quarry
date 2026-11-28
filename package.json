@@ -1,13 +1,18 @@
 {
    "name": "@silvermine/quarry-standards",
    "private": true,
-   "version": "0.0.0",
-   "description": "Documentation and commit-message standards for the Quarry repository; the engine itself is a Cargo workspace.",
+   "version": "0.3.1",
+   "description": "The release version and tools, and the documentation and commit-message standards, of the Quarry repository; the engine itself is a Cargo workspace.",
    "scripts": {
       "check-node-version": "check-node-version --npm 11.11.0 --print",
+      "check-versions": "node scripts/sync-version.mjs --check",
       "commitlint": "commitlint --from ${COMMITLINT_FROM:-HEAD~1} --to ${COMMITLINT_TO:-HEAD}",
       "markdownlint": "markdownlint-cli2",
-      "standards": "npm run markdownlint && npm run commitlint"
+      "release:preview": "silvermine-standardization release preview",
+      "release:prep-changelog": "silvermine-standardization release prep-changelog",
+      "release:finalize": "silvermine-standardization release finalize",
+      "standards": "npm run markdownlint && npm run commitlint && npm run check-versions",
+      "version": "node scripts/sync-version.mjs"
    },
    "author": "Jeremy Thomerson",
    "license": "MIT",
