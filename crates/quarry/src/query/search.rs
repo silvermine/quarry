@@ -954,7 +954,7 @@ async fn find_unknown_word<'a>(
       units.max().unwrap_or(0) < unknown_word.max_units
    });
 
-   Ok(Some(unknown_word).filter(|_| is_unknown))
+   Ok(is_unknown.then_some(unknown_word))
 }
 
 /// Rank the word lists on their own: documents holding every exact token first, then by
