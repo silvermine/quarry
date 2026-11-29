@@ -10,6 +10,7 @@ use futures::future::{try_join, try_join_all};
 use crate::errors::{QuarryError, Result};
 use crate::formats::document_store::Tokens;
 use crate::formats::lexical::dictionary::DictionaryEntry;
+use crate::formats::lexical::pairs::list_neighbor_positions;
 use crate::formats::lexical::postings::{BlockedListHead, POSTINGS_PER_BLOCK};
 use crate::formats::lexical::term_key::get_term_key;
 use crate::formats::token_position::{list_distinct_words, TokenPosition};
@@ -132,7 +133,7 @@ pub fn join_synonym_tokens<'a>(request: &'a NormalizedRequest, synonym_terms: &H
 
 /// List the adjacent word pairs of every variant that has positions in at least one
 /// searched field and two or more query words, in variant order then word order. Two words
-/// with an empty position between them are not adjacent.
+/// are adjacent when at most `phrase.maxEmptyBetween` empty positions are between them.
 pub fn list_phrase_pairs(schema: &IndexSchema, request: &NormalizedRequest, phrase_tokens: &Tokens) -> Vec<PhrasePair> {
    let mut pairs = Vec::new();
 
@@ -150,16 +151,15 @@ pub fn list_phrase_pairs(schema: &IndexSchema, request: &NormalizedRequest, phra
       }
 
       if request.phrase.mode == PhraseMode::Proximity {
-         pairs.extend(list_proximity_pairs(variant, tokens));
+         pairs.extend(list_proximity_pairs(variant, tokens, request.phrase.max_empty_between));
          continue;
       }
 
-      // An empty position between two words keeps them apart, so they make no pair.
-      for window in tokens.windows(2).filter(|window| !window[0].is_empty() && !window[1].is_empty()) {
+      for (first, second) in list_neighbor_positions(tokens, request.phrase.max_empty_between) {
          pairs.push(PhrasePair {
             variant: variant.clone(),
-            first: window[0].tokens().to_vec(),
-            second: window[1].tokens().to_vec(),
+            first: first.tokens().to_vec(),
+            second: second.tokens().to_vec(),
             is_query_adjacent: true,
          });
       }
@@ -200,11 +200,12 @@ fn list_blocks_in_range(head: &BlockedListHead, start: u32, end: u32) -> Vec<usi
 
 /// List proximity pairs: every pair of distinct words, or, for long queries, the pairs of
 /// distinct words at most three apart in the query, so cost stays linear in query length.
-fn list_proximity_pairs(variant: &str, tokens: &[TokenPosition]) -> Vec<PhrasePair> {
+fn list_proximity_pairs(variant: &str, tokens: &[TokenPosition], max_empty_between: usize) -> Vec<PhrasePair> {
    let distinct = list_distinct_words(tokens);
    let max_gap = if distinct.len() > MAX_ALL_PAIRS_TOKENS { 3 } else { distinct.len() };
+   let neighbors: Vec<_> = list_neighbor_positions(tokens, max_empty_between).collect();
    let is_adjacent = |first: &TokenPosition, second: &TokenPosition| {
-      tokens.windows(2).any(|window| window[0].is_same_word(first) && window[1].is_same_word(second))
+      neighbors.iter().any(|(before, after)| before.is_same_word(first) && after.is_same_word(second))
    };
 
    let mut pairs = Vec::new();
@@ -223,11 +224,13 @@ fn list_proximity_pairs(variant: &str, tokens: &[TokenPosition]) -> Vec<PhrasePa
    pairs
 }
 
-/// Get the cheapest co-occurrence cost of two tokens within one unit: the forward gap
-/// minus one when the second follows the first, or the gap itself when it precedes it, so
-/// an exact in-order neighbor costs 0 and a swapped neighbor costs 1. Two tokens at one
-/// position are not in order, so they cost the same as swapped neighbors.
-fn get_pair_cost(first: &[u32], second: &[u32]) -> f64 {
+/// Get the cheapest co-occurrence cost of two tokens within one unit, counting a distance
+/// in steps of up to `step` positions (`phrase.maxEmptyBetween` + 1): the forward steps
+/// minus one when the second follows the first, or the steps themselves when it precedes
+/// it, so an exact in-order neighbor costs 0 and a swapped neighbor costs 1. Two tokens at
+/// one position are not in order, so they cost the same as swapped neighbors.
+fn get_pair_cost(first: &[u32], second: &[u32], step: u32) -> f64 {
+   let steps = |distance: u32| f64::from(distance.div_ceil(step));
    let mut best = f64::INFINITY;
    let mut j = 0;
 
@@ -244,11 +247,11 @@ fn get_pair_cost(first: &[u32], second: &[u32]) -> f64 {
       }
 
       if let Some(&next) = second.get(following) {
-         best = js_min(best, (next as f64) - (position as f64) - 1.0);
+         best = js_min(best, steps(next - position) - 1.0);
       }
 
       if j > 0 {
-         best = js_min(best, (position as f64) - (second[j - 1] as f64));
+         best = js_min(best, steps(position - second[j - 1]));
       }
    }
 
@@ -541,14 +544,19 @@ fn list_shared_units<'a>(first: &'a UnitSlice, second: &'a UnitSlice) -> impl It
    })
 }
 
-fn get_best_unit_cost(first: &UnitSlice, second: &UnitSlice) -> f64 {
-   list_shared_units(first, second).fold(f64::INFINITY, |best, (positions, other)| js_min(best, get_pair_cost(positions, other)))
+fn get_best_unit_cost(first: &UnitSlice, second: &UnitSlice, step: u32) -> f64 {
+   list_shared_units(first, second).fold(f64::INFINITY, |best, (positions, other)| js_min(best, get_pair_cost(positions, other, step)))
 }
 
-fn has_adjacent_positions(first: &UnitSlice, second: &UnitSlice) -> bool {
-   // Positions within a unit ascend, so membership is a binary search.
-   list_shared_units(first, second)
-      .any(|(positions, following)| positions.iter().any(|&position| following.binary_search(&(position + 1)).is_ok()))
+/// Whether the second word follows the first within one step of up to `step` positions,
+/// in some unit.
+fn has_adjacent_positions(first: &UnitSlice, second: &UnitSlice, step: u32) -> bool {
+   // Positions within a unit ascend, so the first following position is a binary search.
+   list_shared_units(first, second).any(|(positions, following)| {
+      positions
+         .iter()
+         .any(|&position| following.get(following.partition_point(|&other| other <= position)).is_some_and(|&next| next - position <= step))
+   })
 }
 
 /// One segment's words and, in proximity mode, the weight of each pair in each field,
@@ -610,6 +618,7 @@ impl SegmentScorer {
       request: &NormalizedRequest,
    ) -> f64 {
       let units = self.list_word_units(candidate, plan);
+      let step = request.phrase.max_empty_between as u32 + 1;
       let mut total_weight = 0.0;
       let mut proximity = 0.0;
       let mut in_order = 0;
@@ -622,11 +631,12 @@ impl SegmentScorer {
                continue;
             };
 
-            let cost = get_best_unit_cost(first, second);
+            let cost = get_best_unit_cost(first, second, step);
             let pair_proximity = if cost < request.phrase.max_gap { 1.0 / (1.0 + cost) } else { 0.0 };
 
             if weight * pair_proximity > best.weight * best.proximity {
-               best = PairScore { weight, proximity: pair_proximity, is_in_order: cost == 0.0 && has_adjacent_positions(first, second) };
+               best =
+                  PairScore { weight, proximity: pair_proximity, is_in_order: cost == 0.0 && has_adjacent_positions(first, second, step) };
             }
 
             best.weight = js_max(best.weight, weight);
@@ -645,15 +655,16 @@ impl SegmentScorer {
 
    /// A candidate's phrase bonus (adjacent mode): (phraseWeight x matchedPairs) /
    /// totalPairs, where a pair matches when, in any searched positions-enabled field, the
-   /// first word is followed immediately by the second within one value or one child.
+   /// second word follows the first within one step within one value or one child.
    fn get_phrase_bonus(&self, candidate: &PhraseCandidate, plan: &WindowPlan<'_>, request: &NormalizedRequest) -> f64 {
       let units = self.list_word_units(candidate, plan);
+      let step = request.phrase.max_empty_between as u32 + 1;
       let matched = plan
          .pair_fields
          .iter()
          .filter(|fields| {
             fields.iter().any(|field| match (units[field.first], units[field.second]) {
-               (Some(first), Some(second)) => has_adjacent_positions(first, second),
+               (Some(first), Some(second)) => has_adjacent_positions(first, second, step),
                _ => false,
             })
          })
@@ -721,23 +732,23 @@ mod tests {
 
    #[test]
    fn pair_cost_rewards_in_order_neighbors() {
-      assert_eq!(get_pair_cost(&[3], &[4]), 0.0);
-      assert_eq!(get_pair_cost(&[4], &[3]), 1.0);
-      assert_eq!(get_pair_cost(&[1, 10], &[5, 20]), 3.0);
-      assert_eq!(get_pair_cost(&[1], &[]), f64::INFINITY);
+      assert_eq!(get_pair_cost(&[3], &[4], 1), 0.0);
+      assert_eq!(get_pair_cost(&[4], &[3], 1), 1.0);
+      assert_eq!(get_pair_cost(&[1, 10], &[5, 20], 1), 3.0);
+      assert_eq!(get_pair_cost(&[1], &[], 1), f64::INFINITY);
    }
 
    #[test]
    fn pair_cost_of_tokens_at_one_position_stays_finite() {
-      assert_eq!(get_pair_cost(&[3], &[3]), 1.0);
-      assert_eq!(get_pair_cost(&[3], &[3, 4]), 0.0);
-      assert_eq!(get_pair_cost(&[3], &[2, 3]), 1.0);
+      assert_eq!(get_pair_cost(&[3], &[3], 1), 1.0);
+      assert_eq!(get_pair_cost(&[3], &[3, 4], 1), 0.0);
+      assert_eq!(get_pair_cost(&[3], &[2, 3], 1), 1.0);
    }
 
    #[test]
    fn proximity_pairs_join_words_and_never_pair_within_one() {
       let tokens: Vec<TokenPosition> = serde_json::from_value(serde_json::json!([["a", "b"], "c", ["b", "a"]])).unwrap();
-      let pairs = list_proximity_pairs("v", &tokens);
+      let pairs = list_proximity_pairs("v", &tokens, 0);
 
       assert_eq!(pairs.len(), 1);
       assert_eq!(pairs[0].first, ["a", "b"]);
@@ -772,7 +783,7 @@ mod tests {
    #[test]
    fn proximity_pairs_mark_query_neighbors() {
       let tokens: Vec<TokenPosition> = ["a", "b", "c", "a"].iter().map(|token| TokenPosition::from(*token)).collect();
-      let pairs = list_proximity_pairs("v", &tokens);
+      let pairs = list_proximity_pairs("v", &tokens, 0);
       let listed: Vec<(&str, &str, bool)> =
          pairs.iter().map(|pair| (pair.first[0].as_str(), pair.second[0].as_str(), pair.is_query_adjacent)).collect();
 
@@ -782,7 +793,7 @@ mod tests {
    #[test]
    fn an_empty_position_keeps_query_words_from_being_neighbors() {
       let tokens: Vec<TokenPosition> = serde_json::from_value(serde_json::json!(["a", null, "b", "c"])).unwrap();
-      let pairs = list_proximity_pairs("v", &tokens);
+      let pairs = list_proximity_pairs("v", &tokens, 0);
       let listed: Vec<(&str, &str, bool)> =
          pairs.iter().map(|pair| (pair.first[0].as_str(), pair.second[0].as_str(), pair.is_query_adjacent)).collect();
 
@@ -790,9 +801,56 @@ mod tests {
    }
 
    #[test]
+   fn pair_cost_counts_steps_across_allowed_empty_positions() {
+      assert_eq!(get_pair_cost(&[0], &[2], 2), 0.0);
+      assert_eq!(get_pair_cost(&[0], &[1], 2), 0.0);
+      assert_eq!(get_pair_cost(&[0], &[4], 2), 1.0);
+      assert_eq!(get_pair_cost(&[0], &[3], 2), 1.0);
+      assert_eq!(get_pair_cost(&[2], &[0], 2), 1.0);
+      assert_eq!(get_pair_cost(&[4], &[0], 2), 2.0);
+      assert_eq!(get_pair_cost(&[3], &[3], 2), 1.0);
+   }
+
+   fn make_units(units: &[(u32, &[u32])]) -> UnitList {
+      let group = Arc::new(units.iter().map(|(_, positions)| positions.to_vec()).collect::<Vec<_>>());
+
+      units.iter().enumerate().map(|(index, (unit, _))| (*unit, UnitPositions { group: group.clone(), index })).collect()
+   }
+
+   #[test]
+   fn adjacency_reaches_one_step_forward_and_never_backward() {
+      let first = make_units(&[(0, &[0, 10]), (3, &[4])]);
+      let after_one_empty = make_units(&[(0, &[2])]);
+      let after_two_empty = make_units(&[(0, &[3])]);
+      let before = make_units(&[(3, &[2])]);
+      let other_unit = make_units(&[(1, &[1])]);
+
+      assert!(!has_adjacent_positions(&first, &after_one_empty, 1));
+      assert!(has_adjacent_positions(&first, &after_one_empty, 2));
+      assert!(!has_adjacent_positions(&first, &after_two_empty, 2));
+      assert!(has_adjacent_positions(&first, &after_two_empty, 3));
+      assert!(!has_adjacent_positions(&first, &before, 3));
+      assert!(!has_adjacent_positions(&first, &other_unit, 3));
+      assert_eq!(get_best_unit_cost(&first, &before, 2), 1.0);
+      assert_eq!(get_best_unit_cost(&first, &other_unit, 2), f64::INFINITY);
+   }
+
+   #[test]
+   fn query_words_are_neighbors_across_as_many_empty_positions_as_allowed() {
+      let tokens: Vec<TokenPosition> = serde_json::from_value(serde_json::json!(["a", null, "b", null, null, "c"])).unwrap();
+      let list = |max_empty_between| -> Vec<bool> {
+         list_proximity_pairs("v", &tokens, max_empty_between).iter().map(|pair| pair.is_query_adjacent).collect()
+      };
+
+      assert_eq!(list(0), vec![false, false, false]);
+      assert_eq!(list(1), vec![true, false, false]);
+      assert_eq!(list(2), vec![true, false, true]);
+   }
+
+   #[test]
    fn proximity_pairs_of_long_queries_stay_nearby() {
       let tokens: Vec<TokenPosition> = (0..10).map(|index| TokenPosition::from(format!("t{index}"))).collect();
-      let pairs = list_proximity_pairs("v", &tokens);
+      let pairs = list_proximity_pairs("v", &tokens, 0);
 
       assert!(pairs.iter().all(|pair| {
          let first: usize = pair.first[0][1..].parse().unwrap();

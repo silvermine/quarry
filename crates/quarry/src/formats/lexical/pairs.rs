@@ -36,25 +36,31 @@ pub fn get_pair_token(first: &str, second: &str) -> String {
    key
 }
 
+/// List the neighbors of one value or child, in order: each two positions that hold
+/// tokens with at most `max_empty_between` empty positions, and nothing else, between them.
+pub fn list_neighbor_positions(
+   positions: &[TokenPosition],
+   max_empty_between: usize,
+) -> impl Iterator<Item = (&TokenPosition, &TokenPosition)> {
+   positions
+      .iter()
+      .enumerate()
+      .filter(|(_, position)| !position.is_empty())
+      .scan(None, move |previous: &mut Option<(usize, &TokenPosition)>, (at, position)| {
+         let neighbor = previous.replace((at, position)).filter(|(was, _)| at - was - 1 <= max_empty_between);
+
+         Some(neighbor.map(|(_, first)| (first, position)))
+      })
+      .flatten()
+}
+
 /// List the pair tokens of one value or child, in order: one position per pair of
-/// neighboring positions that yields a pair, holding a pair for each combination of their
-/// alternatives that has two distinct tokens and includes a common word. Two positions
-/// that hold tokens are neighbors when at most `max_empty_between` empty positions, and
-/// nothing else, are between them. `positions` are the source variant's. Alternatives at
-/// one position never pair with each other.
+/// [neighbors](list_neighbor_positions) that yields a pair, holding a pair for each
+/// combination of their alternatives that has two distinct tokens and includes a common
+/// word. `positions` are the source variant's. Alternatives at one position never pair
+/// with each other.
 pub fn list_text_pairs(positions: &[TokenPosition], common: &HashSet<String>, max_empty_between: usize) -> TokenList {
-   let mut pairs: TokenList = Vec::new();
-   let mut previous: Option<(usize, &TokenPosition)> = None;
-
-   for (at, position) in positions.iter().enumerate().filter(|(_, position)| !position.is_empty()) {
-      if let Some((was, first)) = previous.replace((at, position)) {
-         let is_neighbor = at - was - 1 <= max_empty_between;
-
-         pairs.extend(is_neighbor.then(|| list_position_pairs(first, position, common)).flatten());
-      }
-   }
-
-   pairs
+   list_neighbor_positions(positions, max_empty_between).filter_map(|(first, second)| list_position_pairs(first, second, common)).collect()
 }
 
 /// Get the pair tokens of two positions as one position: every combination of their
@@ -191,6 +197,47 @@ mod tests {
       let positions: TokenList = tokens.iter().map(|token| TokenPosition::from(*token)).collect();
 
       list_query_pairs(&positions, common).into_iter().map(|pair| pair.token).collect()
+   }
+
+   /// The pair tokens as 0.3.1 listed them, before the neighbor rule became shared.
+   fn list_text_pairs_before(positions: &[TokenPosition], common: &HashSet<String>, max_empty_between: usize) -> TokenList {
+      let mut pairs: TokenList = Vec::new();
+      let mut previous: Option<(usize, &TokenPosition)> = None;
+
+      for (at, position) in positions.iter().enumerate().filter(|(_, position)| !position.is_empty()) {
+         if let Some((was, first)) = previous.replace((at, position)) {
+            let is_neighbor = at - was - 1 <= max_empty_between;
+
+            pairs.extend(is_neighbor.then(|| list_position_pairs(first, position, common)).flatten());
+         }
+      }
+
+      pairs
+   }
+
+   #[test]
+   fn text_pairs_are_those_of_before_the_shared_neighbor_rule() {
+      let common = set(&["the", "of", "a"]);
+      let texts = [
+         serde_json::json!([]),
+         serde_json::json!([null, null]),
+         serde_json::json!(["the", "lake"]),
+         serde_json::json!(["the", null, "lake", null, null, "of", "fire"]),
+         serde_json::json!([null, ["the", "a"], null, "lake", "of", null, null, null, "the", "sea", null]),
+         serde_json::json!(["of", "of", ["of", "the"], "lake"]),
+      ];
+
+      for text in texts {
+         let positions = parse(text.clone());
+
+         for max_empty_between in 0..=3 {
+            assert_eq!(
+               list_text_pairs(&positions, &common, max_empty_between),
+               list_text_pairs_before(&positions, &common, max_empty_between),
+               "{text} {max_empty_between}"
+            );
+         }
+      }
    }
 
    #[test]

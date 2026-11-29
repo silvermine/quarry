@@ -7,6 +7,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use quarry::engine::{Engine, EngineOptions};
+use quarry::errors::QuarryError;
 use quarry::producer::producer::Producer;
 use quarry::query::request::SearchRequest;
 use quarry::schema::index_schema::parse_index_schema;
@@ -464,6 +465,166 @@ async fn query_words_on_two_sides_of_an_empty_position_are_not_adjacent() {
 
    assert_eq!(adjacent, 0.0);
    assert!(proximity > 0.0 && proximity < flat, "{proximity} {flat}");
+}
+
+async fn get_phrase_gain_with(engine: &Engine, tokens: Value, mode: &str, max_empty_between: u32, id: &str) -> f64 {
+   let phrase = json!({ "enabled": true, "mode": mode, "weight": 1.0, "maxEmptyBetween": max_empty_between });
+   let with = list_scores(engine, json!({ "tokens": { "forms": tokens }, "phrase": phrase })).await;
+   let without = list_scores(engine, words_only(tokens)).await;
+
+   with[id] - without[id]
+}
+
+#[tokio::test]
+async fn phrase_neighbors_cross_as_many_empty_positions_as_the_request_allows() {
+   let mut documents = vec![
+      make_document("together", json!(["run", "fast"])),
+      make_document("gap", json!(["run", null, "fast"])),
+      make_document("two", json!(["run", null, null, "fast"])),
+      make_document("word", json!(["run", null, "and", null, "fast"])),
+   ];
+
+   documents.extend((0..6).map(|index| make_document(&format!("extra{index}"), json!([format!("extra{index}")]))));
+
+   let engine = build_engine(documents).await;
+   let gapped = json!(["run", null, "fast"]);
+
+   for mode in ["adjacent", "proximity"] {
+      let flat = get_phrase_gain_with(&engine, json!(["run", "fast"]), mode, 0, "together").await;
+      let across = get_phrase_gain_with(&engine, gapped.clone(), mode, 1, "gap").await;
+
+      // One empty position on both sides is a neighbor, as in a text with none.
+      assert!((across - flat).abs() < 1e-9, "{mode} {across} {flat}");
+      assert!(get_phrase_gain_with(&engine, gapped.clone(), mode, 0, "gap").await < flat, "{mode}");
+   }
+
+   assert_eq!(get_phrase_gain_with(&engine, gapped.clone(), "adjacent", 1, "two").await, 0.0);
+   assert_eq!(get_phrase_gain_with(&engine, gapped.clone(), "adjacent", 1, "word").await, 0.0);
+
+   // Distances are in steps, so a word between the two costs one, as two empty positions
+   // between them do.
+   let one_word = get_phrase_gain_with(&engine, gapped.clone(), "proximity", 1, "word").await;
+   let two_empty = get_phrase_gain_with(&engine, gapped.clone(), "proximity", 1, "two").await;
+
+   assert!(one_word > 0.0 && one_word < get_phrase_gain_with(&engine, gapped.clone(), "proximity", 1, "gap").await);
+   assert!((one_word - two_empty).abs() < 1e-9, "{one_word} {two_empty}");
+}
+
+#[tokio::test]
+async fn phrase_max_empty_between_takes_an_integer_from_0_to_8() {
+   let engine = build_engine(vec![make_document("a", json!(["run", "fast"]))]).await;
+   let parse = |value: Value| -> Result<SearchRequest, serde_json::Error> {
+      serde_json::from_value(json!({ "index": "test", "tokens": { "forms": ["run"] }, "phrase": { "maxEmptyBetween": value } }))
+   };
+
+   for value in [json!(0), json!(8), Value::Null] {
+      assert!(engine.search(parse(value.clone()).unwrap()).await.is_ok(), "{value}");
+   }
+
+   for value in [json!(9), json!(1.5), json!(-1)] {
+      let error = engine.search(parse(value.clone()).unwrap()).await.unwrap_err();
+
+      assert!(matches!(error, QuarryError::InvalidRequest(_)), "{value} {error:?}");
+   }
+
+   assert!(parse(json!("1")).is_err());
+}
+
+/// The phrase gain of the gapped text with the gapped query at k = 1 is that of the flat
+/// text with the flat query at k = 0, in both modes.
+async fn assert_same_gain_as_flat(engine: &Engine, flat: (&str, Value), gapped: (&str, Value)) {
+   for mode in ["adjacent", "proximity"] {
+      let expected = get_phrase_gain_with(engine, flat.1.clone(), mode, 0, flat.0).await;
+      let actual = get_phrase_gain_with(engine, gapped.1.clone(), mode, 1, gapped.0).await;
+
+      assert!((actual - expected).abs() < 1e-9, "{mode} {} {actual} {expected}", gapped.0);
+   }
+}
+
+#[tokio::test]
+async fn reversed_and_repeated_words_cross_empty_positions_as_in_a_flat_text() {
+   let mut documents = vec![
+      make_document("flat", json!(["fast", "run"])),
+      make_document("gap", json!(["fast", null, "run"])),
+      make_document("flat-twice", json!(["run", "run", "fast"])),
+      make_document("gap-twice", json!(["run", null, "run", null, "fast"])),
+   ];
+
+   documents.extend((0..6).map(|index| make_document(&format!("extra{index}"), json!([format!("extra{index}")]))));
+
+   let engine = build_engine(documents).await;
+
+   assert_same_gain_as_flat(&engine, ("flat", json!(["run", "fast"])), ("gap", json!(["run", null, "fast"]))).await;
+   assert_same_gain_as_flat(
+      &engine,
+      ("flat-twice", json!(["run", "run", "fast"])),
+      ("gap-twice", json!(["run", null, "run", null, "fast"])),
+   )
+   .await;
+}
+
+#[tokio::test]
+async fn a_child_unit_field_crosses_empty_positions_as_a_document_field_does() {
+   let schema = json!({
+      "fields": {
+         "title": { "kind": "text", "unit": "document", "variants": { "forms": { "weight": 1.0, "positions": true } } },
+         "body": { "kind": "text", "unit": "child", "variants": { "forms": { "weight": 1.0, "positions": true } } },
+      },
+   });
+   let with_child = |id: &str, forms: Value| json!({ "id": id, "fields": { "title": { "forms": [id] } }, "children": [{ "key": "c", "fields": { "body": { "forms": forms } } }] });
+   let mut documents = vec![with_child("flat", json!(["run", "fast"])), with_child("gap", json!(["run", null, "fast"]))];
+
+   documents.extend((0..6).map(|index| with_child(&format!("extra{index}"), json!([format!("extra{index}")]))));
+
+   let engine = build_engine_with(schema, documents).await;
+
+   assert_same_gain_as_flat(&engine, ("flat", json!(["run", "fast"])), ("gap", json!(["run", null, "fast"]))).await;
+}
+
+#[tokio::test]
+async fn a_step_does_not_read_whether_the_positions_between_are_empty() {
+   let mut documents = vec![make_document("together", json!(["run", "fast"])), make_document("word", json!(["run", "and", "fast"]))];
+
+   documents.extend((0..6).map(|index| make_document(&format!("extra{index}"), json!([format!("extra{index}")]))));
+
+   let engine = build_engine(documents).await;
+
+   // A word between costs a step as an empty position does: the option is for texts
+   // with the same number of empty positions at every boundary between two words.
+   for mode in ["adjacent", "proximity"] {
+      let together = get_phrase_gain_with(&engine, json!(["run", "fast"]), mode, 1, "together").await;
+      let word = get_phrase_gain_with(&engine, json!(["run", "fast"]), mode, 1, "word").await;
+
+      assert!((word - together).abs() < 1e-9, "{mode} {word} {together}");
+   }
+}
+
+#[tokio::test]
+async fn the_schema_default_of_phrase_max_empty_between_applies_and_serializes_only_above_0() {
+   let documents = vec![make_document("gap", json!(["run", null, "fast"]))];
+   let mut schema = get_schema();
+
+   schema["queryDefaults"] = json!({ "phraseMaxEmptyBetween": 1 });
+
+   let set = build_engine_with(schema, documents.clone()).await;
+   let unset = build_engine(documents).await;
+   let request =
+      || json!({ "tokens": { "forms": ["run", null, "fast"] }, "phrase": { "enabled": true, "mode": "adjacent", "weight": 1.0 } });
+
+   assert!(list_scores(&set, request()).await["gap"] > list_scores(&unset, request()).await["gap"]);
+
+   let parsed = parse_index_schema(get_schema()).unwrap();
+
+   assert_eq!(parsed.query_defaults.phrase_max_empty_between, 0);
+   assert!(serde_json::to_value(&parsed)
+      .unwrap()
+      .get("queryDefaults")
+      .is_none_or(|defaults| defaults.get("phraseMaxEmptyBetween").is_none()));
+
+   let mut too_large = get_schema();
+
+   too_large["queryDefaults"] = json!({ "phraseMaxEmptyBetween": 9 });
+   assert!(parse_index_schema(too_large).is_err());
 }
 
 #[tokio::test]

@@ -963,9 +963,20 @@ phrase          for each d in the top `window` by fused score (only these can ga
    * Positions are 0-based [token position](producers.md#token-positions) indexes in one
      field value, or in one child for a child-unit field. A word with alternatives
      occupies every position that holds any of them, in the query and in the document, so
-     alternatives add no distance. An [empty position](producers.md#empty-positions) is a
-     position, so it adds one position of distance. Two tokens co-occur only in one value
-     or one child, never across a child boundary.
+     alternatives add no distance. By default, an
+     [empty position](producers.md#empty-positions) is a position, so it adds one position
+     of distance. Two tokens co-occur only in one value or one child, never across a child
+     boundary.
+   * **Empty positions between words.** With `phrase.maxEmptyBetween` = k above 0, both
+     modes count a distance in steps of up to k + 1 positions, in every searched field. In
+     the query, two words with at most k empty positions, and nothing else, between them
+     are neighbors. In a document, a step does not read what is between its two
+     positions, because positions record no emptiness: a word between two others costs
+     the same as an empty position. Thus the option is for texts that have the same
+     number of empty positions, k, at every boundary between two words, such as a text
+     with an empty position at each separator. With k = 1, such a text gets the
+     distances of a text with none. A text that has empty positions only at some
+     boundaries, such as at punctuation, gets its other distances divided by k + 1.
    * **Only the best child counts.** For a child-unit field, both modes look only in the
      best child of the document ([Fusion](#fusion)), which is the child where the query's
      words matched best. For a document with no best child, both modes check every child.
@@ -977,11 +988,12 @@ phrase          for each d in the top `window` by fused score (only these can ga
 
 ```text
 adjacent        pairs = for each positions-enabled variant v with two or more query tokens,
-                   the adjacent pairs (tᵢ, tᵢ₊₁) of tokens[v] where neither is an empty
-                   position;  totalPairs = their count
+                   the pairs (tᵢ, tⱼ) of tokens of tokens[v] with at most k empty positions,
+                   and nothing else, between them, where k = phrase.maxEmptyBetween;
+                   totalPairs = their count
                 a pair of variant v matches if, in any searched field of d (one of the
                    request's fields) with v positions-enabled, some position p of tᵢ has
-                   p + 1 among the positions of tᵢ₊₁ in the same value or child
+                   a position q of tⱼ with p < q ≤ p + k + 1 in the same value or child
                 bonus(d) = (phraseWeight × matchedPairs) / totalPairs
 ```
 
@@ -992,12 +1004,15 @@ pairs           for each positions-enabled variant v with two or more distinct q
                    u₀ … uₙ₋₁ = the distinct words of tokens[v], in order of first occurrence,
                    with no empty positions;
                    every pair (uᵢ, uⱼ) with i < j, or, when n > 8, only those with j − i ≤ 3
-neighbor        a pair is a query neighbor when uⱼ directly follows uᵢ somewhere in tokens[v],
-                   with no empty position between them
-cost            in one value or child, with positions P of uᵢ and Q of uⱼ:
-                   the least, over p in P and q in Q, of q − p − 1 when q > p, p − q when q < p,
-                   or 1 when q = p (an in-order neighbor costs 0, a swapped neighbor or a shared
-                   position 1, and a forward gap of g words costs g, or g + 1 reversed)
+neighbor        a pair is a query neighbor when uⱼ follows uᵢ somewhere in tokens[v], with at
+                   most k = phrase.maxEmptyBetween empty positions, and nothing else, between
+                   them
+cost            in one value or child, with positions P of uᵢ and Q of uⱼ, and steps
+                   s(x) = ⌈x / (k + 1)⌉:
+                   the least, over p in P and q in Q, of s(q − p) − 1 when q > p, s(p − q) when
+                   q < p, or 1 when q = p (an in-order neighbor costs 0, a swapped neighbor or a
+                   shared position 1; a forward distance of s steps costs s − 1, and a reverse
+                   distance of s steps costs s)
 per field       for each searched field f with v positions-enabled whose segment dictionary
                    holds both words:
                    w(f) = idf(uᵢ) + idf(uⱼ), with df from the segment's dictionary entries, the

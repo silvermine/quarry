@@ -483,6 +483,10 @@ pub struct QueryDefaults {
    pub phrase_max_gap: f64,
    #[serde(default = "default_phrase_in_order_share", skip_serializing_if = "is_default_phrase_in_order_share")]
    pub phrase_in_order_share: f64,
+
+   /// Left out of the serialized schema at 0, so that a reader without it reads the same.
+   #[serde(default, skip_serializing_if = "is_zero")]
+   pub phrase_max_empty_between: u32,
    #[serde(default = "default_true", skip_serializing_if = "is_true")]
    pub synonyms_enabled: bool,
    #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -526,6 +530,7 @@ impl Default for QueryDefaults {
          phrase_enabled: true,
          phrase_max_gap: default_phrase_max_gap(),
          phrase_in_order_share: default_phrase_in_order_share(),
+         phrase_max_empty_between: 0,
          synonyms_enabled: true,
          depth: None,
          vector_depth: None,
@@ -852,6 +857,12 @@ fn check_structure(schema: &IndexSchema, problems: &mut Vec<String>) {
    check_range(problems, "queryDefaults.vectorWeight", defaults.vector_weight >= 0.0, "must be at least 0");
    check_range(problems, "queryDefaults.phraseMaxGap", defaults.phrase_max_gap > 0.0, "must be greater than 0");
    check_range(problems, "queryDefaults.phraseInOrderShare", (0.0..=1.0).contains(&defaults.phrase_in_order_share), "must be from 0 to 1");
+   check_range(
+      problems,
+      "queryDefaults.phraseMaxEmptyBetween",
+      defaults.phrase_max_empty_between <= MAX_EMPTY_BETWEEN,
+      &format!("must be an integer from 0 to {MAX_EMPTY_BETWEEN}"),
+   );
    for (path, depth) in [("queryDefaults.depth", defaults.depth), ("queryDefaults.vectorDepth", defaults.vector_depth)] {
       check_range(
          problems,

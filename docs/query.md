@@ -615,6 +615,7 @@ into a vector.
 | `phrase.mode` | `adjacent` rewards query neighbors that appear as neighbors in the typed order; `proximity` rewards every pair of query tokens by how close together it appears, in either order ([Ranking](ranking.md#phrase-rescore)) | `queryDefaults.phraseMode` |
 | `phrase.maxGap` | In `proximity` mode, the co-occurrence cost at which a pair of tokens stops earning a bonus; greater than 0 ([Ranking](ranking.md#proximity-mode)) | `queryDefaults.phraseMaxGap` |
 | `phrase.inOrderShare` | In `proximity` mode, the share of the bonus that rewards exact in-order neighbors, from 0 to 1 | `queryDefaults.phraseInOrderShare` |
+| `phrase.maxEmptyBetween` | For texts with this many empty positions at every boundary between two words: the phrase rescore counts distances in steps of up to this many + 1 positions, in both modes; an integer from 0 to 8 ([Ranking](ranking.md#phrase-rescore)). An engine that does not know the option refuses a request that sends it, so upgrade the engines before the clients send it | `queryDefaults.phraseMaxEmptyBetween` |
 | `synonyms.enabled` | Whether the epoch's [synonym set](synonyms.md) adds alternatives for the request's tokens | `queryDefaults.synonymsEnabled`, `true` by default |
 | `synonyms.weight` | The multiplier on a synonym term's weight, from 0 to 1 ([Synonyms](synonyms.md#scoring)) | `queryDefaults.synonymWeight` |
 | `commonWords` | `score` scores every term; `pairs` leaves the most common words that the query's pair terms cover to those pairs ([Ranking](ranking.md#leaving-common-words-to-their-pairs)) | `queryDefaults.commonWords` |
@@ -680,9 +681,10 @@ The engine never clamps or ignores an out-of-range value.
    * **Empty positions.** Every list of tokens takes `null` entries: `tokens`, `required`,
      `excluded`, and each entry of `requiredAny`. An empty position is no word, so the
      plan, word rules, exact matching, and field matching skip it. In `tokens`, it still
-     takes its place, so two words on its two sides are not adjacent for the phrase checks
-     ([Ranking](ranking.md#empty-positions)). A list of only `null` entries is the same as
-     an empty list. Thus an entry of `requiredAny` with only `null` entries names no word.
+     takes its place, so by default two words on its two sides are not adjacent for the
+     phrase checks ([Ranking](ranking.md#empty-positions)). A list of only `null` entries
+     is the same as an empty list. Thus an entry of `requiredAny` with only `null` entries
+     names no word.
    * **Filters.** A `keyword` field takes one of `anyOf`, `noneOf`, and `startsWith`, each
      an array of strings. With `anyOf`, a document passes when any of its values is in the
      array. With `noneOf`, a document passes when none of its values is in the array, so a

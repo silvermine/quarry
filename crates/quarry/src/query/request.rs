@@ -16,7 +16,7 @@ use crate::producer::format::decode_lenient_base64;
 use crate::query::sort::SortScalar;
 use crate::schema::index_schema::{
    check_field_match, check_minimum_should_match, check_unknown_word, has_text_variant, list_exact_variants, FieldDefinition, IndexSchema,
-   MAX_DEPTH, MAX_RESULTS,
+   MAX_DEPTH, MAX_EMPTY_BETWEEN, MAX_RESULTS,
 };
 pub use crate::schema::index_schema::{
    BelowFloor, CommonWords, FieldMatch, FusionMethod, MatchMode, MinimumShouldMatch, PhraseMode, SortOrder, UnknownWord,
@@ -114,6 +114,8 @@ pub struct PhraseInput {
    pub max_gap: Option<f64>,
    #[serde(default)]
    pub in_order_share: Option<f64>,
+   #[serde(default)]
+   pub max_empty_between: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -411,6 +413,9 @@ pub struct PhraseOptions {
    pub mode: PhraseMode,
    pub max_gap: f64,
    pub in_order_share: f64,
+
+   /// The empty positions that two words may have between them and still be neighbors.
+   pub max_empty_between: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -714,6 +719,7 @@ fn assert_request_values(request: &SearchRequest) -> Result<()> {
    optional_int("phrase.window", phrase.window, 1.0, MAX_DEPTH as f64)?;
    check_range("phrase.weight", phrase.weight, 0.0, unbounded)?;
    check_range("phrase.inOrderShare", phrase.in_order_share, 0.0, 1.0)?;
+   optional_int("phrase.maxEmptyBetween", phrase.max_empty_between, 0.0, f64::from(MAX_EMPTY_BETWEEN))?;
 
    if phrase.max_gap.is_some_and(|gap| gap <= 0.0) {
       return Err(invalid("invalid search request: phrase.maxGap must be greater than 0"));
@@ -1084,6 +1090,7 @@ fn resolve_phrase(request: &SearchRequest, schema: &IndexSchema) -> PhraseOption
       mode: phrase.mode.unwrap_or(defaults.phrase_mode),
       max_gap: phrase.max_gap.unwrap_or(defaults.phrase_max_gap),
       in_order_share: phrase.in_order_share.unwrap_or(defaults.phrase_in_order_share),
+      max_empty_between: phrase.max_empty_between.map_or(defaults.phrase_max_empty_between as usize, |count| count as usize),
    }
 }
 

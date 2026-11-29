@@ -723,8 +723,9 @@ An empty position takes a place in the text, but it is not a word. The rules are
 
    * **Distance counts it.** Phrase distance, the proximity cost, `phrase.maxGap`, and
      the `adjacent` phrase mode all count empty positions
-     ([Phrase rescore](ranking.md#phrase-rescore)). Two words on the two sides of an
-     empty position are never neighbors.
+     ([Phrase rescore](ranking.md#phrase-rescore)). By default, two words on the two
+     sides of an empty position are never neighbors. A request's
+     `phrase.maxEmptyBetween` changes that.
    * **Length does not count it.** The field length that BM25 normalizes by counts only
      the positions that hold a token ([Lexical format](formats/lexical.md#impacts)). Thus
      each variant that the producer sends scores the same with or without empty
@@ -735,6 +736,13 @@ An empty position takes a place in the text, but it is not a word. The rules are
      count only the positions that hold a token.
    * **It breaks pairs.** A [pair term](ranking.md#pair-terms) forms across empty
      positions only as far as the pair variant's `maxEmptyBetween` allows.
+   * **A gap between values must be long enough.** A run of G empty positions between two
+     values stops their pair terms when G is above the pair variant's `maxEmptyBetween`.
+     For the phrase rescore, with a request's `phrase.maxEmptyBetween` = k, the last word
+     of one value and the first word of the next cost ⌈(G + 1) / (k + 1)⌉ − 1. Thus they
+     earn no phrase credit only when G is at least (k + 1) × `phrase.maxGap`, for the
+     largest `maxGap` that a request sends. A gap that stops the credit at k = 0 can earn
+     it at a larger k.
    * **Positions stay as sent.** An empty position at the start moves every later word to
      a higher position. [Highlights](query.md#highlights) report the positions as sent.
      Each empty position in a row adds one position of distance. Empty positions at the
