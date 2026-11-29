@@ -5,6 +5,9 @@ on:
    pull_request:
       branches: [ "master" ]
 
+permissions:
+   contents: read
+
 jobs:
    standards:
       name: Documentation and commit standards
@@ -44,6 +47,9 @@ jobs:
          - name: Checkout repository
            uses: actions/checkout@v4
 
+         - name: Cache Rust builds
+           uses: Swatinem/rust-cache@v2
+
          - name: Check formatting
            run: cargo fmt --all --check
 
@@ -52,3 +58,29 @@ jobs:
 
          - name: Test
            run: cargo test --workspace
+
+   node:
+      name: Node.js binding
+      runs-on: ubuntu-latest
+
+      defaults:
+         run:
+            working-directory: crates/quarry-node
+
+      steps:
+         - name: Checkout repository
+           uses: actions/checkout@v4
+
+         - name: Setup Node.js
+           uses: actions/setup-node@v4
+           with:
+              node-version-file: '.nvmrc'
+
+         - name: Cache Rust builds
+           uses: Swatinem/rust-cache@v2
+
+         - name: Build the binding
+           run: npm run build
+
+         - name: Test
+           run: npm test

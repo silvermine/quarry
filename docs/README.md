@@ -49,7 +49,7 @@ them all.
 
 | Document | What it covers |
 | --- | --- |
-| [Releasing](releasing.md) | The two packages of a release, the accounts that a release needs, and the steps to publish a version |
+| [Releasing](releasing.md) | The two packages of a release, how the Publish workflow publishes them, and the steps to release a version |
 
 ### File formats
 

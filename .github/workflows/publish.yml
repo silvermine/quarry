@@ -1,0 +1,201 @@
+name: Publish
+
+# crates.io and npm trust this file by its name for trusted publishing (see
+# docs/releasing.md). If you rename it, change the name in both registries too.
+on:
+   push:
+      tags:
+         - 'v*.*.*'
+
+permissions:
+   contents: read
+
+jobs:
+   build:
+      name: Build the npm package's binaries
+      # An arm64 Mac builds the binary for macOS, and cross-builds the Linux binaries
+      # against glibc 2.28, as a release from a developer's machine does.
+      runs-on: macos-latest
+
+      steps:
+         - name: Checkout repository
+           uses: actions/checkout@v4
+
+         - name: Setup Node.js
+           uses: actions/setup-node@v4
+           with:
+              node-version-file: '.nvmrc'
+              cache: 'npm'
+
+         - name: Install npm dependencies
+           run: npm ci
+
+         - name: Check that the tag and the release files have one version
+           run: npm run check-versions -- "$GITHUB_REF_NAME"
+
+         - name: Install the Linux cross-build tools
+           run: |
+             rustup target add x86_64-unknown-linux-gnu
+             brew install zig
+             cargo install --locked cargo-zigbuild
+
+         - name: Cache Rust builds
+           uses: Swatinem/rust-cache@v2
+
+         - name: Build the binaries
+           working-directory: crates/quarry-node
+           run: npm run build -- --linux
+
+         - name: Test on macOS
+           working-directory: crates/quarry-node
+           run: npm test
+
+         # An artifact does not keep the executable bit of lambda/bootstrap, but a tar file does.
+         - name: Pack the binaries
+           working-directory: crates/quarry-node
+           run: tar -czf "$RUNNER_TEMP/binaries.tgz" *.node lambda/bootstrap LICENSE
+
+         - name: Upload the binaries
+           uses: actions/upload-artifact@v4
+           with:
+              name: binaries
+              path: ${{ runner.temp }}/binaries.tgz
+              if-no-files-found: error
+
+   test-linux:
+      name: Test the Linux binaries
+      needs: build
+      runs-on: ubuntu-latest
+
+      steps:
+         - name: Checkout repository
+           uses: actions/checkout@v4
+
+         - name: Setup Node.js
+           uses: actions/setup-node@v4
+           with:
+              node-version-file: '.nvmrc'
+
+         - name: Download the binaries
+           uses: actions/download-artifact@v4
+           with:
+              name: binaries
+              path: ${{ runner.temp }}
+
+         - name: Unpack the binaries
+           working-directory: crates/quarry-node
+           run: tar -xzmf "$RUNNER_TEMP/binaries.tgz"
+
+         - name: Check that the binaries need glibc 2.28 or earlier
+           working-directory: crates/quarry-node
+           run: |
+             for binary in quarry-node.linux-x64-gnu.node lambda/bootstrap; do
+                needed=$(objdump -T "$binary" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n 1)
+                echo "$binary needs glibc $needed"
+                if [ "$(printf '%s\n2.28\n' "$needed" | sort -V | tail -n 1)" != "2.28" ]; then
+                   exit 1
+                fi
+             done
+
+         - name: Test on Linux
+           working-directory: crates/quarry-node
+           run: npm test
+
+   publish-crate:
+      name: Publish to crates.io
+      needs: test-linux
+      runs-on: ubuntu-latest
+      permissions:
+         contents: read
+         id-token: write
+
+      steps:
+         - name: Checkout repository
+           uses: actions/checkout@v4
+
+         - name: Cache Rust builds
+           uses: Swatinem/rust-cache@v2
+
+         - name: Authenticate with crates.io
+           id: crates-io-auth
+           uses: rust-lang/crates-io-auth-action@v1
+
+         - name: Publish the crate
+           run: cargo publish -p silvermine-quarry
+           env:
+              CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+
+   publish-npm:
+      name: Publish to npm
+      needs: test-linux
+      runs-on: ubuntu-latest
+      permissions:
+         contents: read
+         id-token: write
+
+      steps:
+         - name: Checkout repository
+           uses: actions/checkout@v4
+
+         - name: Setup Node.js
+           uses: actions/setup-node@v4
+           with:
+              node-version-file: '.nvmrc'
+              registry-url: 'https://registry.npmjs.org'
+
+         - name: Download the binaries
+           uses: actions/download-artifact@v4
+           with:
+              name: binaries
+              path: ${{ runner.temp }}
+
+         # `-m` gives the binaries the time of unpacking, so the package's prepack check
+         # sees that they are newer than the source of the checkout.
+         - name: Unpack the binaries
+           working-directory: crates/quarry-node
+           run: tar -xzmf "$RUNNER_TEMP/binaries.tgz"
+
+         - name: Select the npm dist-tag
+           id: dist-tag
+           run: |
+             if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+                echo "tag=next" >> "$GITHUB_OUTPUT"
+             else
+                echo "tag=latest" >> "$GITHUB_OUTPUT"
+             fi
+
+         - name: Publish the package
+           working-directory: crates/quarry-node
+           run: npm publish --tag "${{ steps.dist-tag.outputs.tag }}"
+
+   github-release:
+      name: Create the GitHub release
+      needs: [ publish-crate, publish-npm ]
+      runs-on: ubuntu-latest
+      permissions:
+         contents: write
+
+      steps:
+         - name: Checkout repository
+           uses: actions/checkout@v4
+
+         - name: Setup Node.js
+           uses: actions/setup-node@v4
+           with:
+              node-version-file: '.nvmrc'
+
+         - name: Create the release
+           env:
+              GH_TOKEN: ${{ github.token }}
+           run: |
+             node scripts/get-release-notes.mjs "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+             options=( --verify-tag --title "$GITHUB_REF_NAME" )
+             if [ -s "$RUNNER_TEMP/notes.md" ]; then
+                options+=( --notes-file "$RUNNER_TEMP/notes.md" )
+             else
+                options+=( --generate-notes )
+             fi
+             if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+                options+=( --prerelease )
+             fi
+             gh release create "$GITHUB_REF_NAME" "${options[@]}"
