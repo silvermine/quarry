@@ -3,6 +3,19 @@
 All notable changes to this project will be documented in this file.
 See [our coding standards][commit-messages] for commit guidelines.
 
+### [0.3.2](https://github.com/silvermine/quarry/compare/v0.3.1...v0.3.2) (2026-11-29)
+
+
+### Features
+
+* let phrase neighbors cross empty positions ([0f4b32b](https://github.com/silvermine/quarry/commit/0f4b32ba50c312cff78da586c0543fbd2d908d66))
+
+
+### Bug Fixes
+
+* satisfy the some_filter lint of Rust 1.100's clippy ([6387058](https://github.com/silvermine/quarry/commit/638705805da5de9597ab8124748f83b8a597af24))
+
+
 ### [0.3.1](https://github.com/silvermine/quarry/compare/v0.3.0...v0.3.1) (2026-11-29)
 
 
