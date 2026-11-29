@@ -1706,6 +1706,10 @@ mod tests {
       const NOW: i64 = 1_793_460_000_000;
       const UNITS: usize = 9;
 
+      /// Above the rows of any one slice of `UNITS` units, and below the rows of the
+      /// whole batch.
+      const MIN_ROWS: u32 = 12;
+
       /// KSUID payloads in a fixed sequence, so two merges of one epoch name their
       /// segments alike.
       #[derive(Default)]
@@ -1762,7 +1766,7 @@ mod tests {
                "title": { "kind": "text", "variants": { "exact": { "weight": 1 }, "pair": { "weight": 1, "pairsOf": "exact" } } },
                "body": { "kind": "text", "unit": "child", "variants": { "exact": { "weight": 1 } } },
                "tags": { "kind": "keyword", "fast": true },
-               "passage": { "kind": "vector", "unit": "child", "dims": 32, "partitioning": { "minRows": 4, "maxPartitions": 3 } },
+               "passage": { "kind": "vector", "unit": "child", "dims": 32, "partitioning": { "minRows": MIN_ROWS, "maxPartitions": 3 } },
                "audiences": { "kind": "permission", "defaultVisibility": "public", "attributes": {} },
             },
             "stored": [ "title" ],
@@ -1987,6 +1991,33 @@ mod tests {
 
          assert_same(&copy.list_written(&base).await, &expected_written, "workers");
          assert_eq!(workers.tasks.load(Ordering::SeqCst), 2 * segments + expected.content.segments.len());
+      }
+
+      /// A merge's documents carry encoded rows instead of vectors, but their batch
+      /// still partitions each slice, as the rebuild's batch does.
+      #[tokio::test]
+      async fn a_merge_partitions_slices_below_min_rows_when_the_batch_reaches_it() {
+         let index = build_index().await;
+         let list_slices = |segments: &[SegmentEntry]| -> Vec<(u32, u32)> {
+            segments
+               .iter()
+               .filter(|segment| segment.kind == SegmentKind::Base)
+               .map(|segment| (segment.vectors["passage"].rows, segment.vectors["passage"].partitions))
+               .collect()
+         };
+         let reference = Copy::of(&index, Arc::new(SequenceRandom::default())).await;
+         let one_pass = one_pass::build_merge(&reference.context(RebuildMode::Single, 0, &UnlimitedHost)).await.unwrap();
+         let copy = Copy::of(&index, Arc::new(SequenceRandom::default())).await;
+         let (merged, _) = merge_to_end(&copy, RebuildMode::Serial, 0, &UnlimitedHost).await;
+
+         for (label, slices) in [
+            ("rebuild", list_slices(&reference.snapshot.manifest.segments)),
+            ("one-pass merge", list_slices(&one_pass.content.segments)),
+            ("merge", list_slices(&merged.content.segments)),
+         ] {
+            assert!(slices.len() >= 2, "{label}: {slices:?}");
+            assert!(slices.iter().all(|&(rows, partitions)| rows < MIN_ROWS && partitions > 0), "{label}: {slices:?}");
+         }
       }
 
       #[tokio::test]

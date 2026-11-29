@@ -144,9 +144,14 @@ impl CorpusCounter {
          let Some(field) = field.as_vector() else {
             continue;
          };
+         // A merge's documents carry their rows encoded instead of as vectors.
          let rows = match field.unit {
-            Unit::Document => u64::from(document.vectors.contains_key(field_name)),
-            Unit::Child => document.children.iter().filter(|child| child.vectors.contains_key(field_name)).count() as u64,
+            Unit::Document => u64::from(document.vectors.contains_key(field_name) || document.vector_rows.contains_key(field_name)),
+            Unit::Child => document
+               .children
+               .iter()
+               .filter(|child| child.vectors.contains_key(field_name) || child.vector_rows.contains_key(field_name))
+               .count() as u64,
          };
 
          *vector_rows.entry_ref(field_name.as_str()).or_default() += rows;
