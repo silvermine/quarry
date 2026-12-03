@@ -487,6 +487,11 @@ pub struct QueryDefaults {
    /// Left out of the serialized schema at 0, so that a reader without it reads the same.
    #[serde(default, skip_serializing_if = "is_zero")]
    pub phrase_max_empty_between: u32,
+
+   /// Left out of the serialized schema when false, so that a reader without it reads the
+   /// same.
+   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+   pub phrase_field_weighted: bool,
    #[serde(default = "default_true", skip_serializing_if = "is_true")]
    pub synonyms_enabled: bool,
    #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -531,6 +536,7 @@ impl Default for QueryDefaults {
          phrase_max_gap: default_phrase_max_gap(),
          phrase_in_order_share: default_phrase_in_order_share(),
          phrase_max_empty_between: 0,
+         phrase_field_weighted: false,
          synonyms_enabled: true,
          depth: None,
          vector_depth: None,

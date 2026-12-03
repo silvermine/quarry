@@ -988,6 +988,19 @@ phrase          for each d in the top `window` by fused score (only these can ga
      A result shows the best child, so the bonus should reward words that are together in
      that child. Also, judged relevance data ranks better with this rule than with the
      best pair in any child.
+   * **Field weights.** By default, a phrase earns the same bonus in every field. With
+     `phrase.fieldWeighted`, both modes multiply the credit of a pair by the share of the
+     field where the pair matched. That share is the weight of the field variant
+     ([Definitions](#definitions)) divided by the highest weight among the field variants
+     that the rescore reads. Thus a phrase in the most-weighted field earns the full
+     credit, and a phrase in a field of half that weight earns half. A boost in the
+     request changes the shares, because it replaces the weight of its variant.
+
+```text
+share           share(f) = 1 by default; with phrase.fieldWeighted, for variant v:
+                   weight of f.v / the highest weight among every searched field variant
+                   that has positions and whose variant gives at least one pair
+```
 
 ### Adjacent mode
 
@@ -996,10 +1009,12 @@ adjacent        pairs = for each positions-enabled variant v with two or more qu
                    the pairs (tᵢ, tⱼ) of tokens of tokens[v] with at most k empty positions,
                    and nothing else, between them, where k = phrase.maxEmptyBetween;
                    totalPairs = their count
-                a pair of variant v matches if, in any searched field of d (one of the
-                   request's fields) with v positions-enabled, some position p of tᵢ has
+                a pair of variant v matches in a searched field f of d (one of the
+                   request's fields) with v positions-enabled if some position p of tᵢ has
                    a position q of tⱼ with p < q ≤ p + k + 1 in the same value or child
-                bonus(d) = (phraseWeight × matchedPairs) / totalPairs
+                credit = the largest share(f) among the fields where the pair matches, or
+                   0 when it matches in none
+                bonus(d) = (phraseWeight × Σ credit over the pairs) / totalPairs
 ```
 
 ### Proximity mode
@@ -1024,14 +1039,14 @@ per field       for each searched field f with v positions-enabled whose segment
                       most common held alternative's for a word with several, and
                       N the segment's units (documents or children), at least df
                    cost(f) = the least cost over d's values or children in f; ∞ if none holds both
-                   prox(f) = 1 / (1 + cost(f)) when cost(f) < phrase.maxGap,
+                   prox(f) = share(f) × (1 / (1 + cost(f))) when cost(f) < phrase.maxGap,
                              otherwise 0
 per pair        w = the largest w(f), or 0 when no field qualifies
                 prox = prox(f) of the field with the largest w(f) × prox(f) above 0 (the
-                   first in request order on a tie), or 0 when there is none; the pair is in
-                   order when that field's cost is 0
+                   first in request order on a tie), or 0 when there is none
+                inOrder = share(f) of that field when its cost is 0, otherwise 0
 shares          proximityShare = Σ w × prox / Σ w over every pair of every variant (0 if Σ w = 0)
-                inOrderShare = in-order query neighbors / query neighbors (0 if none)
+                inOrderShare = Σ inOrder over the query neighbors / query neighbors (0 if none)
 bonus(d)        phraseWeight × ((1 − o) × proximityShare + o × inOrderShare)
                 where o = phrase.inOrderShare, 0.25 by default
 ```

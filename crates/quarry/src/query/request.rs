@@ -116,6 +116,8 @@ pub struct PhraseInput {
    pub in_order_share: Option<f64>,
    #[serde(default)]
    pub max_empty_between: Option<f64>,
+   #[serde(default)]
+   pub field_weighted: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -416,6 +418,9 @@ pub struct PhraseOptions {
 
    /// The empty positions that two words may have between them and still be neighbors.
    pub max_empty_between: usize,
+
+   /// Whether a pair's credit is scaled by the weight of the field where it matched.
+   pub field_weighted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1091,6 +1096,7 @@ fn resolve_phrase(request: &SearchRequest, schema: &IndexSchema) -> PhraseOption
       max_gap: phrase.max_gap.unwrap_or(defaults.phrase_max_gap),
       in_order_share: phrase.in_order_share.unwrap_or(defaults.phrase_in_order_share),
       max_empty_between: phrase.max_empty_between.map_or(defaults.phrase_max_empty_between as usize, |count| count as usize),
+      field_weighted: phrase.field_weighted.unwrap_or(defaults.phrase_field_weighted),
    }
 }
 
