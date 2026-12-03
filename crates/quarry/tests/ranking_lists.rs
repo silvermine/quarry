@@ -1070,3 +1070,37 @@ async fn collapse_keeps_one_result_per_value_and_counts_the_rest() {
       assert!(engine.search(serde_json::from_value(request.clone()).unwrap()).await.is_err(), "{request}");
    }
 }
+
+#[tokio::test]
+async fn a_list_with_no_child_does_not_erase_the_best_child() {
+   let schema = json!({
+      "fields": {
+         "body": { "kind": "text", "unit": "child", "variants": { "exact": { "weight": 1.0 } } },
+         "documentVector": { "kind": "vector", "unit": "document", "dims": DIMS },
+      },
+   });
+   let make = |id: &str, bodies: &[&[&str]], axes: &[usize]| {
+      let children: Vec<Value> = bodies
+         .iter()
+         .enumerate()
+         .map(|(index, body)| json!({ "key": format!("p{index}"), "fields": { "body": { "exact": body } } }))
+         .collect();
+
+      json!({ "id": id, "children": children, "vectors": { "documentVector": encode(&get_axis_vector(axes)) } })
+   };
+   let documents = [
+      make("first", &[&["storm", "storm"]], &[5]),
+      make("second", &[&["storm"]], &[6]),
+      make("third", &[&["calm"], &["storm", "over", "the", "quiet", "harbor", "tonight"]], &[0]),
+   ];
+   let engine = build_engine_with(schema, &documents).await;
+   let vector = json!({ "field": "documentVector", "f32": encode(&get_axis_vector(&[0])) });
+   let request = json!({ "index": "test", "tokens": { "exact": [ "storm" ] }, "vector": vector });
+   let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+   let third = response.hits.iter().find(|hit| hit.id == "third").unwrap();
+
+   // The vector list ranks the document first but names no child; the word list ranks it
+   // third and found its second child.
+   assert_eq!((third.vector.unwrap().rank, third.lexical.unwrap().rank), (1, 3));
+   assert_eq!(third.best_child.as_ref().map(|child| child["key"].clone()), Some(json!("p1")));
+}

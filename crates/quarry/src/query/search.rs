@@ -200,7 +200,8 @@ struct Candidate {
    /// The tier the final order sorts by before score; lower tiers come first.
    tier: u32,
 
-   /// The document's best rank in any list so far, which decides its best child.
+   /// The document's best rank so far in a list that gives it a child, which decides its
+   /// best child.
    best_rank: Option<usize>,
    best_child_index: Option<u32>,
    tie_values: Vec<Option<f64>>,
@@ -233,12 +234,17 @@ impl Candidate {
       }
    }
 
-   /// Take the child of the list that ranks this document best, the earlier list on
-   /// equal ranks.
+   /// Take the child of the list that ranks this document best among the lists that give
+   /// it a child, the earlier list on equal ranks. A list with no child for the document,
+   /// as a document-unit field has none, never replaces a child.
    fn offer_best_child(&mut self, rank: usize, best_child_index: Option<u32>) {
+      let Some(child) = best_child_index else {
+         return;
+      };
+
       if self.best_rank.is_none_or(|best| rank < best) {
          self.best_rank = Some(rank);
-         self.best_child_index = best_child_index;
+         self.best_child_index = Some(child);
       }
    }
 
@@ -430,8 +436,8 @@ fn find_or_add_candidate<'a>(
 }
 
 /// Fuse ranked lists, each document gaining its weighted credit from every list that holds
-/// it (docs/ranking.md#fusion). A document's best child comes from its best-ranked list,
-/// the earlier list on equal ranks.
+/// it (docs/ranking.md#fusion). A document's best child comes from the best-ranked list
+/// that gives it one, the earlier list on equal ranks.
 fn fuse(lists: &[FusedList], view: &EpochView, rrf_k: f64, method: FusionMethod) -> Vec<Candidate> {
    let mut candidates: Vec<Candidate> = Vec::new();
    let mut by_key: HashMap<u64, usize> = HashMap::new();

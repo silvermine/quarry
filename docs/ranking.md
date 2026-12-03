@@ -721,16 +721,21 @@ anything added to the fused score, such as [similarity bonuses](#similarity-scor
 [field matching](#field-matching). [Exact words first](#exact-words-first) always credits
 its word list by rank, because the order of that list is not a score.
 
-**Best child.** The best child of a document is the child behind its better-ranked list
-entry:
+**Best child.** Each list can give a document a child: its lexical best child
+([Document and child scores](#document-and-child-scores)) or its vector best child
+([Vector retrieval](#the-algorithm)). A list gives no child when no child of the document
+has c(*x*) > 0, or when the vector row belongs to the document itself. The best child of a
+document is the child from the list that ranks the document best, among the lists that
+give it a child:
 
-   * Its lexical best child ([Document and child scores](#document-and-child-scores)), if
-     its lexical rank is better
-   * Its vector best child, if its vector rank is better
-   * Its lexical best child, when the ranks are equal
+   * Its lexical best child, if only the lexical list gives a child, or if its lexical
+     rank is better than or equal to its vector rank
+   * Its vector best child, if only the vector list gives a child, or if its vector rank
+     is better
 
-A document has no best child when its chosen list gives none: no child with c(*x*) > 0, or
-a vector row that belongs to the document itself.
+A list that gives no child never removes the child of another list. Thus a document that a
+document-unit vector field ranks first keeps the child that its words matched. A document
+has no best child only when no list gives one.
 
 ## Similarity scoring
 
