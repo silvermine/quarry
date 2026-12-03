@@ -60,6 +60,16 @@ A text variant with `wordCounts: true` has a number column named
 `{field}.{variant}.count`. The column holds the count of distinct tokens of each document,
 in the same format as other number columns.
 
+## Value spans
+
+A text variant with a `valueGap` ([Schema](../schema.md#field-options)) also has a column
+named `{field}.{variant}.values`, in the `keyword` layout without a string table. A
+document's list holds two `u32` values for each value of the field, in text order: the
+position of its first token, and its count of distinct words. A run of at least `valueGap`
+empty positions ends a value, and a value with no token is no value. Thus a value runs
+from its first position to the first position of the next value. An
+[exact word list](../ranking.md#extra-word-lists) reads it.
+
 ## How queries use columns
 
 The collector applies filters before it inserts a candidate. It uses the same column reads

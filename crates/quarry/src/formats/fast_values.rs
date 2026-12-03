@@ -34,6 +34,32 @@ pub fn get_word_count_column(field: &str, variant: &str) -> String {
    format!("{field}.{variant}.count")
 }
 
+/// The fast column holding each document's value spans in a text variant with a
+/// `valueGap` (docs/formats/fast-values.md#value-spans).
+pub fn get_value_span_column(field: &str, variant: &str) -> String {
+   format!("{field}.{variant}.values")
+}
+
+/// Serialize a column of `u32` lists in the `keyword` layout, without a string table: each
+/// document's list, in ordinal order, as given.
+pub fn encode_u32_list_column(values: &[Vec<u32>]) -> Vec<u8> {
+   let total: usize = values.iter().map(Vec::len).sum();
+   let mut writer = ByteWriter::with_capacity(HEADER_SIZE + (4 * (values.len() + 1)) + (4 * total));
+   let mut offset = 0u32;
+
+   write_header(&mut writer, Magic::FastValues, values.len() as u32, 0);
+   writer.write_u32(0);
+   for list in values {
+      offset += list.len() as u32;
+      writer.write_u32(offset);
+   }
+   for value in values.iter().flatten() {
+      writer.write_u32(*value);
+   }
+
+   writer.into_bytes()
+}
+
 /// Serialize a `date` column: milliseconds since the Unix epoch, one `i64` per document,
 /// with the `i64` minimum for a missing value.
 pub fn encode_date_column(values: &[Option<i64>]) -> Vec<u8> {
@@ -90,21 +116,7 @@ where
          distinct
       })
       .collect();
-   let total: usize = per_document.iter().map(Vec::len).sum();
-   let mut writer = ByteWriter::with_capacity(HEADER_SIZE + (4 * (values.len() + 1)) + (4 * total));
-   let mut offset = 0u32;
-
-   write_header(&mut writer, Magic::FastValues, values.len() as u32, 0);
-   writer.write_u32(0);
-   for list in &per_document {
-      offset += list.len() as u32;
-      writer.write_u32(offset);
-   }
-   for id in per_document.iter().flatten() {
-      writer.write_u32(*id);
-   }
-
-   EncodedKeywordColumn { bytes: writer.into_bytes(), strings: strings.into_iter().map(str::to_string).collect() }
+   EncodedKeywordColumn { bytes: encode_u32_list_column(&per_document), strings: strings.into_iter().map(str::to_string).collect() }
 }
 
 /// A parsed fast-value column. The file does not record its kind; the caller passes it

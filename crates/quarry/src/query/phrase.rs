@@ -282,11 +282,37 @@ pub(crate) async fn list_word_positions(
    tokens: &[String],
    range: OrdinalRange,
 ) -> Result<Vec<u32>> {
-   let entries = list_word_entries(segment, field_variant, tokens).await?;
-   let ranges = [range];
-   let lists = try_join_all(entries.iter().map(|entry| read_term_units(segment, entry, &ranges))).await?;
+   let lists = read_word_units(segment, field_variant, tokens, &[range]).await?;
 
    Ok(lists.iter().flatten().flat_map(|(_, positions)| positions.as_slice().iter().copied()).collect())
+}
+
+/// Read each of a word's alternatives' positions in the units of some ranges, which are
+/// disjoint and ascending.
+async fn read_word_units(segment: &SegmentState, field_variant: &str, tokens: &[String], ranges: &[OrdinalRange]) -> Result<Vec<UnitList>> {
+   let entries = list_word_entries(segment, field_variant, tokens).await?;
+
+   try_join_all(entries.iter().map(|entry| read_term_units(segment, entry, ranges))).await
+}
+
+/// List where any of a word's alternatives occurs in a document-unit field variant, for each
+/// of some documents, given in ascending ordinal order; a document that holds none of them
+/// is left out.
+pub(crate) async fn list_document_word_positions(
+   segment: &SegmentState,
+   field_variant: &str,
+   tokens: &[String],
+   ordinals: &[u32],
+) -> Result<HashMap<u32, Vec<u32>>> {
+   let ranges: Vec<OrdinalRange> = ordinals.iter().map(|&ordinal| OrdinalRange { start: ordinal, end: ordinal + 1 }).collect();
+   let lists = read_word_units(segment, field_variant, tokens, &ranges).await?;
+   let mut positions: HashMap<u32, Vec<u32>> = HashMap::new();
+
+   for (unit, held) in lists.iter().flatten() {
+      positions.entry(*unit).or_default().extend_from_slice(held.as_slice());
+   }
+
+   Ok(positions)
 }
 
 /// A term's or word's positions in a window's units, by ascending unit ordinal.

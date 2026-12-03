@@ -602,7 +602,7 @@ into a vector.
 | `requiredAny` | Words of which every result must hold any one form: an array with one entry for each word, each entry the forms of that word as tokens by variant ([Word rules](#word-rules)) | None |
 | `excluded` | Words no result may hold, as tokens by variant ([Word rules](#word-rules)) | None |
 | `minimumShouldMatch` | `variant` and `value`: how many of that variant's query tokens a result must hold ([Word rules](#word-rules)) | `queryDefaults.minimumShouldMatch`, or none |
-| `wordLists` | More word lists to fuse with the main one, each a lexical retrieval of its own `fields` with its own `weight`. An entry also takes `boosts`, `variants` (the variants of `tokens` that it uses), `words` (`any`, or `all` to keep only the documents that hold every word), `filters` (its own, with the request's), `depth`, `rrfK`, `maxHits` (the list is empty when more documents qualify), and `rarityWeighted` ([Ranking](ranking.md#extra-word-lists)) | None. In an entry: the request's `boosts`, every variant, `any`, no filters, the request's `depth` and `fusion.rrfK`, no `maxHits`, and `false` |
+| `wordLists` | More word lists to fuse with the main one, each a lexical retrieval of its own `fields` with its own `weight`. An entry also takes `boosts`, `variants` (the variants of `tokens` that it uses), `words` (`any`; `all` to keep only the documents that hold every word; or `exact` to keep only the documents with a value that holds every word and no other), `filters` (its own, with the request's), `depth`, `rrfK`, `maxHits` (the list is empty when more documents qualify), and `rarityWeighted` ([Ranking](ranking.md#extra-word-lists)) | None. In an entry: the request's `boosts`, every variant, `any`, no filters, the request's `depth` and `fusion.rrfK`, no `maxHits`, and `false` |
 | `filters` | Conditions every returned document must meet, combined with AND | None |
 | `facets` | Fast fields to count the candidates by; see [facets](#facets) | None |
 | `sort` | Fast fields to order results by, each `field` with an `order` of `asc` (the default) or `desc`; see [sort](#sort) | Score order |
@@ -678,12 +678,13 @@ The engine never clamps or ignores an out-of-range value.
    * **Extra word lists.** `wordLists` has at most 20 entries. Each entry has `fields`, at
      least one text field and each at most once, and a `weight` that is finite and at
      least 0. `boosts` name field variants of the schema and are greater than 0.
-     `variants` names text variants of the schema, each at most once. `words` is `any` or
-     `all`. `filters` obey the rules of the request's `filters`, and the limits below.
-     `depth` and `maxHits` are integers from 1 to 10,000. `rrfK` is finite and at least 0.
-     `rarityWeighted` needs `words` to be `all`. With `words` set to `all`, each of the
-     entry's variants that has tokens in the request must have the same number of
-     positions ([Ranking](ranking.md#extra-word-lists)).
+     `variants` names text variants of the schema, each at most once. `words` is `any`,
+     `all`, or `exact`. With `exact`, one of the entry's fields has a variant of the entry
+     with `wordCounts`. `filters` obey the rules of the request's `filters`, and the
+     limits below. `depth` and `maxHits` are integers from 1 to 10,000. `rrfK` is finite
+     and at least 0. `rarityWeighted` needs `words` to be `all` or `exact`. With either,
+     each of the entry's variants that has tokens in the request must have the same number
+     of positions ([Ranking](ranking.md#extra-word-lists)).
    * **Recency rules.** `recency.field` must be a fast `date` field, and
      `recency.appliesTo.field` a fast `keyword` field with at least one value in `anyOf`.
      `steps` has at most 100 entries. Each `before` is an ISO 8601 date or date-time, in

@@ -30,6 +30,9 @@ pub const MAX_RESULTS: usize = 1000;
 /// it.
 pub const MAX_EMPTY_BETWEEN: u32 = 8;
 
+/// The longest run of empty positions a schema can name as the end of a value.
+pub const MAX_VALUE_GAP: u32 = 1_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum Unit {
@@ -53,6 +56,11 @@ pub struct Variant {
    /// document-unit field can have it.
    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
    pub word_counts: bool,
+
+   /// With word counts: a run of at least this many empty positions ends one value of the
+   /// field and starts the next, and each value keeps its own word count.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub value_gap: Option<u32>,
 
    /// Makes this a pair variant derived by the builder from the named source variant.
    #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1131,6 +1139,14 @@ fn check_ranking_defaults(schema: &IndexSchema, problems: &mut Vec<String>) {
    for (name, field) in &schema.fields {
       if field.as_text().is_some_and(|text| text.unit == Unit::Child && text.variants.values().any(|variant| variant.word_counts)) {
          problems.push(format!("child-unit field {name} cannot keep wordCounts"));
+      }
+
+      for (variant, config) in field.as_text().iter().flat_map(|text| text.variants.iter()) {
+         let is_valid_gap = config.value_gap.is_none_or(|gap| config.word_counts && config.positions && (1..=MAX_VALUE_GAP).contains(&gap));
+
+         if !is_valid_gap {
+            problems.push(format!("valueGap on {name}.{variant} needs wordCounts, positions, and a value from 1 to {MAX_VALUE_GAP}"));
+         }
       }
 
       let Some(similarity) = field.as_vector().and_then(|vector| vector.similarity) else {

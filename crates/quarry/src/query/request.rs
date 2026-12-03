@@ -242,6 +242,16 @@ pub enum WordListWords {
 
    /// Every word, each in any of its forms.
    All,
+
+   /// Every word and no other word, in one value of a field whose variant keeps word counts.
+   Exact,
+}
+
+impl WordListWords {
+   /// Whether a document must hold every word of the query.
+   pub fn is_all(self) -> bool {
+      self != WordListWords::Any
+   }
 }
 
 /// One more word list for the request to fuse (docs/ranking.md#extra-word-lists).
@@ -1228,7 +1238,7 @@ pub fn to_exact_request(request: &NormalizedRequest) -> NormalizedRequest {
 /// fields, and weights, and no vector. An all-words list scores every word, so that each
 /// document it allows has a score.
 pub fn to_word_list_request(request: &NormalizedRequest, list: &WordList, depth: usize) -> NormalizedRequest {
-   let is_all = list.words == WordListWords::All;
+   let is_all = list.words.is_all();
 
    NormalizedRequest {
       tokens: list.list_tokens(&request.tokens),
@@ -1312,8 +1322,19 @@ fn resolve_word_list(
       return Err(invalid(format!("a word list names an unknown variant: {variant}")));
    }
 
-   if input.rarity_weighted == Some(true) && words != WordListWords::All {
-      return Err(invalid("a word list is rarityWeighted only with words all"));
+   if input.rarity_weighted == Some(true) && !words.is_all() {
+      return Err(invalid("a word list is rarityWeighted only with words all or exact"));
+   }
+
+   let is_counted = |name: &String| {
+      let text = schema.as_text(name);
+      let is_used = |variant: &String| variants.is_empty() || variants.contains(variant);
+
+      text.is_some_and(|text| text.variants.iter().any(|(variant, config)| config.word_counts && is_used(variant)))
+   };
+
+   if words == WordListWords::Exact && !input.fields.iter().any(is_counted) {
+      return Err(invalid("a word list with words exact needs a field whose variant keeps wordCounts"));
    }
 
    let list = WordList {
@@ -1334,8 +1355,8 @@ fn resolve_word_list(
    let mut lengths = list.list_tokens(tokens).into_values().map(|positions| positions.len()).filter(|length| *length > 0);
    let first = lengths.next();
 
-   if words == WordListWords::All && lengths.any(|length| Some(length) != first) {
-      return Err(invalid("a word list with words all needs the same number of positions in each of its variants' tokens"));
+   if words.is_all() && lengths.any(|length| Some(length) != first) {
+      return Err(invalid("a word list with words all or exact needs the same number of positions in each of its variants' tokens"));
    }
 
    Ok(list)

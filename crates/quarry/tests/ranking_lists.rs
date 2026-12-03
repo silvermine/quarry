@@ -1604,3 +1604,132 @@ async fn a_recency_rule_needs_a_date_field_and_ordered_steps() {
 
    assert!(parse_index_schema(schema).is_err());
 }
+
+fn get_valued_schema() -> Value {
+   json!({
+      "fields": {
+         "phrases": {
+            "kind": "text",
+            "unit": "document",
+            "variants": { "exact": { "weight": 1.0, "positions": true, "wordCounts": true, "valueGap": 2 } },
+         },
+         "title": { "kind": "text", "unit": "document", "variants": { "exact": { "weight": 1.0, "wordCounts": true } } },
+      },
+   })
+}
+
+fn make_valued(id: &str, phrases: Value, title: &[&str]) -> Value {
+   json!({ "id": id, "fields": { "phrases": { "exact": phrases }, "title": { "exact": title } } })
+}
+
+/// List the documents an extra word list holds, sorted by ID.
+async fn list_word_list_ids(engine: &Engine, mut request: Value) -> Vec<String> {
+   request["index"] = json!("test");
+
+   let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+   let mut ids: Vec<String> = response
+      .hits
+      .iter()
+      .filter(|hit| hit.word_lists.as_ref().is_some_and(|lists| lists[0].is_some()))
+      .map(|hit| hit.id.clone())
+      .collect();
+
+   ids.sort();
+   ids
+}
+
+#[tokio::test]
+async fn an_exact_word_list_keeps_documents_with_a_value_of_only_the_query_words() {
+   let engine = build_engine_with(
+      get_valued_schema(),
+      &[
+         make_valued("only", json!(["solar", "panels"]), &["other"]),
+         make_valued("longer", json!(["solar", "panels", "roof"]), &["other"]),
+         make_valued("split", json!(["solar", null, null, "panels"]), &["other"]),
+         make_valued("second", json!(["green", "roof", null, null, "panels", "solar"]), &["other"]),
+         make_valued("inner-gap", json!(["solar", null, "panels"]), &["other"]),
+         make_valued("forms", json!([["solar", "sun"], "panels"]), &["other"]),
+      ],
+   )
+   .await;
+   let request = |tokens: Value| json!({ "tokens": { "exact": tokens }, "wordLists": [ { "fields": [ "phrases" ], "weight": 1.0, "words": "exact" } ] });
+
+   // A gap shorter than valueGap stays inside one value; words of two values never match
+   // together; a value matches in any order and through any form of a word.
+   assert_eq!(list_word_list_ids(&engine, request(json!(["solar", "panels"]))).await, vec!["forms", "inner-gap", "only", "second"]);
+   assert_eq!(list_word_list_ids(&engine, request(json!(["sun", "panels"]))).await, vec!["forms"]);
+   assert_eq!(list_word_list_ids(&engine, request(json!(["panels"]))).await, vec!["split"]);
+}
+
+#[tokio::test]
+async fn an_exact_word_list_treats_a_field_without_a_value_gap_as_one_value() {
+   let engine = build_engine_with(
+      get_valued_schema(),
+      &[
+         make_valued("whole", json!(["x"]), &["solar", "panels"]),
+         make_valued("more", json!(["x"]), &["solar", "panels", "roof"]),
+         make_valued("repeat", json!(["x"]), &["panels", "solar", "panels"]),
+      ],
+   )
+   .await;
+   let request = json!({
+      "tokens": { "exact": [ "solar", "panels" ] },
+      "wordLists": [ { "fields": [ "title" ], "weight": 1.0, "words": "exact", "rarityWeighted": true } ],
+   });
+
+   assert_eq!(list_word_list_ids(&engine, request).await, vec!["repeat", "whole"]);
+}
+
+#[tokio::test]
+async fn alternatives_at_one_position_cover_one_word_of_a_value() {
+   let mut schema = get_valued_schema();
+
+   schema["fields"]["label"] =
+      json!({ "kind": "text", "unit": "document", "variants": { "exact": { "weight": 1.0, "positions": true, "wordCounts": true } } });
+
+   let forms = json!([["solar", "sun"], "panels"]);
+   let mut document = make_valued("forms", forms.clone(), &["x"]);
+
+   document["fields"]["title"]["exact"] = forms.clone();
+   document["fields"]["label"] = json!({ "exact": forms });
+
+   let engine = build_engine_with(schema, &[document]).await;
+   let request = |field: &str, tokens: Value| json!({ "tokens": { "exact": tokens }, "wordLists": [ { "fields": [ field ], "weight": 1.0, "words": "exact" } ] });
+
+   // "solar" and "sun" are one word of the value, so "panels" is left over. A field with
+   // positions can tell, with or without a value gap; one without positions cannot.
+   assert!(list_word_list_ids(&engine, request("phrases", json!(["solar", "sun"]))).await.is_empty());
+   assert!(list_word_list_ids(&engine, request("label", json!(["solar", "sun"]))).await.is_empty());
+   assert_eq!(list_word_list_ids(&engine, request("label", json!(["sun", "panels"]))).await, vec!["forms"]);
+   assert_eq!(list_word_list_ids(&engine, request("title", json!(["solar", "sun"]))).await, vec!["forms"]);
+}
+
+#[tokio::test]
+async fn exact_words_need_word_counts_and_a_value_gap_needs_positions() {
+   let engine = build_engine(&[make_document("a", "harbor", &[], &[0], &[0])]).await;
+   let schema = get_schema();
+   let mut uncounted = schema.clone();
+
+   uncounted["fields"]["title"]["variants"]["exact"]["wordCounts"] = json!(false);
+
+   let engine_uncounted = build_engine_with(uncounted, &[make_document("a", "harbor", &[], &[0], &[0])]).await;
+   let request = json!({
+      "index": "test",
+      "tokens": { "exact": [ "harbor" ] },
+      "wordLists": [ { "fields": [ "title" ], "weight": 1.0, "words": "exact" } ],
+   });
+
+   assert!(engine.search(serde_json::from_value(request.clone()).unwrap()).await.is_ok());
+   assert!(engine_uncounted.search(serde_json::from_value(request).unwrap()).await.is_err());
+
+   let mut no_positions = get_valued_schema();
+
+   no_positions["fields"]["phrases"]["variants"]["exact"]["positions"] = json!(false);
+
+   let mut no_counts = get_valued_schema();
+
+   no_counts["fields"]["phrases"]["variants"]["exact"]["wordCounts"] = json!(false);
+
+   assert!(parse_index_schema(no_positions).is_err());
+   assert!(parse_index_schema(no_counts).is_err());
+}

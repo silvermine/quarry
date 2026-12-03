@@ -1,5 +1,6 @@
 pub mod collapse;
 pub mod exact;
+pub mod exact_value;
 pub mod facets;
 pub mod field_match;
 pub mod get;

@@ -873,6 +873,8 @@ do these things:
 
    * Rank one field alone, such as a title, or a field of phrases that editors chose.
    * Keep only the documents that hold every word of the query.
+   * Keep only the documents with a value that holds the query's words and no other words,
+     such as a title or a chosen phrase that equals the query.
    * Rank the documents that pass its own filters. With one entry for each category, one
      request returns the best documents of each category.
 
@@ -886,6 +888,9 @@ words           for an all-words entry: one word for each position that holds a 
 holds           d holds a word when any field of the entry, in d or in any child of d, holds
                    any form of the word in the variant of that form
 holders         for an all-words entry: the documents that hold every word
+                for an exact entry: the documents d for which, in some field f of the entry
+                   and some variant v of the entry with wordCounts, one value of f.v holds
+                   every distinct query word of v and has as many distinct words as v has
 list            a lexical list of the entry's fields, tokens, and weights: the eligible
                    documents (for an all-words entry, only holders) by s(d) descending, then
                    index-wide ordinal ascending
@@ -913,6 +918,24 @@ fused(d)        += (weight × rarity) × credit(d), where credit(d) is that of t
      because the rule is about the words themselves. An all-words list scores every term:
      it never leaves a [common word](#leaving-common-words-to-their-pairs) to its pairs,
      so that each holder has a score.
+   * **Exact values.** A field can hold several values, such as the titles or chosen
+     phrases of one document. The producer separates them with
+     [empty positions](producers.md#empty-positions), and the engine never sees the other
+     words of a value. Thus the boundary and the word count of each value must come from
+     the build: the variant's `valueGap` ([Schema](schema.md#field-options)) names the
+     shortest run of empty positions that ends a value, and the builder records the first
+     position and the distinct word count of each value
+     ([value spans](formats/fast-values.md#value-spans)). A variant with `wordCounts` and
+     no `valueGap` is one value. A query word is held when the value holds any of its
+     alternatives, so the test compares tokens, not text, and works the same for a
+     language without spaces. Each query word needs a position of its own in the value, so
+     two query words that are alternatives at one position cover one word of the value. A
+     variant without `positions` cannot tell this, so there such query words count as two
+     words. Also, a value that repeats one position's alternatives gives each of those
+     query words its own position: the query `["solar","sun"]` matches the value
+     `[["solar","sun"],"panels",["solar","sun"]]`, which has two distinct words. A segment
+     built without the column holds no exact match. The list scores its holders as an
+     all-words list does, and `rarityWeighted` counts them.
    * **The gate.** A match in a short field says much when few documents have it, and
      little when thousands have it. With `maxHits`, a list that more than `maxHits`
      documents qualify for adds nothing. The gate counts eligible documents, so it can
@@ -926,9 +949,11 @@ fused(d)        += (weight × rarity) × credit(d), where credit(d) is that of t
      does not depend on the caller or on a filter. An entry can use the gate, the scale,
      or both.
    * **Reads.** An all-words entry reads the postings of each word whole, in the fields of
-     the entry, as a [word rule](query.md#word-rules) does. An entry with filters reads
-     the fast-value columns of its own filters. The lists run in the same rounds as the
-     main list.
+     the entry, as a [word rule](query.md#word-rules) does. An exact entry also reads the
+     word count or value span column of each variant that it tests, and, for a variant
+     with a `valueGap`, the positions of its words in the documents that have a value of
+     the right size. An entry with filters reads the fast-value columns of its own
+     filters. The lists run in the same rounds as the main list.
 
 ## Exact words first
 

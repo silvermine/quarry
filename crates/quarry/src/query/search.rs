@@ -22,6 +22,7 @@ use crate::manifest::segment_entry::{get_row_group_record, SegmentEntry};
 use crate::metrics::read_context::{run_with_read_stats, ReadStats};
 use crate::query::collapse::{collapse, list_collapse_keys};
 use crate::query::exact::{list_exact_matches, ExactCandidate};
+use crate::query::exact_value::list_exact_value_holders;
 use crate::query::facets::{count_facets, FacetCounts};
 use crate::query::field_match::list_field_match_bonuses;
 use crate::query::highlight::{list_highlights, Highlight};
@@ -471,11 +472,13 @@ async fn get_word_list(
 
    let (holders, terms) = try_join(
       async {
-         if list.words != WordListWords::All {
-            return Ok(None);
+         match list.words {
+            WordListWords::Any => Ok(None),
+            WordListWords::All => {
+               list_documents_holding_all(segments, schema, &list_request, &list_word_forms(&list_request.tokens)).await.map(Some)
+            }
+            WordListWords::Exact => list_exact_value_holders(segments, schema, &list_request).await.map(Some),
          }
-
-         list_documents_holding_all(segments, schema, &list_request, &list_word_forms(&list_request.tokens)).await.map(Some)
       },
       plan_terms(segments, schema, &list_request, synonym_terms),
    )
