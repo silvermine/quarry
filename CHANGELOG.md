@@ -3,6 +3,21 @@
 All notable changes to this project will be documented in this file.
 See [our coding standards][commit-messages] for commit guidelines.
 
+## [0.4.0](https://github.com/silvermine/quarry/compare/v0.3.2...v0.4.0) (2026-12-03)
+
+
+### Features
+
+* add extra word lists to a request ([c1ba107](https://github.com/silvermine/quarry/commit/c1ba10789218c8c1c40bb4f6f046edb9f8481fee))
+* add the scoreShare fusion method ([a8562b6](https://github.com/silvermine/quarry/commit/a8562b605e3142310d144d87d6e5547c209a2690))
+* let the phrase bonus follow field weights ([2ea9867](https://github.com/silvermine/quarry/commit/2ea986737f01138e29dcd396d2fa47f4fb77781a))
+
+
+### Bug Fixes
+
+* keep a best child when a better list has none ([33e2fe7](https://github.com/silvermine/quarry/commit/33e2fe7af1ddc2c90598e9c0cd59a3977e70077c))
+
+
 ### [0.3.2](https://github.com/silvermine/quarry/compare/v0.3.1...v0.3.2) (2026-11-29)
 
 
