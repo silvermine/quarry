@@ -31,8 +31,8 @@ use crate::query::lexical::{get_score_ceiling, plan_terms, plan_typed_terms, Lex
 use crate::query::maxscore::{retrieve_lexical, LexicalContext};
 use crate::query::phrase::{join_synonym_tokens, list_phrase_bonuses, list_phrase_pairs, list_phrase_tokens, PhraseCandidate};
 use crate::query::request::{
-   to_exact_request, to_word_list_request, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, QueryVector, SimilarityVector, SortKey,
-   UnknownWord, WordList, WordListWords,
+   to_exact_request, to_word_list_request, AppliesTo, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, QueryVector, RecencyCurve,
+   SimilarityVector, SortKey, UnknownWord, WordList, WordListWords,
 };
 use crate::query::rewrite::{prepare_request, Rewrite};
 use crate::query::segment_reader::{load_tombstones, CachedObject, SegmentReader, TieredStore};
@@ -910,46 +910,79 @@ async fn apply_field_match(
    Ok(ordered)
 }
 
-async fn apply_recency(candidates: &mut [Candidate], segments: &[Arc<SegmentState>], view: &EpochView) -> Result<()> {
-   let Some(recency) = &view.schema.adjustments.recency else {
+/// The half-life decay of a date's age in days, from the epoch's `createdAt`; a date after it
+/// counts as age 0.
+fn get_decay(date: f64, created_at_millis: f64, half_life_days: f64) -> f64 {
+   let age = js_max(0.0, (created_at_millis - date) / MILLIS_PER_DAY);
+
+   0.5f64.powf(age / half_life_days)
+}
+
+/// The factor a recency curve gives a document's date, or `None` when it leaves the
+/// document as it is (docs/ranking.md#recency).
+fn get_recency_factor(curve: &RecencyCurve, date: Option<f64>, created_at_millis: f64) -> Option<f64> {
+   match (curve, date) {
+      (RecencyCurve::Decay { floor, .. }, None) => Some(*floor),
+      (RecencyCurve::Decay { half_life_days, floor }, Some(date)) => {
+         Some(js_max(*floor, get_decay(date, created_at_millis, *half_life_days)))
+      }
+      (RecencyCurve::Steps { missing_factor, .. }, None) => *missing_factor,
+      (RecencyCurve::Steps { steps, .. }, Some(date)) => steps.iter().find(|&&(before, _)| date < before).map(|&(_, factor)| factor),
+   }
+}
+
+/// Whether a candidate holds one of the values an `appliesTo` condition names; with no
+/// condition, every candidate does.
+async fn is_applied(applies_to: Option<&AppliesTo>, segment: &SegmentState, ordinal: u32) -> Result<bool> {
+   let Some(applies_to) = applies_to else {
+      return Ok(true);
+   };
+
+   let (column, strings) = segment.reader.get_fast_column_with_strings(&applies_to.field, FastValueKind::Keyword).await?;
+
+   let (Some(column), Some(strings)) = (column, strings) else {
+      return Ok(false);
+   };
+
+   let is_wanted = |id: u32| strings.get(id as usize).is_some_and(|value| applies_to.any_of.contains(value));
+   let is_held = column.keyword_ids(ordinal)?.any(is_wanted);
+
+   Ok(is_held)
+}
+
+/// Multiply each candidate's score by the factor of the request's recency adjustment.
+async fn apply_recency(
+   candidates: &mut [Candidate],
+   segments: &[Arc<SegmentState>],
+   view: &EpochView,
+   request: &NormalizedRequest,
+) -> Result<()> {
+   let Some(recency) = &request.recency else {
       return Ok(());
    };
 
+   let created_at_millis = view.created_at_millis as f64;
    let factors = {
       let candidates = &*candidates;
 
       try_join_all(candidates.iter().map(|candidate| async move {
-         let reader = &segments[candidate.segment_index].reader;
+         let segment = &segments[candidate.segment_index];
+         let (is_applied, dates) = try_join(
+            is_applied(recency.applies_to.as_ref(), segment, candidate.ordinal),
+            segment.reader.get_fast_column(&recency.field, FastValueKind::Date),
+         )
+         .await?;
 
-         if let Some(applies_to) = &recency.applies_to {
-            let column = reader.get_fast_column(&applies_to.field, FastValueKind::Keyword).await?;
-            let strings = reader.get_keyword_strings(&applies_to.field).await?;
-
-            let ids = match column {
-               Some(column) => column.list_keyword_ids(candidate.ordinal)?,
-               None => Vec::new(),
-            };
-
-            let is_applied =
-               ids.iter().filter_map(|id| strings.get(*id as usize)).any(|value| applies_to.any_of.iter().any(|wanted| wanted == value));
-
-            if !is_applied {
-               return Ok::<_, QuarryError>(None);
-            }
+         if !is_applied {
+            return Ok::<_, QuarryError>(None);
          }
 
-         let date = match reader.get_fast_column(&recency.field, FastValueKind::Date).await? {
+         let date = match dates {
             Some(dates) => dates.get_number(candidate.ordinal)?,
             None => None,
          };
 
-         let Some(date) = date else {
-            return Ok(Some(recency.floor));
-         };
-
-         let age = js_max(0.0, (view.created_at_millis as f64 - date) / MILLIS_PER_DAY);
-
-         Ok(Some(js_max(recency.floor, 0.5f64.powf(age / recency.half_life_days))))
+         Ok(get_recency_factor(&recency.curve, date, created_at_millis))
       }))
       .await?
    };
@@ -1376,7 +1409,7 @@ async fn search_in_scope(
 
    let mut fused = apply_field_match(fused, &segments, view, request).await?;
 
-   apply_recency(&mut fused, &segments, view).await?;
+   apply_recency(&mut fused, &segments, view, request).await?;
 
    let fused = match &request.collapse {
       Some(field) => collapse_candidates(fused, field, &segments, &view.schema, request).await?,

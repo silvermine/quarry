@@ -635,6 +635,7 @@ into a vector.
 | `vectorBreadthDecay` | How much a document's other close rows add to its vector score, from 0 to 1 ([Ranking](ranking.md#vector-retrieval)) | `queryDefaults.vectorBreadthDecay`, 0 (off) by default |
 | `fieldMatch` | Bonuses for documents whose whole field closely matches the query, each with `field`, `variant`, `weight`, and `minSimilarity` ([Ranking](ranking.md#field-matching)) | `queryDefaults.fieldMatch`, or none |
 | `keywordMatch` | Bonuses for documents holding an exact keyword value, each with `field`, `anyOf`, and `weight` ([Ranking](ranking.md#keyword-matching)) | None |
+| `recency` | A recency rule: `field`, a fast date field; `steps`, each a `before` date and the `factor` of a document dated before it; `missing`, `floor` or `neutral`; and optionally `appliesTo` (`field` and `anyOf`). It replaces the schema's recency adjustment ([Ranking](ranking.md#recency-rules)) | `queryDefaults.recency`, or none. In a rule: no steps and `floor` |
 | `pins` | Curated documents to place at fixed ranks: `id` and 1-based `rank` | None |
 | `prefix` | Wildcard words: `tokens` (the words to expand, sent in their positions as usual), `maxExpansions` (1 to 64), and `minLength`; see [wildcards and repair](#wildcards-and-repair) | No wildcards; 3 expansions, and words of at least 3 characters |
 | `repair` | Typo repair of one variant's words: `variant`, `edits` and `cjkEdits` (steps of `minLength` and `maxEdits`, 1 to 3), `minDocs`, `minGain`, `rareBelow`, `rareWeight` (0 to 1), and `skip` (words never repaired); see [wildcards and repair](#wildcards-and-repair) | No repair. With `repair`: `edits` of 1 from 4 characters and 2 from 8, `cjkEdits` of 1 from 2, `minDocs` 10, `minGain` 10, `rareBelow` 0, and `rareWeight` 0.3 |
@@ -683,6 +684,10 @@ The engine never clamps or ignores an out-of-range value.
      `rarityWeighted` needs `words` to be `all`. With `words` set to `all`, each of the
      entry's variants that has tokens in the request must have the same number of
      positions ([Ranking](ranking.md#extra-word-lists)).
+   * **Recency rules.** `recency.field` must be a fast `date` field, and
+     `recency.appliesTo.field` a fast `keyword` field with at least one value in `anyOf`.
+     `steps` has at most 100 entries. Each `before` is an ISO 8601 date or date-time, in
+     ascending order, and each `factor` is finite and at least 0.
    * **Exact modes.** A `match` of `exactFirst`, `exactWordsFirst`, or `exact` must have
      tokens for at least one variant that the schema declares `exact`. A `match` of
      `exactWordsFirst` cannot have a `vector` ([Ranking](ranking.md#exact-words-first)).

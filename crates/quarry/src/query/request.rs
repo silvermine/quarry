@@ -15,11 +15,12 @@ use crate::formats::token_position::{has_no_tokens, TokenPosition};
 use crate::producer::format::decode_lenient_base64;
 use crate::query::sort::SortScalar;
 use crate::schema::index_schema::{
-   check_field_match, check_minimum_should_match, check_unknown_word, has_text_variant, list_exact_variants, FieldDefinition, IndexSchema,
-   MAX_DEPTH, MAX_EMPTY_BETWEEN, MAX_RESULTS,
+   check_field_match, check_minimum_should_match, check_recency_rule, check_unknown_word, has_text_variant, list_exact_variants,
+   parse_date_millis, FieldDefinition, IndexSchema, Recency, MAX_DEPTH, MAX_EMPTY_BETWEEN, MAX_RESULTS,
 };
 pub use crate::schema::index_schema::{
-   BelowFloor, CommonWords, FieldMatch, FusionMethod, MatchMode, MinimumShouldMatch, PhraseMode, SortOrder, UnknownWord,
+   AppliesTo, BelowFloor, CommonWords, FieldMatch, FusionMethod, MatchMode, MinimumShouldMatch, MissingDate, PhraseMode, RecencyRule,
+   SortOrder, UnknownWord,
 };
 
 const DEFAULT_MIN_DEPTH: usize = 100;
@@ -334,6 +335,8 @@ pub struct SearchRequest {
    #[serde(default)]
    pub word_lists: Option<Vec<WordListInput>>,
    #[serde(default)]
+   pub recency: Option<RecencyRule>,
+   #[serde(default)]
    pub pins: Option<Vec<Pin>>,
    #[serde(default)]
    pub k: Option<f64>,
@@ -569,6 +572,53 @@ impl WordList {
    }
 }
 
+/// How a recency adjustment turns a document's date into a factor (docs/ranking.md#recency).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecencyCurve {
+   /// The schema's adjustment: max(floor, 0.5 ^ (age / halfLifeDays)), and the floor for a
+   /// document with no date.
+   Decay { half_life_days: f64, floor: f64 },
+
+   /// A recency rule: each step's date in milliseconds and factor, in ascending date order,
+   /// and the factor of a document with no date, or `None` to leave it as it is.
+   Steps { steps: Vec<(f64, f64)>, missing_factor: Option<f64> },
+}
+
+/// The recency adjustment in force for a request: the request's rule, else the schema's
+/// default rule, else the schema's adjustment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecencyOptions {
+   pub field: String,
+   pub applies_to: Option<AppliesTo>,
+   pub curve: RecencyCurve,
+}
+
+impl RecencyOptions {
+   /// Resolve a rule that `check_recency_rule` accepted.
+   fn from_rule(rule: &RecencyRule) -> RecencyOptions {
+      let steps: Vec<(f64, f64)> =
+         rule.steps.iter().filter_map(|step| parse_date_millis(&step.before).map(|before| (before, step.factor))).collect();
+      let missing_factor = match rule.missing {
+         MissingDate::Neutral => None,
+         MissingDate::Floor => Some(steps.iter().map(|&(_, factor)| factor).reduce(f64::min).unwrap_or(1.0)),
+      };
+
+      RecencyOptions {
+         field: rule.field.clone(),
+         applies_to: rule.applies_to.clone(),
+         curve: RecencyCurve::Steps { steps, missing_factor },
+      }
+   }
+
+   fn from_adjustment(recency: &Recency) -> RecencyOptions {
+      RecencyOptions {
+         field: recency.field.clone(),
+         applies_to: recency.applies_to.clone(),
+         curve: RecencyCurve::Decay { half_life_days: recency.half_life_days, floor: recency.floor },
+      }
+   }
+}
+
 /// A validated request with every default filled in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NormalizedRequest {
@@ -615,6 +665,10 @@ pub struct NormalizedRequest {
 
    /// The extra word lists, which fuse with the main one.
    pub word_lists: Vec<WordList>,
+
+   /// The recency adjustment in force: the request's rule, the default rule, or the
+   /// schema's adjustment.
+   pub recency: Option<RecencyOptions>,
    pub pins: Vec<Pin>,
    pub prefix: PrefixOptions,
 
@@ -872,17 +926,6 @@ fn decode_vector(base64: &str, dims: u32) -> Result<Vec<f32>> {
    }
 
    Ok(values)
-}
-
-/// Parse a date bound as `Date.parse` does for the forms filters use: a `YYYY-MM-DD`
-/// date (as UTC midnight) or an ISO 8601 date-time with a zone.
-fn parse_date_millis(value: &str) -> Option<f64> {
-   use time::format_description::well_known::Rfc3339;
-
-   let text = if value.len() == 10 { format!("{value}T00:00:00Z") } else { value.to_string() };
-   let parsed = time::OffsetDateTime::parse(&text, &Rfc3339).ok()?;
-
-   Some((parsed.unix_timestamp_nanos() / 1_000_000) as f64)
 }
 
 fn to_bound(value: &Option<FilterBound>, is_date: bool) -> Result<Option<f64>> {
@@ -1493,6 +1536,12 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       .map(|input| resolve_word_list(input, request, &tokens, depth, fusion.rrf_k, schema))
       .collect::<Result<Vec<_>>>()?;
 
+   if let Some(rule) = &request.recency {
+      check_recency_rule(schema, rule).map_err(invalid)?;
+   }
+
+   let rule = request.recency.as_ref().or(defaults.recency.as_ref());
+   let recency = rule.map(RecencyOptions::from_rule).or_else(|| schema.adjustments.recency.as_ref().map(RecencyOptions::from_adjustment));
    let prefix = resolve_prefix(request)?;
    let repair = resolve_repair(request, schema)?;
    let normalized = NormalizedRequest {
@@ -1525,6 +1574,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       keyword_match,
       word_rules,
       word_lists,
+      recency,
       pins: request.pins.clone().unwrap_or_default(),
       prefix,
       repair,

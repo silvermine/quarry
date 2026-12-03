@@ -1250,6 +1250,33 @@ The `pow` function is not correctly rounded in every runtime. Thus the recency f
 not guaranteed to be bit-identical across implementations. It is deterministic in one
 implementation, and the paging guarantee needs no more than that.
 
+### Recency rules
+
+A decay by half-life is smooth, but many corpora have a few eras: documents before a
+redesign, documents of the current format, and so on. The schema's decay also gives the
+floor, the largest penalty, to every document with no date. A document without a date is
+often not old. The request's `recency`, or `queryDefaults.recency`, is a rule that
+replaces the schema's adjustment for the request:
+
+```text
+steps           (before₁, factor₁) … (beforeₙ, factorₙ), with before₁ < … < beforeₙ
+factor(d)       when d has no date: 1 for missing = neutral (no adjustment), or the smallest
+                   of factor₁ … factorₙ for missing = floor (1 when there are no steps)
+                when date(d) < beforeᵢ for some i: factorᵢ of the least such i
+                otherwise: 1 (no adjustment)
+score(d)        = fused(d) × factor(d), for each document that matches appliesTo
+```
+
+   * **The request replaces the schema.** With a rule, the schema's `adjustments.recency`
+     does not apply, so the two never multiply. A rule with no steps and `missing` set to
+     `neutral` turns recency off for the request.
+   * **The same place as the schema's adjustment.** The factor multiplies the score after
+     the phrase bonus and field matching, and only for the documents that match
+     `appliesTo`. Without `appliesTo`, it applies to every document.
+   * **Steps are dates, not ages.** A step compares the document's date with a fixed date,
+     so a rule's factor does not depend on time. Thus every page of a pinned epoch has an
+     identical ranking, as with the schema's adjustment.
+
 ## Final order, pins, and paging
 
 ```text

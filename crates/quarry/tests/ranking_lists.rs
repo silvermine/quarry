@@ -1502,3 +1502,105 @@ async fn exact_words_first_credits_its_word_list_by_rank_under_score_share() {
 
    assert_eq!(search("scoreShare").await, search("rrf").await);
 }
+
+fn get_dated_schema(extra: Value) -> Value {
+   let mut schema = json!({
+      "fields": {
+         "title": { "kind": "text", "unit": "document", "variants": { "exact": { "weight": 1.0 } } },
+         "published": { "kind": "date", "fast": true },
+         "kind": { "kind": "keyword", "fast": true },
+      },
+   });
+
+   for (key, value) in extra.as_object().into_iter().flatten() {
+      schema[key] = value.clone();
+   }
+   schema
+}
+
+fn make_dated(id: &str, published: Option<&str>, kind: &str) -> Value {
+   let mut document = json!({ "id": id, "fields": { "title": { "exact": [ "harbor" ] }, "kind": [ kind ] } });
+
+   if let Some(published) = published {
+      document["fields"]["published"] = json!(published);
+   }
+   document
+}
+
+fn get_dated_documents() -> Vec<Value> {
+   vec![
+      make_dated("old", Some("1990-06-01"), "article"),
+      make_dated("mid", Some("2005-06-01"), "article"),
+      make_dated("new", Some("2020-06-01"), "article"),
+      make_dated("undated", None, "article"),
+   ]
+}
+
+fn get_stepped_recency(missing: &str) -> Value {
+   json!({
+      "field": "published",
+      "steps": [ { "before": "2000-01-01", "factor": 0.5 }, { "before": "2010-01-01", "factor": 0.8 } ],
+      "missing": missing,
+   })
+}
+
+#[tokio::test]
+async fn recency_steps_order_documents_by_date_and_a_missing_date_follows_the_rule() {
+   let engine = build_engine_with(get_dated_schema(json!({})), &get_dated_documents()).await;
+   let list = |recency: Value| list_ids(&engine, json!({ "tokens": { "exact": [ "harbor" ] }, "recency": recency }));
+
+   // Equal word scores rank in index order. A neutral missing date keeps the full score, and
+   // a floor takes the smallest step factor.
+   assert_eq!(list_ids(&engine, json!({ "tokens": { "exact": [ "harbor" ] } })).await, vec!["old", "mid", "new", "undated"]);
+   assert_eq!(list(get_stepped_recency("neutral")).await, vec!["new", "undated", "mid", "old"]);
+   assert_eq!(list(get_stepped_recency("floor")).await, vec!["new", "mid", "old", "undated"]);
+}
+
+#[tokio::test]
+async fn a_recency_rule_replaces_the_schema_adjustment_and_can_be_a_default() {
+   let adjustment = json!({ "recency": { "field": "published", "halfLifeDays": 3650, "floor": 0.1 } });
+   let documents = [make_dated("aged", Some("1990-06-01"), "article"), make_dated("fresh", Some("2025-06-01"), "news")];
+   let no_change = json!({ "field": "published", "missing": "neutral" });
+   let halve_articles = json!({ "field": "published", "steps": [ { "before": "2030-01-01", "factor": 0.5 } ], "appliesTo": { "field": "kind", "anyOf": [ "article" ] } });
+   let request = |recency: Option<&Value>| match recency {
+      Some(recency) => json!({ "tokens": { "exact": [ "harbor" ] }, "recency": recency }),
+      None => json!({ "tokens": { "exact": [ "harbor" ] } }),
+   };
+
+   // The schema's decay puts the fresh document first; a rule that changes nothing leaves
+   // index order, so it replaced the decay.
+   let engine = build_engine_with(get_dated_schema(json!({ "adjustments": adjustment })), &documents).await;
+
+   assert_eq!(list_ids(&engine, request(None)).await, vec!["fresh", "aged"]);
+   assert_eq!(list_ids(&engine, request(Some(&no_change))).await, vec!["aged", "fresh"]);
+
+   // A default rule replaces the decay too, and a request's rule replaces the default.
+   let defaults = json!({ "adjustments": adjustment, "queryDefaults": { "recency": no_change } });
+   let engine = build_engine_with(get_dated_schema(defaults), &documents).await;
+
+   assert_eq!(list_ids(&engine, request(None)).await, vec!["aged", "fresh"]);
+   assert_eq!(list_ids(&engine, request(Some(&halve_articles))).await, vec!["fresh", "aged"]);
+}
+
+#[tokio::test]
+async fn a_recency_rule_needs_a_date_field_and_ordered_steps() {
+   let engine = build_engine_with(get_dated_schema(json!({})), &get_dated_documents()).await;
+   let rules = [
+      json!({ "field": "kind" }),
+      json!({ "field": "published", "steps": [ { "before": "2010-01-01", "factor": 0.8 }, { "before": "2000-01-01", "factor": 0.5 } ] }),
+      json!({ "field": "published", "steps": [ { "before": "not a date", "factor": 0.8 } ] }),
+      json!({ "field": "published", "steps": [ { "before": "2010-01-01", "factor": -1 } ] }),
+      json!({ "field": "published", "appliesTo": { "field": "kind", "anyOf": [] } }),
+   ];
+
+   for rule in rules {
+      let request = json!({ "index": "test", "tokens": { "exact": [ "harbor" ] }, "recency": rule });
+      let parsed: SearchRequest = serde_json::from_value(request).unwrap();
+
+      assert!(engine.search(parsed).await.is_err(), "{rule}");
+   }
+
+   let schema = get_dated_schema(json!({ "queryDefaults": { "recency": { "field": "kind" } } }));
+
+   assert!(parse_index_schema(schema).is_err());
+}
