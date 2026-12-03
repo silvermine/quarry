@@ -1399,3 +1399,106 @@ async fn a_word_list_adds_to_exact_words_first_and_obeys_word_rules() {
    assert!(!ruled.contains_key("longer"));
    assert_eq!(ruled["full"].1, vec![Some(1)]);
 }
+
+/// Each hit's fused score by ID, with the phrase rescore off.
+async fn list_fused_scores(engine: &Engine, mut request: Value) -> HashMap<String, f64> {
+   request["index"] = json!("test");
+   request["phrase"] = json!({ "enabled": false });
+
+   let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+
+   response.hits.iter().map(|hit| (hit.id.clone(), hit.score)).collect()
+}
+
+#[tokio::test]
+async fn score_share_credits_a_list_by_its_share_of_the_best_possible_score() {
+   let engine = build_engine(&[
+      make_document("short", "storm", &[], &[0], &[0]),
+      make_document("middle", "storm over harbor", &[], &[1], &[1]),
+      make_document("long", "storm over the quiet harbor tonight", &[], &[2], &[2]),
+      make_document("other", "calm", &[], &[3], &[3]),
+   ])
+   .await;
+   let search = |fusion: Value| list_fused_scores(&engine, json!({ "tokens": { "exact": [ "storm" ] }, "fusion": fusion }));
+   let shares = search(json!({ "method": "scoreShare", "lexicalWeight": 2.0 })).await;
+   let squared = search(json!({ "method": "scoreShare", "lexicalWeight": 2.0, "shareExponent": 2.0 })).await;
+
+   // The shortest title holds the word at its maximum impact, which is the ceiling. The
+   // others keep their distance from it; the weakest is not pushed to 0, as minMax does.
+   assert_eq!(shares["short"], 2.0);
+   assert!(shares["middle"] < 2.0 && shares["long"] < shares["middle"] && shares["long"] > 0.0, "{shares:?}");
+   assert!(!shares.contains_key("other"));
+
+   for id in ["short", "middle", "long"] {
+      let share = shares[id] / 2.0;
+
+      assert!((squared[id] - (2.0 * share * share)).abs() < 1e-12, "{id}");
+   }
+
+   // A rank-fused vector list earns its similarity.
+   let vector = json!({ "field": "titleVector", "f32": encode(&get_axis_vector(&[0, 1])) });
+   let fused = list_fused_scores(&engine, json!({ "vector": vector, "fusion": { "method": "scoreShare" } })).await;
+
+   assert!((fused["short"] - 0.5f64.sqrt()).abs() < 0.02 && fused["long"].abs() < 0.02, "{fused:?}");
+
+   for exponent in [0.0, -1.0] {
+      let request = json!({ "index": "test", "tokens": { "exact": [ "storm" ] }, "fusion": { "shareExponent": exponent } });
+
+      assert!(engine.search(serde_json::from_value(request).unwrap()).await.is_err());
+   }
+}
+
+#[tokio::test]
+async fn the_score_share_ceiling_is_the_best_field_with_every_word() {
+   let text = |weight: f64| json!({ "kind": "text", "variants": { "exact": { "weight": weight } } });
+   let schema = json!({ "fields": { "title": text(4.0), "body": text(1.0) } });
+   let make =
+      |id: &str, title: &[&str], body: &[&str]| json!({ "id": id, "fields": { "title": { "exact": title }, "body": { "exact": body } } });
+   let documents = [
+      make("title", &["quiet", "harbor"], &["calm"]),
+      make("body", &["calm"], &["quiet", "harbor"]),
+      make("half", &["quiet", "calm"], &["calm"]),
+      make("both", &["quiet", "harbor"], &["quiet", "harbor"]),
+      make("other", &["storm"], &["storm"]),
+      make("more", &["storm", "calm"], &["storm", "calm"]),
+   ];
+   let engine = build_engine_with(schema, &documents).await;
+   let tokens = || json!({ "exact": [ "quiet", "harbor" ] });
+   let fusion = || json!({ "method": "scoreShare" });
+   let shares = list_fused_scores(&engine, json!({ "tokens": tokens(), "fusion": fusion() })).await;
+
+   // Both words at their best in the most-weighted field is the whole share; a match in
+   // a second field cannot add to it.
+   assert_eq!((shares["title"], shares["both"]), (1.0, 1.0));
+
+   // The same match in a field of a quarter of the weight earns about a quarter, and one
+   // word of two earns about half.
+   assert!(shares["body"] > 0.15 && shares["body"] < 0.35, "{shares:?}");
+   assert!(shares["half"] > 0.3 && shares["half"] < 0.6, "{shares:?}");
+
+   // Each list has the ceiling of its own fields and weights.
+   let lists = json!([ { "fields": [ "body" ], "weight": 1.0 } ]);
+   let with_list = list_fused_scores(&engine, json!({ "tokens": tokens(), "fusion": fusion(), "wordLists": lists })).await;
+
+   assert!((with_list["body"] - shares["body"] - 1.0).abs() < 1e-12, "{with_list:?}");
+   assert_eq!(with_list["title"], shares["title"]);
+
+   // A schema sets the method and its exponent as defaults.
+   let schema = serde_json::to_value(
+      parse_index_schema(json!({ "fields": {}, "queryDefaults": { "fusionMethod": "scoreShare", "shareExponent": 2 } })).unwrap(),
+   );
+
+   assert!(schema.unwrap()["queryDefaults"]["shareExponent"] == json!(2.0));
+}
+
+#[tokio::test]
+async fn exact_words_first_credits_its_word_list_by_rank_under_score_share() {
+   let engine = build_engine_with(get_word_list_schema(), &get_word_list_documents()).await;
+   let search = |method: &str| {
+      let request = json!({ "tokens": { "exact": [ "quiet", "harbor" ] }, "match": "exactWordsFirst", "fusion": { "method": method } });
+
+      list_fused_scores(&engine, request)
+   };
+
+   assert_eq!(search("scoreShare").await, search("rrf").await);
+}

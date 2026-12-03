@@ -27,7 +27,7 @@ use crate::query::field_match::list_field_match_bonuses;
 use crate::query::highlight::{list_highlights, Highlight};
 use crate::query::idf::get_idf;
 use crate::query::keyword_match::{list_keyword_clauses, KeywordClause};
-use crate::query::lexical::{plan_terms, plan_typed_terms, LexicalScore, PlannedTerm};
+use crate::query::lexical::{get_score_ceiling, plan_terms, plan_typed_terms, LexicalScore, PlannedTerm};
 use crate::query::maxscore::{retrieve_lexical, LexicalContext};
 use crate::query::phrase::{join_synonym_tokens, list_phrase_bonuses, list_phrase_pairs, list_phrase_tokens, PhraseCandidate};
 use crate::query::request::{
@@ -377,6 +377,9 @@ pub(crate) async fn load_segments(
 struct LexicalList {
    terms: Vec<PlannedTerm>,
    scores: Vec<LexicalScore>,
+
+   /// The most that the query can score in the list's best field.
+   ceiling: f64,
 }
 
 async fn get_lexical_list(
@@ -393,8 +396,9 @@ async fn get_lexical_list(
 
    let context = LexicalContext { terms: &terms, segments, schema: &view.schema, depth: request.depth, only: None };
    let scores = retrieve_lexical(&context).await?;
+   let ceiling = get_score_ceiling(&terms, request, &view.schema);
 
-   Ok(LexicalList { terms, scores })
+   Ok(LexicalList { terms, scores, ceiling })
 }
 
 async fn get_vector_list(
@@ -424,6 +428,7 @@ async fn get_vector_list(
 struct FoundWordList {
    scores: Vec<LexicalScore>,
    rarity: f64,
+   ceiling: f64,
 }
 
 /// How rare a match that the `holders` hold is among the segments' documents, from above
@@ -444,7 +449,7 @@ async fn get_word_list(
    segments: &[Arc<SegmentState>],
    synonym_terms: &HashMap<String, Vec<SynonymTerm>>,
 ) -> Result<FoundWordList> {
-   let empty = FoundWordList { scores: Vec::new(), rarity: 1.0 };
+   let empty = FoundWordList { scores: Vec::new(), rarity: 1.0, ceiling: 0.0 };
 
    // The gate needs to know only whether one more document than it allows qualifies.
    let depth = list.max_hits.map_or(list.depth, |max_hits| list.depth.max(max_hits + 1));
@@ -489,7 +494,7 @@ async fn get_word_list(
    }
 
    scores.truncate(list.depth);
-   Ok(FoundWordList { scores, rarity })
+   Ok(FoundWordList { scores, rarity, ceiling: get_score_ceiling(&terms, &list_request, schema) })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -515,7 +520,23 @@ struct FusedList {
    name: FusedListName,
    weight: f64,
    rrf_k: f64,
+
+   /// The score that earns the whole weight under the `scoreShare` method.
+   ceiling: f64,
    items: Vec<FusedItem>,
+}
+
+/// How fusion credits its lists: the request's method, or the method that a mode fixes.
+#[derive(Debug, Clone, Copy)]
+struct FusionRule {
+   method: FusionMethod,
+   share_exponent: f64,
+}
+
+impl FusedList {
+   fn of_words(name: FusedListName, weight: f64, rrf_k: f64, list: &LexicalList) -> FusedList {
+      FusedList { name, weight, rrf_k, ceiling: list.ceiling, items: to_fused_items(&list.scores, from_lexical) }
+   }
 }
 
 fn find_or_add_candidate<'a>(
@@ -536,24 +557,18 @@ fn find_or_add_candidate<'a>(
 /// Fuse ranked lists, each document gaining its weighted credit from every list that holds
 /// it (docs/ranking.md#fusion). A document's best child comes from the best-ranked list
 /// that gives it one, the earlier list on equal ranks.
-fn fuse(lists: &[FusedList], view: &EpochView, method: FusionMethod) -> Vec<Candidate> {
+fn fuse(lists: &[FusedList], view: &EpochView, rule: FusionRule) -> Vec<Candidate> {
    let mut candidates: Vec<Candidate> = Vec::new();
    let mut by_key: HashMap<u64, usize> = HashMap::new();
 
-   fuse_into(&mut candidates, &mut by_key, lists, view, method);
+   fuse_into(&mut candidates, &mut by_key, lists, view, rule);
    candidates
 }
 
 /// Fuse ranked lists into candidates that other lists already gave.
-fn fuse_into(
-   candidates: &mut Vec<Candidate>,
-   by_key: &mut HashMap<u64, usize>,
-   lists: &[FusedList],
-   view: &EpochView,
-   method: FusionMethod,
-) {
+fn fuse_into(candidates: &mut Vec<Candidate>, by_key: &mut HashMap<u64, usize>, lists: &[FusedList], view: &EpochView, rule: FusionRule) {
    for list in lists {
-      let scale = ListScale::new(&list.items, method);
+      let scale = ListScale::new(list, rule);
 
       for (index, item) in list.items.iter().enumerate() {
          let key = get_key(&view.segments, item.segment_index, item.ordinal);
@@ -568,19 +583,23 @@ fn fuse_into(
    }
 }
 
-/// How one list turns a document into credit: by rank, or by its score shifted by `offset`
-/// and divided by `spread`.
+/// How one list turns a document into credit: by rank, by its score shifted by `offset`
+/// and divided by `spread`, or by its score as a share of `ceiling`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ListScale {
    Rank,
    Score { offset: f64, spread: f64 },
+   Share { ceiling: f64, exponent: f64 },
 }
 
 impl ListScale {
    /// A list whose scores are all equal has no spread, so min-max gives each document full
    /// credit and z-score gives none, as having no spread from the mean means.
-   fn new(items: &[FusedItem], method: FusionMethod) -> ListScale {
-      match method {
+   fn new(list: &FusedList, rule: FusionRule) -> ListScale {
+      let items = &list.items;
+
+      match rule.method {
+         FusionMethod::ScoreShare => ListScale::Share { ceiling: list.ceiling, exponent: rule.share_exponent },
          FusionMethod::Rrf => ListScale::Rank,
          FusionMethod::MinMax => {
             let (lowest, highest) = items.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lowest, highest), item| {
@@ -610,8 +629,22 @@ impl ListScale {
       match self {
          ListScale::Rank => weight / (rrf_k + rank as f64),
          ListScale::Score { offset, spread } => weight * ((score - offset) / spread),
+         ListScale::Share { ceiling, exponent } => weight * get_share(score, ceiling, exponent),
       }
    }
+}
+
+/// A score as a share of its ceiling, from 0 to 1, raised to `exponent`. An exponent of 1
+/// is left out of the arithmetic, so that the share is exact. A score above the ceiling,
+/// or any score against a ceiling of 0, is the whole share.
+fn get_share(score: f64, ceiling: f64, exponent: f64) -> f64 {
+   let share = if ceiling > 0.0 { js_max(0.0, js_min(1.0, score / ceiling)) } else { 1.0 };
+
+   if exponent == 1.0 {
+      return share;
+   }
+
+   share.powf(exponent)
 }
 
 async fn list_exact_tiers(candidates: &[Candidate], terms: &[PlannedTerm], request: &NormalizedRequest) -> Result<Option<Vec<u32>>> {
@@ -1089,12 +1122,10 @@ async fn rank_words_first(
    weight: f64,
 ) -> Result<Vec<Candidate>> {
    let rrf_k = request.fusion.rrf_k;
-   let lists = [
-      FusedList { name: FusedListName::Lexical, weight: 1.0, rrf_k, items: to_fused_items(&lexical.scores, from_lexical) },
-      FusedList { name: FusedListName::Exact, weight: 1.0, rrf_k, items: to_fused_items(&exact.scores, from_lexical) },
-   ];
+   let lists =
+      [FusedList::of_words(FusedListName::Lexical, 1.0, rrf_k, lexical), FusedList::of_words(FusedListName::Exact, 1.0, rrf_k, exact)];
 
-   let mut words = fuse(&lists, view, FusionMethod::Rrf);
+   let mut words = fuse(&lists, view, FusionRule { method: FusionMethod::Rrf, share_exponent: 1.0 });
 
    load_sort_keys(&mut words, Some(&exact.terms), segments, &view.schema, request).await?;
 
@@ -1278,10 +1309,12 @@ async fn search_in_scope(
          name: FusedListName::Words(index),
          weight: list.weight * found.rarity,
          rrf_k: list.rrf_k,
+         ceiling: found.ceiling,
          items: to_fused_items(&found.scores, from_lexical),
       })
       .collect();
 
+   let rule = FusionRule { method: request.fusion.method, share_exponent: request.fusion.share_exponent };
    let lexical_weight = unknown_word.map_or(request.fusion.lexical_weight, |unknown_word| unknown_word.lexical_weight);
    let vector_weight = unknown_word.and_then(|unknown_word| unknown_word.vector_weight).unwrap_or(request.fusion.vector_weight);
 
@@ -1290,12 +1323,13 @@ async fn search_in_scope(
    } else {
       let rrf_k = request.fusion.rrf_k;
       let lists = [
-         FusedList { name: FusedListName::Lexical, weight: lexical_weight, rrf_k, items: to_fused_items(&lexical.scores, from_lexical) },
-         FusedList { name: FusedListName::Exact, weight: lexical_weight, rrf_k, items: to_fused_items(&exact.scores, from_lexical) },
+         FusedList::of_words(FusedListName::Lexical, lexical_weight, rrf_k, &lexical),
+         FusedList::of_words(FusedListName::Exact, lexical_weight, rrf_k, &exact),
          FusedList {
             name: FusedListName::Vector,
             weight: vector_weight,
             rrf_k,
+            ceiling: 1.0,
             items: to_fused_items(&vector, |score| FusedItem {
                segment_index: score.segment_index,
                ordinal: score.ordinal,
@@ -1305,7 +1339,7 @@ async fn search_in_scope(
          },
       ];
 
-      fuse(&lists, view, request.fusion.method)
+      fuse(&lists, view, rule)
    };
 
    // Exact words first has its word list's sort keys already, and no tiers beyond it.
@@ -1318,7 +1352,7 @@ async fn search_in_scope(
 
    let mut by_key: HashMap<u64, usize> = candidates.iter().enumerate().map(|(position, candidate)| (candidate.key, position)).collect();
 
-   fuse_into(&mut candidates, &mut by_key, &extra_lists, view, request.fusion.method);
+   fuse_into(&mut candidates, &mut by_key, &extra_lists, view, rule);
    add_keyword_hits(&mut candidates, &mut by_key, &keyword_hits, &segments, view, request.depth);
 
    let is_below_floor =
@@ -1601,21 +1635,29 @@ mod tests {
 
    #[test]
    fn scales_a_list_by_rank_range_or_spread() {
-      let items = |scores: &[f64]| -> Vec<FusedItem> {
-         scores.iter().map(|&score| FusedItem { segment_index: 0, ordinal: 0, score, best_child_index: None }).collect()
+      let scale = |scores: &[f64], method: FusionMethod| {
+         let items = scores.iter().map(|&score| FusedItem { segment_index: 0, ordinal: 0, score, best_child_index: None }).collect();
+         let list = FusedList { name: FusedListName::Lexical, weight: 1.0, rrf_k: 60.0, ceiling: 12.0, items };
+
+         ListScale::new(&list, FusionRule { method, share_exponent: 2.0 })
       };
       let credit = |scale: ListScale, score: f64| scale.credit(1.0, 1, score, 60.0);
 
-      assert_eq!(ListScale::new(&items(&[9.0, 3.0]), FusionMethod::Rrf), ListScale::Rank);
+      assert_eq!(scale(&[9.0, 3.0], FusionMethod::Rrf), ListScale::Rank);
 
-      let min_max = ListScale::new(&items(&[9.0, 6.0, 3.0]), FusionMethod::MinMax);
+      let min_max = scale(&[9.0, 6.0, 3.0], FusionMethod::MinMax);
 
       assert_eq!([credit(min_max, 9.0), credit(min_max, 6.0), credit(min_max, 3.0)], [1.0, 0.5, 0.0]);
 
-      let z = ListScale::new(&items(&[3.0, 1.0]), FusionMethod::ZScore);
+      let z = scale(&[3.0, 1.0], FusionMethod::ZScore);
 
       assert_eq!([credit(z, 3.0), credit(z, 1.0)], [1.0, -1.0]);
-      assert_eq!(credit(ListScale::new(&items(&[2.0, 2.0]), FusionMethod::MinMax), 2.0), 1.0);
-      assert_eq!(credit(ListScale::new(&items(&[2.0, 2.0]), FusionMethod::ZScore), 2.0), 0.0);
+      assert_eq!(credit(scale(&[2.0, 2.0], FusionMethod::MinMax), 2.0), 1.0);
+      assert_eq!(credit(scale(&[2.0, 2.0], FusionMethod::ZScore), 2.0), 0.0);
+
+      let share = scale(&[9.0, 6.0], FusionMethod::ScoreShare);
+
+      assert_eq!([credit(share, 6.0), credit(share, 12.0), credit(share, 30.0)], [0.25, 1.0, 1.0]);
+      assert_eq!([get_share(3.0, 12.0, 1.0), get_share(3.0, 0.0, 1.0), get_share(-0.5, 1.0, 1.0)], [0.25, 1.0, 0.0]);
    }
 }

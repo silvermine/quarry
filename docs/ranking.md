@@ -719,7 +719,55 @@ A list whose scores are all equal gives every document a `minMax` credit of 1 an
 never found. The scale of a fused score then depends on the method. This is important for
 anything added to the fused score, such as [similarity bonuses](#similarity-scoring) and
 [field matching](#field-matching). [Exact words first](#exact-words-first) always credits
-its word list by rank, because the order of that list is not a score.
+its word list by rank, with every method, because the order of that list is not a score.
+
+**Share of the best score.** The normalized methods compare a document only with the other
+documents of its list. Thus the best document of a list earns the same credit when it
+matches well and when it matches badly. With `fusion.method` set to `scoreShare`, each
+word list credits a document by its score divided by the most that the query can score in
+one field. The credit is absolute: it is from 0 to 1, as a similarity is, and it has the
+same meaning for every query.
+
+```text
+term ceiling    for a planned term of the list's own tokens (field variant f.v, token t):
+                   the largest (weight × maxImpact) / impactScale among the epoch's segments
+word ceiling    in f.v: the largest term ceiling among the alternatives of the word
+                for a pair variant: the largest term ceiling among the pair terms of
+                   uᵢ and uᵢ₊₁, two consecutive distinct words of its source variant
+field ceiling   for a field f of the list: Σ of its word ceilings, over its variants in UTF-8
+                   byte order of variant name, and in a variant over the words in order of
+                   first occurrence
+ceiling         the largest field ceiling among the fields of the list
+share(d)        max(0, min(1, score(d) / ceiling)); 1 when the ceiling is 0
+scoreShare      credit(d) = share(d), or share(d) ^ shareExponent when shareExponent is not 1
+                vector list: the same, with score(d) = v(d) and a ceiling of 1
+fused(d)        = Σ over lists holding d of weight × credit(d)
+```
+
+   * **The best field, not every field.** The ceiling is the score of a document that
+     holds the query as a phrase in its most-weighted field, with each term at its maximum
+     impact. Variants of one field add, because a field that holds a word holds it in each
+     of its variants. Fields do not add. Thus a document that holds every word in the best
+     field earns almost the full weight. A match in a second field, or a
+     [breadth bonus](#document-and-child-scores), moves the document toward the limit of
+      1. The same match in a field of a quarter of the weight earns about a quarter.
+   * **Pair terms.** The ceiling counts only the [pair terms](#pair-terms) of consecutive
+     words, because one document can hold all of those at one time. The other pair terms
+     of the query still add to scores. A query whose words are all
+     [left to their pairs](#leaving-common-words-to-their-pairs) thus keeps a ceiling
+     above 0.
+   * **What is not counted.** Synonym terms are not in the ceiling. A term that no segment
+     holds, or that the plan leaves out, adds nothing, because no document can score with
+     it.
+   * **One ceiling for each list.** The ceiling is the largest among the segments. Thus
+     the credit of a document does not depend on which segment holds it. The lexical list,
+     the exact list, and each [extra word list](#extra-word-lists) have their own
+     ceilings, from their own fields, tokens, and weights. The ceiling comes from the
+     dictionary entries that the plan already holds, so it adds no reads.
+   * **The exponent.** `fusion.shareExponent` changes the shape of the credit. A value
+     above 1 decreases the credit of weak matches more than that of strong matches. A
+     value below 1 does the opposite. The value depends on the corpus, so the default is
+     1.
 
 **Best child.** Each list can give a document a child: its lexical best child
 ([Document and child scores](#document-and-child-scores)) or its vector best child
@@ -1272,8 +1320,9 @@ Specifically:
    * **Vector retrieval is approximate but deterministic.** Its result is a pure function
      of the epoch and the request, as specified above.
    * **Every score is reproducible.** All arithmetic is `f64` in the orders fixed above.
-     Thus every score is bit-identical across implementations, except the recency factor:
-     its `pow` is bit-identical only in one implementation.
+     Thus every score is bit-identical across implementations, except the recency factor
+     and a `scoreShare` credit with a `shareExponent` other than 1: their `pow` is
+     bit-identical only in one implementation.
 
 ### How to test it
 

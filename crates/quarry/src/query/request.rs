@@ -135,6 +135,8 @@ pub struct FusionInput {
    pub below_floor: Option<BelowFloor>,
    #[serde(default)]
    pub method: Option<FusionMethod>,
+   #[serde(default)]
+   pub share_exponent: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -476,6 +478,9 @@ pub struct FusionOptions {
    pub unknown_word: Option<UnknownWord>,
    pub below_floor: BelowFloor,
    pub method: FusionMethod,
+
+   /// The power that the `scoreShare` method raises each share to.
+   pub share_exponent: f64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -818,6 +823,11 @@ fn assert_request_values(request: &SearchRequest) -> Result<()> {
    check_range("fusion.rrfK", fusion.rrf_k, 0.0, unbounded)?;
    check_range("fusion.lexicalWeight", fusion.lexical_weight, 0.0, unbounded)?;
    check_range("fusion.vectorWeight", fusion.vector_weight, 0.0, unbounded)?;
+
+   if fusion.share_exponent.is_some_and(|exponent| exponent <= 0.0 || !exponent.is_finite()) {
+      return Err(invalid("invalid search request: fusion.shareExponent must be finite and greater than 0"));
+   }
+
    check_range("synonyms.weight", synonyms.weight, 0.0, 1.0)?;
 
    for vector in request.vectors.iter().flatten() {
@@ -1228,6 +1238,7 @@ fn resolve_fusion(request: &SearchRequest, schema: &IndexSchema) -> FusionOption
       unknown_word: fusion.unknown_word.or_else(|| schema.query_defaults.unknown_word.clone()),
       below_floor: fusion.below_floor.unwrap_or(schema.query_defaults.below_floor),
       method: fusion.method.unwrap_or(schema.query_defaults.fusion_method),
+      share_exponent: fusion.share_exponent.unwrap_or(schema.query_defaults.share_exponent),
    }
 }
 

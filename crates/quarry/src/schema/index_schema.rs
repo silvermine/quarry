@@ -360,6 +360,9 @@ pub enum FusionMethod {
 
    /// The list's score in standard deviations from its mean.
    ZScore,
+
+   /// The list's score as a share of the most that the query can score, at most 1.
+   ScoreShare,
 }
 
 fn is_default_fusion_method(value: &FusionMethod) -> bool {
@@ -455,6 +458,11 @@ pub struct QueryDefaults {
    pub rescore_window: usize,
    #[serde(default = "default_rrf_k")]
    pub rrf_k: f64,
+
+   /// Left out of the serialized schema at 1, so that a reader without it reads the same.
+   #[serde(default = "default_share_exponent", skip_serializing_if = "is_default_share_exponent")]
+   pub share_exponent: f64,
+
    #[serde(default = "default_vector_scan_target")]
    pub vector_scan_target: usize,
    #[serde(default = "default_phrase_weight")]
@@ -522,6 +530,7 @@ impl Default for QueryDefaults {
          k: default_k(),
          rescore_window: default_rescore_window(),
          rrf_k: default_rrf_k(),
+         share_exponent: default_share_exponent(),
          vector_scan_target: default_vector_scan_target(),
          phrase_weight: default_phrase_weight(),
          phrase_mode: PhraseMode::default(),
@@ -852,6 +861,12 @@ fn check_structure(schema: &IndexSchema, problems: &mut Vec<String>) {
       &format!("must be an integer from 1 to {MAX_DEPTH}"),
    );
    check_range(problems, "queryDefaults.rrfK", defaults.rrf_k >= 0.0, "must be at least 0");
+   check_range(
+      problems,
+      "queryDefaults.shareExponent",
+      defaults.share_exponent > 0.0 && defaults.share_exponent.is_finite(),
+      "must be finite and greater than 0",
+   );
    check_range(problems, "queryDefaults.vectorScanTarget", defaults.vector_scan_target > 0, "must be positive");
    check_range(problems, "queryDefaults.vectorOversample", defaults.vector_oversample >= 1.0, "must be at least 1");
    check_range(problems, "queryDefaults.vectorRowsPerDocument", defaults.vector_rows_per_document > 0, "must be positive");
@@ -1278,6 +1293,14 @@ fn default_k() -> usize {
 
 fn default_rescore_window() -> usize {
    100
+}
+
+fn default_share_exponent() -> f64 {
+   1.0
+}
+
+fn is_default_share_exponent(value: &f64) -> bool {
+   *value == default_share_exponent()
 }
 
 fn default_rrf_k() -> f64 {
