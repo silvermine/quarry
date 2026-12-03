@@ -597,7 +597,7 @@ into a vector.
 | `fields` | The text fields to search | Every `text` field in the schema |
 | `boosts` | Weights keyed by field variant (`{field}.{variant}`); a boost replaces that variant's schema weight for this query | The schema's weights |
 | `vector` | `field`, a vector field in the schema, and `f32`, base64 of exactly that field's `dims` little-endian float32 values | No vector retrieval |
-| `vectors` | Vector fields scored by similarity instead of rank, each with `field` and `f32`, and optionally `weight`, `floor`, and `unknownWordWeight`, which default to the field's `similarity` in the schema ([Ranking](ranking.md#similarity-scoring)). A request takes `vector` or `vectors`, not both | None |
+| `vectors` | Vector fields scored by similarity instead of rank, each with `field` and `f32`, and optionally `weight`, `floor`, `unknownWordWeight`, and `missing` (`zero`, the default, or `{ "fallbackField": ... }`: another field of `vectors` whose similarity scores a document with no row in this field), which default to the field's `similarity` in the schema; a default fallback whose field the request does not name counts as `zero` ([Ranking](ranking.md#similarity-scoring)). A request takes `vector` or `vectors`, not both | None |
 | `required` | Words every result must hold, as tokens by variant; not scored unless also in `tokens` ([Word rules](#word-rules)) | None |
 | `requiredAny` | Words of which every result must hold any one form: an array with one entry for each word, each entry the forms of that word as tokens by variant ([Word rules](#word-rules)) | None |
 | `excluded` | Words no result may hold, as tokens by variant ([Word rules](#word-rules)) | None |
@@ -673,8 +673,10 @@ The engine never clamps or ignores an out-of-range value.
    * **Similarity vectors.** Each field can appear at most once. A vector must have a
      `weight` and a `floor`, from the request or from the `similarity` of its field in the
      schema. `weight` and `unknownWordWeight` must be at least 0, and `floor` must be from
-     0 to below 1. A `fusion.unknownWord` must name a variant that the schema has, and its
-     weights must be at least 0.
+     0 to below 1. A `missing.fallbackField` that the request sends names another field of
+     the request's `vectors`, and the entry's own field has `rowCounts`. A
+     `fusion.unknownWord` must name a variant that the schema has, and its weights must be
+     at least 0.
    * **Extra word lists.** `wordLists` has at most 20 entries. Each entry has `fields`, at
      least one text field and each at most once, and a `weight` that is finite and at
      least 0. `boosts` name field variants of the schema and are greater than 0.

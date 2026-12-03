@@ -70,6 +70,13 @@ empty positions ends a value, and a value with no token is no value. Thus a valu
 from its first position to the first position of the next value. An
 [exact word list](../ranking.md#extra-word-lists) reads it.
 
+## Row counts
+
+A vector field with `rowCounts: true` ([Schema](../schema.md#field-options)) has a number
+column named `{field}.rows`. It holds each document's count of rows in the field: 0 or 1
+for a document-unit field, and the number of children with a vector for a child-unit
+field. A [fallback field](../ranking.md#similarity-scoring) reads it.
+
 ## How queries use columns
 
 The collector applies filters before it inserts a candidate. It uses the same column reads

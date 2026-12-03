@@ -1733,3 +1733,80 @@ async fn exact_words_need_word_counts_and_a_value_gap_needs_positions() {
    assert!(parse_index_schema(no_positions).is_err());
    assert!(parse_index_schema(no_counts).is_err());
 }
+
+fn get_fallback_schema(row_counts: bool) -> Value {
+   json!({
+      "fields": {
+         "titleVector": { "kind": "vector", "unit": "document", "dims": DIMS },
+         "chunkVector": { "kind": "vector", "unit": "child", "dims": DIMS, "rowCounts": row_counts },
+      },
+   })
+}
+
+fn get_fallback_documents() -> Vec<Value> {
+   vec![
+      json!({ "id": "bodied", "vectors": { "titleVector": encode(&get_axis_vector(&[1])) }, "children": [ make_chunk("p0", &[0, 1]) ] }),
+      json!({ "id": "title-only", "vectors": { "titleVector": encode(&get_axis_vector(&[0])) } }),
+      json!({ "id": "far-body", "vectors": { "titleVector": encode(&get_axis_vector(&[0])) }, "children": [ make_chunk("p0", &[5]) ] }),
+   ]
+}
+
+fn get_fallback_vectors(missing: Option<Value>) -> Value {
+   let mut chunks = make_similarity("chunkVector", &[0], 1.0, 0.5);
+
+   if let Some(missing) = missing {
+      chunks["missing"] = missing;
+   }
+   json!([chunks, make_similarity("titleVector", &[0], 0.1, 0.5)])
+}
+
+#[tokio::test]
+async fn a_document_with_no_row_can_be_scored_by_a_fallback_field() {
+   let engine = build_engine_with(get_fallback_schema(true), &get_fallback_documents()).await;
+   let fallback = json!({ "fallbackField": "titleVector" });
+
+   // Without a fallback, a document with no chunk earns only its small title bonus. With
+   // one, its title stands in for its chunks; a document whose chunks are far keeps 0.
+   assert_eq!(list_ids(&engine, json!({ "vectors": get_fallback_vectors(None) })).await, vec!["bodied", "far-body", "title-only"]);
+   assert_eq!(
+      list_ids(&engine, json!({ "vectors": get_fallback_vectors(Some(json!("zero"))) })).await,
+      vec!["bodied", "far-body", "title-only"]
+   );
+   assert_eq!(
+      list_ids(&engine, json!({ "vectors": get_fallback_vectors(Some(fallback)) })).await,
+      vec!["title-only", "bodied", "far-body"]
+   );
+}
+
+#[tokio::test]
+async fn a_fallback_needs_row_counts_and_another_vector_of_the_request() {
+   let counted = build_engine_with(get_fallback_schema(true), &get_fallback_documents()).await;
+   let uncounted = build_engine_with(get_fallback_schema(false), &get_fallback_documents()).await;
+   async fn search(engine: &Engine, vectors: Value) -> quarry::errors::Result<quarry::query::search::SearchResponse> {
+      let request = json!({ "index": "test", "vectors": vectors });
+
+      engine.search(serde_json::from_value(request).unwrap()).await
+   }
+   let only_chunks = json!([ { "field": "chunkVector", "f32": encode(&get_axis_vector(&[0])), "weight": 1.0, "floor": 0.5, "missing": { "fallbackField": "titleVector" } } ]);
+   let itself = get_fallback_vectors(Some(json!({ "fallbackField": "chunkVector" })));
+
+   assert!(search(&uncounted, get_fallback_vectors(Some(json!({ "fallbackField": "titleVector" })))).await.is_err());
+   assert!(search(&counted, only_chunks).await.is_err());
+   assert!(search(&counted, itself).await.is_err());
+
+   let mut schema = get_fallback_schema(true);
+
+   schema["fields"]["chunkVector"]["similarity"] = json!({ "weight": 1.0, "floor": 0.5, "missing": { "fallbackField": "titleVector" } });
+
+   let engine = build_engine_with(schema, &get_fallback_documents()).await;
+   let vectors =
+      json!([ { "field": "chunkVector", "f32": encode(&get_axis_vector(&[0])) }, make_similarity("titleVector", &[0], 0.1, 0.5) ]);
+
+   assert_eq!(list_ids(&engine, json!({ "vectors": vectors })).await, vec!["title-only", "bodied", "far-body"]);
+
+   // A default fallback whose field the request does not search gives no fallback, and no
+   // error: a document with no chunk earns nothing from the chunks.
+   let only_chunks = json!([ { "field": "chunkVector", "f32": encode(&get_axis_vector(&[0])) } ]);
+
+   assert_eq!(list_ids(&engine, json!({ "vectors": only_chunks })).await, vec!["bodied"]);
+}

@@ -12,6 +12,7 @@ use hashbrown::{DefaultHashBuilder, HashMap, HashTable};
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
+use crate::build::corpus_counter::count_vector_rows;
 use crate::build::impacts::{get_bm25_score, get_idf, get_impact_scale, quantize_impact};
 use crate::build::word_list_writer::{build_word_list, list_visible, AudienceObjects, WordListScope};
 use crate::errors::{QuarryError, Result};
@@ -22,7 +23,8 @@ use crate::formats::document_store::{
    ROWS_PER_GROUP,
 };
 use crate::formats::fast_values::{
-   encode_date_column, encode_keyword_column, encode_number_column, encode_u32_list_column, get_value_span_column, get_word_count_column,
+   encode_date_column, encode_keyword_column, encode_number_column, encode_u32_list_column, get_row_count_column, get_value_span_column,
+   get_word_count_column,
 };
 use crate::formats::header::{write_header, Magic, HEADER_SIZE};
 use crate::formats::lexical::dictionary::{
@@ -1161,6 +1163,14 @@ fn write_fast_columns(documents: &[SegmentDocument], schema: &IndexSchema, files
    let mut columns = IndexMap::new();
 
    for (field_name, field) in &schema.fields {
+      if let Some(vector) = field.as_vector().filter(|vector| vector.row_counts) {
+         let counts: Vec<Option<f64>> =
+            documents.iter().map(|document| Some(count_vector_rows(document, field_name, vector.unit) as f64)).collect();
+         let name = get_row_count_column(field_name);
+
+         columns.insert(name.clone(), files.add(format!("fast/{name}.bin"), encode_number_column(&counts)));
+      }
+
       for (variant_name, variant) in field.as_text().iter().flat_map(|text| text.variants.iter()).filter(|(_, variant)| variant.word_counts)
       {
          let units: Vec<&[TokenPosition]> = documents

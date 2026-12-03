@@ -149,17 +149,71 @@ struct VectorFieldInput {
    partitioning: Partitioning,
    #[serde(default)]
    similarity: Option<VectorSimilarity>,
+   #[serde(default)]
+   row_counts: bool,
 }
 
 /// How a request's `vectors` score this field unless the request says otherwise. The
 /// right numbers depend on the embedding model, which the schema knows.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VectorSimilarity {
    pub weight: f64,
    pub floor: f64,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub unknown_word_weight: Option<f64>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub missing: Option<MissingVector>,
+}
+
+/// What a similarity vector gives a document that has no row in its field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MissingVector {
+   /// `"zero"`: no bonus, as for a document far from the query.
+   Zero(ZeroBonus),
+
+   /// The similarity of the document in another vector field of the request.
+   Fallback(FallbackVector),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ZeroBonus {
+   Zero,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FallbackVector {
+   pub fallback_field: String,
+}
+
+impl MissingVector {
+   /// The field whose similarity stands in, when there is one.
+   pub fn get_fallback_field(&self) -> Option<&str> {
+      match self {
+         MissingVector::Zero(_) => None,
+         MissingVector::Fallback(fallback) => Some(&fallback.fallback_field),
+      }
+   }
+}
+
+/// Check what a vector field's similarity gives a document with no row against the schema:
+/// a fallback names another vector field, and the field itself keeps row counts.
+pub fn check_missing_vector(schema: &IndexSchema, field: &str, missing: &MissingVector) -> std::result::Result<(), String> {
+   let Some(fallback) = missing.get_fallback_field() else {
+      return Ok(());
+   };
+
+   let has_row_counts = schema.fields.get(field).and_then(FieldDefinition::as_vector).is_some_and(|vector| vector.row_counts);
+   let is_vector = schema.fields.get(fallback).and_then(FieldDefinition::as_vector).is_some();
+
+   if !has_row_counts || !is_vector || fallback == field {
+      return Err(format!("a fallbackField for {field} needs rowCounts on {field} and names another vector field"));
+   }
+
+   Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -172,6 +226,9 @@ pub struct VectorField {
    pub rescore_dims: u32,
    pub partitioning: Partitioning,
    pub similarity: Option<VectorSimilarity>,
+
+   /// Keeps each document's count of rows, which tells a document with no row apart.
+   pub row_counts: bool,
 
    /// Whether the input named `rescoreDims`. A defaulted one is added after the other
    /// keys, so it serializes last, as manifests store it.
@@ -186,6 +243,7 @@ impl From<VectorFieldInput> for VectorField {
          rescore_dims: input.rescore_dims.unwrap_or(0),
          partitioning: input.partitioning,
          similarity: input.similarity,
+         row_counts: input.row_counts,
          is_rescore_dims_given: input.rescore_dims.is_some(),
       }
    }
@@ -210,6 +268,11 @@ impl Serialize for VectorField {
 
       if let Some(similarity) = &self.similarity {
          state.serialize_field("similarity", similarity)?;
+      }
+
+      // Left out when false, so a schema without it keeps its hash.
+      if self.row_counts {
+         state.serialize_field("rowCounts", &true)?;
       }
 
       state.end()
@@ -1149,9 +1212,13 @@ fn check_ranking_defaults(schema: &IndexSchema, problems: &mut Vec<String>) {
          }
       }
 
-      let Some(similarity) = field.as_vector().and_then(|vector| vector.similarity) else {
+      let Some(similarity) = field.as_vector().and_then(|vector| vector.similarity.as_ref()) else {
          continue;
       };
+
+      if let Some(Err(problem)) = similarity.missing.as_ref().map(|missing| check_missing_vector(schema, name, missing)) {
+         problems.push(format!("vector field {name}: {problem}"));
+      }
 
       if similarity.weight < 0.0
          || similarity.unknown_word_weight.is_some_and(|weight| weight < 0.0)

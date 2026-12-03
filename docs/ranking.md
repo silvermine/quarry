@@ -809,6 +809,35 @@ defaults for them. A request names them, or the `similarity` of the vector field
 schema does. The bonus adds to every other score of the document, so the caller chooses a
 weight that suits the scale of those scores.
 
+**A missing vector.** A document with no row in a vector field, such as a document with no
+body text in a field of body chunks, earns no bonus from that field. It then loses to
+documents that have the field, however well it matches otherwise. With
+`missing.fallbackField`, an entry of `vectors` scores such a document by its similarity in
+another field of the request's `vectors` instead:
+
+```text
+no row          the document has no row in the entry's field: for a document-unit field, it
+                   sent no vector for the field; for a child-unit field, none of its
+                   children sent one (it has no children, or none with the field)
+fallback        for each document d with no row, in the fallback field's list, at or above
+                   the entry's floor: fused(d) += weight × (s − floor) / (1 − floor)
+                   with the entry's own weight and floor, and s its similarity in the
+                   fallback field, as the fallback list scored it: with
+                   vectorBreadthDecay above 0, its further rows add above the fallback
+                   entry's floor, not this entry's
+```
+
+   * **Row counts tell.** The vector search finds only near rows, so it cannot tell a
+     document with no row from a document with far rows. The field's `rowCounts`
+     ([Schema](schema.md#field-options)) keeps the count, and a segment built without it
+     gives no fallback.
+   * **From the fallback's own list.** The fallback reads the documents that the fallback
+     field's entry already found, with that entry's query vector and depth. Thus it reads
+     no vector rows, only the row count column. A document that the fallback list did not
+     find earns nothing.
+   * **Both bonuses add.** The fallback entry still gives its own bonus, with its own
+     weight. The fallback adds the bonus that the missing field would give.
+
 **Below every floor.** A query can match no word and have no document at any floor. A
 misspelled one-word query is an example. With `fusion.belowFloor` set to `drop`, the
 default, such a query returns nothing. With `nearest`, three things occur for this query:

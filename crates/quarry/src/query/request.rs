@@ -15,12 +15,12 @@ use crate::formats::token_position::{has_no_tokens, TokenPosition};
 use crate::producer::format::decode_lenient_base64;
 use crate::query::sort::SortScalar;
 use crate::schema::index_schema::{
-   check_field_match, check_minimum_should_match, check_recency_rule, check_unknown_word, has_text_variant, list_exact_variants,
-   parse_date_millis, FieldDefinition, IndexSchema, Recency, MAX_DEPTH, MAX_EMPTY_BETWEEN, MAX_RESULTS,
+   check_field_match, check_minimum_should_match, check_missing_vector, check_recency_rule, check_unknown_word, has_text_variant,
+   list_exact_variants, parse_date_millis, FieldDefinition, IndexSchema, Recency, MAX_DEPTH, MAX_EMPTY_BETWEEN, MAX_RESULTS,
 };
 pub use crate::schema::index_schema::{
-   AppliesTo, BelowFloor, CommonWords, FieldMatch, FusionMethod, MatchMode, MinimumShouldMatch, MissingDate, PhraseMode, RecencyRule,
-   SortOrder, UnknownWord,
+   AppliesTo, BelowFloor, CommonWords, FieldMatch, FusionMethod, MatchMode, MinimumShouldMatch, MissingDate, MissingVector, PhraseMode,
+   RecencyRule, SortOrder, UnknownWord,
 };
 
 const DEFAULT_MIN_DEPTH: usize = 100;
@@ -230,6 +230,8 @@ pub struct SimilarityVectorInput {
    pub floor: Option<f64>,
    #[serde(default)]
    pub unknown_word_weight: Option<f64>,
+   #[serde(default)]
+   pub missing: Option<MissingVector>,
 }
 
 /// Which of the query's words a document must hold to be in a word list.
@@ -458,6 +460,10 @@ pub struct SimilarityVector {
 
    /// The weight when the query holds an unknown word; `weight` when omitted.
    pub unknown_word_weight: f64,
+
+   /// The index, in the request's `vectors`, of the vector whose similarity scores a
+   /// document with no row in this field.
+   pub fallback_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1161,7 +1167,7 @@ fn resolve_similarity_vectors(request: &SearchRequest, schema: &IndexSchema) -> 
    inputs
       .iter()
       .map(|input| {
-         let defaults = schema.fields.get(&input.field).and_then(FieldDefinition::as_vector).and_then(|field| field.similarity);
+         let defaults = schema.fields.get(&input.field).and_then(FieldDefinition::as_vector).and_then(|field| field.similarity.as_ref());
          let query = to_query_vector(&input.field, &input.f32, schema)?;
 
          let (Some(weight), Some(floor)) = (input.weight.or(defaults.map(|d| d.weight)), input.floor.or(defaults.map(|d| d.floor))) else {
@@ -1170,7 +1176,20 @@ fn resolve_similarity_vectors(request: &SearchRequest, schema: &IndexSchema) -> 
 
          let unknown_word_weight = input.unknown_word_weight.or(defaults.and_then(|d| d.unknown_word_weight)).unwrap_or(weight);
 
-         Ok(SimilarityVector { query, weight, floor, unknown_word_weight })
+         let missing = input.missing.as_ref().or(defaults.and_then(|d| d.missing.as_ref()));
+
+         missing.map(|missing| check_missing_vector(schema, &input.field, missing)).transpose().map_err(invalid)?;
+
+         // A schema default must never make a field required, so its fallback applies only
+         // when the request also searches the fallback field; one the request sends must.
+         let fallback = missing.and_then(MissingVector::get_fallback_field);
+         let fallback_index = fallback.and_then(|fallback| inputs.iter().position(|other| other.field == fallback));
+
+         if input.missing.is_some() && fallback.is_some() && fallback_index.is_none() {
+            return Err(invalid(format!("the fallbackField of {} must be another of the request's vectors", input.field)));
+         }
+
+         Ok(SimilarityVector { query, weight, floor, unknown_word_weight, fallback_index })
       })
       .collect()
 }

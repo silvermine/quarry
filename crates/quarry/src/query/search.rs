@@ -14,7 +14,7 @@ use crate::cache::lru_cache::LruCache;
 use crate::errors::{QuarryError, Result};
 use crate::formats::document_store::Tokens;
 use crate::formats::document_store::{get_id_hash, DocumentRow};
-use crate::formats::fast_values::FastValueKind;
+use crate::formats::fast_values::{get_row_count_column, FastValueColumn, FastValueKind};
 use crate::formats::roaring::TombstoneSet;
 use crate::js_math::{js_max, js_min};
 use crate::manifest::manifest::{SharedDictionaryRef, TombstoneEntry};
@@ -1265,6 +1265,71 @@ fn add_similarity(
    is_below_floor
 }
 
+/// A similarity vector's list, and its field's row count column, per segment, when it has
+/// a fallback field.
+struct SimilarityList {
+   scores: Vec<VectorScore>,
+   row_counts: Option<Vec<Option<Arc<FastValueColumn>>>>,
+}
+
+/// Retrieve a similarity vector's list, with the row count column its fallback needs.
+async fn get_similarity_list(
+   segments: &[Arc<SegmentState>],
+   view: &EpochView,
+   request: &NormalizedRequest,
+   vector: &SimilarityVector,
+) -> Result<SimilarityList> {
+   let column = get_row_count_column(&vector.query.field);
+   let breadth = Breadth { decay: request.vector_breadth_decay, floor: vector.floor };
+   let (scores, row_counts) = try_join(get_vector_list(segments, view, request, &vector.query, breadth), async {
+      match vector.fallback_index {
+         Some(_) => {
+            try_join_all(segments.iter().map(|segment| segment.reader.get_fast_column(&column, FastValueKind::Number))).await.map(Some)
+         }
+         None => Ok(None),
+      }
+   })
+   .await?;
+
+   Ok(SimilarityList { scores, row_counts })
+}
+
+/// Score each document that has no row in a similarity vector's field by its similarity in
+/// the vector's fallback field, from the fallback's list (docs/ranking.md#similarity-scoring). A segment built without the row
+/// count column gives no document a fallback.
+fn add_fallback_scores(lists: Vec<SimilarityList>, view: &EpochView, request: &NormalizedRequest) -> Vec<Vec<VectorScore>> {
+   let fallbacks: Vec<Vec<VectorScore>> = request
+      .vectors
+      .iter()
+      .zip(&lists)
+      .map(|(vector, list)| {
+         let (Some(source), Some(counts)) = (vector.fallback_index, &list.row_counts) else {
+            return Vec::new();
+         };
+
+         let has_no_row = |score: &&VectorScore| {
+            counts[score.segment_index].as_ref().and_then(|column| column.get_number(score.ordinal).ok().flatten()) == Some(0.0)
+         };
+         lists[source].scores.iter().filter(has_no_row).cloned().collect()
+      })
+      .collect();
+
+   lists
+      .into_iter()
+      .zip(fallbacks)
+      .map(|(list, fallback)| {
+         if fallback.is_empty() {
+            return list.scores;
+         }
+
+         let mut scores: Vec<VectorScore> = list.scores.into_iter().chain(fallback).collect();
+
+         scores.sort_by(|a, b| by_score_then_ordinal(&view.segments, a, b));
+         scores
+      })
+      .collect()
+}
+
 fn from_lexical(score: &LexicalScore) -> FusedItem {
    FusedItem { segment_index: score.segment_index, ordinal: score.ordinal, score: score.score, best_child_index: score.best_child_index }
 }
@@ -1328,14 +1393,13 @@ async fn search_in_scope(
             None => Ok(Vec::new()),
          }
       },
-      try_join_all(request.vectors.iter().map(|vector| {
-         get_vector_list(&segments, view, request, &vector.query, Breadth { decay: request.vector_breadth_decay, floor: vector.floor })
-      })),
+      try_join_all(request.vectors.iter().map(|vector| get_similarity_list(&segments, view, request, vector))),
       find_unknown_word(&segments, view, request),
       list_keyword_clauses(&segments, request),
       try_join_all(request.word_lists.iter().map(|list| get_word_list(view, request, list, &segments, &synonym_terms))),
    )?;
 
+   let similarity = add_fallback_scores(similarity, view, request);
    let extra_lists: Vec<FusedList> = request
       .word_lists
       .iter()

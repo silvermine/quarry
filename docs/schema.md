@@ -177,7 +177,8 @@ match `[a-z][a-z0-9_]*`. Names that begin with an underscore are reserved for th
 | `dims` | `vector` | Dimension count of the embeddings; a multiple of 32 |
 | `rescoreDims` | `vector` | Leading dimensions kept in the int8 rescore rows; at most `dims`, and `dims` when omitted. Keep the default unless the embedding model is trained so that its leading dimensions carry most of the signal ([Vectors](formats/vectors.md#why-int8-rescore-vectors)) |
 | `partitioning` | `vector` | `minRows` (default 50,000), `maxPartitions` (default 768), and `kmeansPasses` (default 4) for the [partition build](formats/vectors.md#partition-build); each can be omitted |
-| `similarity` | `vector` | How a request's `vectors` score this field unless the request says otherwise: `weight`, `floor`, and optionally `unknownWordWeight` ([Ranking](ranking.md#similarity-scoring)). None when omitted |
+| `similarity` | `vector` | How a request's `vectors` score this field unless the request says otherwise: `weight`, `floor`, and optionally `unknownWordWeight` and `missing` ([Ranking](ranking.md#similarity-scoring)). A default `missing.fallbackField` applies only to a request whose `vectors` also name the fallback field; any other request scores a document with no row as `zero`. None when omitted |
+| `rowCounts` | `vector` | `true` to keep each document's count of rows in the field ([row counts](formats/fast-values.md#row-counts)), which a similarity vector's `missing` fallback needs; default `false` |
 | `predicate` | `permission` | The permission predicate; the stock one is `subset-match` |
 | `defaultVisibility` | `permission` | `public` or `none`, for documents with no audiences |
 | `attributes` | `permission` | Map of attribute name to `id` (0–15, unique) and `kind` (`exact` or `anyOf`); at most 16 attributes |

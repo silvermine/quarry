@@ -34,6 +34,11 @@ pub fn get_word_count_column(field: &str, variant: &str) -> String {
    format!("{field}.{variant}.count")
 }
 
+/// The fast column holding each document's count of rows in a vector field.
+pub fn get_row_count_column(field: &str) -> String {
+   format!("{field}.rows")
+}
+
 /// The fast column holding each document's value spans in a text variant with a
 /// `valueGap` (docs/formats/fast-values.md#value-spans).
 pub fn get_value_span_column(field: &str, variant: &str) -> String {
