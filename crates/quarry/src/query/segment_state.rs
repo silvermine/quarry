@@ -210,11 +210,11 @@ pub struct SegmentState {
    pub reader: Arc<SegmentReader>,
 
    tombstones: Arc<TombstoneSet>,
-   filters: Vec<FilterCheck>,
+   filters: Vec<Arc<FilterCheck>>,
 
    /// The filters on entry fields, which one access entry must pass together with the
    /// claims.
-   entry_filters: Vec<FilterCheck>,
+   entry_filters: Vec<Arc<FilterCheck>>,
 
    child_map: Option<Arc<Vec<u32>>>,
    entry_map: Option<Arc<Vec<u32>>>,
@@ -297,13 +297,38 @@ impl SegmentState {
       Ok(SegmentState {
          reader,
          tombstones,
-         filters,
-         entry_filters,
+         filters: filters.into_iter().map(Arc::new).collect(),
+         entry_filters: entry_filters.into_iter().map(Arc::new).collect(),
          child_map,
          entry_map,
          verdicts,
          visibility,
          word_matches: OnceLock::new(),
+         document_hint: AtomicU32::new(0),
+      })
+   }
+
+   /// Derive the state of the same segment and request with more filters, as an extra word
+   /// list has. It shares what this state loaded and loads only the columns of the new
+   /// filters. A document that this state ruled out stays ruled out, because the filters
+   /// only add conditions; every other document is decided again.
+   pub async fn with_filters(&self, filters: &[Filter], schema: &IndexSchema) -> Result<SegmentState> {
+      let loaded = try_join_all(filters.iter().map(|filter| SegmentState::load_filter(&self.reader, filter, schema))).await?;
+      let (entry_filters, document_filters): (Vec<FilterCheck>, Vec<FilterCheck>) =
+         loaded.into_iter().partition(|check| schema.is_entry_field(check.filter.field()));
+      let with = |own: &[Arc<FilterCheck>], more: Vec<FilterCheck>| own.iter().cloned().chain(more.into_iter().map(Arc::new)).collect();
+      let carry = |verdict: &AtomicU8| AtomicU8::new(if verdict.load(Ordering::Relaxed) == 2 { 2 } else { 0 });
+
+      Ok(SegmentState {
+         reader: self.reader.clone(),
+         tombstones: self.tombstones.clone(),
+         filters: with(&self.filters, document_filters),
+         entry_filters: with(&self.entry_filters, entry_filters),
+         child_map: self.child_map.clone(),
+         entry_map: self.entry_map.clone(),
+         verdicts: self.verdicts.iter().map(carry).collect(),
+         visibility: self.visibility.clone(),
+         word_matches: self.word_matches.clone(),
          document_hint: AtomicU32::new(0),
       })
    }

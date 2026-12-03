@@ -91,13 +91,7 @@ async fn apply_required_any(
    request: &NormalizedRequest,
    forms: &Tokens,
 ) -> Result<()> {
-   let mut holders = vec![HashSet::new(); segments.len()];
-
-   for (variant, tokens) in forms {
-      for (term, documents) in plan_rule(segments, schema, request, variant, tokens).await? {
-         holders[term.segment_index].extend(documents);
-      }
-   }
+   let holders = list_holders(segments, schema, request, forms).await?;
 
    for (segment, held) in segments.iter().zip(holders) {
       for ordinal in 0..segment.reader.entry.doc_count {
@@ -108,6 +102,61 @@ async fn apply_required_any(
    }
 
    Ok(())
+}
+
+/// List the words of a query whose variants hold one token list each: one entry for each
+/// position that holds a token in some variant, with the forms of that position by variant,
+/// as an entry of `requiredAny` lists them. An empty position is no word.
+pub(crate) fn list_word_forms(tokens: &Tokens) -> Vec<Tokens> {
+   let count = tokens.values().map(Vec::len).max().unwrap_or(0);
+
+   (0..count)
+      .map(|index| {
+         let forms = tokens.iter().filter_map(|(variant, positions)| positions.get(index).map(|position| (variant, position)));
+
+         forms.filter(|(_, position)| !position.is_empty()).map(|(variant, position)| (variant.clone(), vec![position.clone()])).collect()
+      })
+      .filter(|forms: &Tokens| !forms.is_empty())
+      .collect()
+}
+
+/// List, per segment, the documents that hold a word in any of its forms, in any searched
+/// field or its children, as the index stores them.
+async fn list_holders(
+   segments: &[Arc<SegmentState>],
+   schema: &IndexSchema,
+   request: &NormalizedRequest,
+   forms: &Tokens,
+) -> Result<Vec<HashSet<u32>>> {
+   let mut holders = vec![HashSet::new(); segments.len()];
+
+   for (variant, tokens) in forms {
+      for (term, documents) in plan_rule(segments, schema, request, variant, tokens).await? {
+         holders[term.segment_index].extend(documents);
+      }
+   }
+
+   Ok(holders)
+}
+
+/// List, per segment, the documents that hold every word in any of its forms, each word in
+/// any searched field, as the index stores them: eligibility is not checked. With no
+/// words, no document qualifies.
+pub(crate) async fn list_documents_holding_all(
+   segments: &[Arc<SegmentState>],
+   schema: &IndexSchema,
+   request: &NormalizedRequest,
+   words: &[Tokens],
+) -> Result<Vec<HashSet<u32>>> {
+   let held = try_join_all(words.iter().map(|forms| list_holders(segments, schema, request, forms))).await?;
+   let mut words = held.into_iter();
+   let mut all = words.next().unwrap_or_else(|| vec![HashSet::new(); segments.len()]);
+
+   for word in words {
+      all.iter_mut().zip(&word).for_each(|(all, word)| all.retain(|document| word.contains(document)));
+   }
+
+   Ok(all)
 }
 
 async fn apply_excluded(

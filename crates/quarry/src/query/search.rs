@@ -25,12 +25,14 @@ use crate::query::exact::{list_exact_matches, ExactCandidate};
 use crate::query::facets::{count_facets, FacetCounts};
 use crate::query::field_match::list_field_match_bonuses;
 use crate::query::highlight::{list_highlights, Highlight};
+use crate::query::idf::get_idf;
 use crate::query::keyword_match::{list_keyword_clauses, KeywordClause};
 use crate::query::lexical::{plan_terms, plan_typed_terms, LexicalScore, PlannedTerm};
 use crate::query::maxscore::{retrieve_lexical, LexicalContext};
 use crate::query::phrase::{join_synonym_tokens, list_phrase_bonuses, list_phrase_pairs, list_phrase_tokens, PhraseCandidate};
 use crate::query::request::{
-   to_exact_request, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, QueryVector, SimilarityVector, SortKey, UnknownWord,
+   to_exact_request, to_word_list_request, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, QueryVector, SimilarityVector, SortKey,
+   UnknownWord, WordList, WordListWords,
 };
 use crate::query::rewrite::{prepare_request, Rewrite};
 use crate::query::segment_reader::{load_tombstones, CachedObject, SegmentReader, TieredStore};
@@ -38,7 +40,7 @@ use crate::query::segment_state::SegmentState;
 use crate::query::shared_dictionary::SharedDictionary;
 use crate::query::sort::{compare_sort_values, list_sort_values, SortScalar};
 use crate::query::vector::{search_segment_vectors, Breadth, VectorScore};
-use crate::query::word_rules::apply_word_rules;
+use crate::query::word_rules::{apply_word_rules, list_documents_holding_all, list_word_forms};
 use crate::schema::index_schema::{FieldDefinition, FusionMethod, IndexSchema, SortOrder};
 use crate::synonyms::expand::{SynonymIndex, SynonymTerm};
 use crate::synonyms::synonym_set::{get_synonym_set_key, parse_synonym_set};
@@ -82,6 +84,11 @@ pub struct SearchHit {
    pub lexical: Option<RankedScore>,
    #[serde(skip_serializing_if = "Option::is_none")]
    pub vector: Option<RankedScore>,
+
+   /// The hit's rank and score in each of the request's extra word lists, in request
+   /// order, with `null` for a list that does not hold it, when the request has such lists.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub word_lists: Option<Vec<Option<RankedScore>>>,
 
    /// The best child's document store reference, `{ key, anchor? }`, as stored.
    #[serde(skip_serializing_if = "Option::is_none")]
@@ -187,6 +194,12 @@ struct ListRank {
    score: f64,
 }
 
+impl From<ListRank> for RankedScore {
+   fn from(list: ListRank) -> RankedScore {
+      RankedScore { rank: list.rank, score: list.score }
+   }
+}
+
 #[derive(Debug, Clone)]
 struct Candidate {
    key: u64,
@@ -196,6 +209,9 @@ struct Candidate {
    lexical: Option<ListRank>,
    vector: Option<ListRank>,
    exact: Option<ListRank>,
+
+   /// The document's place in each extra word list that holds it, by the list's index.
+   word_lists: Vec<Option<ListRank>>,
 
    /// The tier the final order sorts by before score; lower tiers come first.
    tier: u32,
@@ -224,6 +240,7 @@ impl Candidate {
          lexical: None,
          vector: None,
          exact: None,
+         word_lists: Vec::new(),
          tier: 0,
          best_rank: None,
          best_child_index: None,
@@ -253,6 +270,10 @@ impl Candidate {
          FusedListName::Lexical => self.lexical = Some(rank),
          FusedListName::Exact => self.exact = Some(rank),
          FusedListName::Vector => self.vector = Some(rank),
+         FusedListName::Words(index) => {
+            self.word_lists.resize(self.word_lists.len().max(index + 1), None);
+            self.word_lists[index] = Some(rank);
+         }
       }
    }
 }
@@ -370,7 +391,7 @@ async fn get_lexical_list(
 
    let terms = plan_terms(segments, &view.schema, request, synonym_terms).await?;
 
-   let context = LexicalContext { terms: &terms, segments, schema: &view.schema, depth: request.depth };
+   let context = LexicalContext { terms: &terms, segments, schema: &view.schema, depth: request.depth, only: None };
    let scores = retrieve_lexical(&context).await?;
 
    Ok(LexicalList { terms, scores })
@@ -398,11 +419,87 @@ async fn get_vector_list(
    Ok(scores)
 }
 
+/// What an extra word list found: its documents, best first, and the share of its weight
+/// that the rarity of its match leaves it.
+struct FoundWordList {
+   scores: Vec<LexicalScore>,
+   rarity: f64,
+}
+
+/// How rare a match that the `holders` hold is among the segments' documents, from above
+/// 0 to 1: its IDF as a share of the IDF of a match that one document holds.
+fn get_rarity(holders: &[HashSet<u32>], segments: &[Arc<SegmentState>]) -> f64 {
+   let held: usize = holders.iter().map(HashSet::len).sum();
+   let documents: u64 = segments.iter().map(|segment| u64::from(segment.reader.entry.doc_count)).sum();
+
+   get_idf(held as f64, documents as f64) / get_idf(1.0, documents as f64)
+}
+
+/// Retrieve one extra word list (docs/ranking.md#extra-word-lists): a lexical retrieval of
+/// the list's fields, limited by its own filters and word rule.
+async fn get_word_list(
+   view: &EpochView,
+   request: &NormalizedRequest,
+   list: &WordList,
+   segments: &[Arc<SegmentState>],
+   synonym_terms: &HashMap<String, Vec<SynonymTerm>>,
+) -> Result<FoundWordList> {
+   let empty = FoundWordList { scores: Vec::new(), rarity: 1.0 };
+
+   // The gate needs to know only whether one more document than it allows qualifies.
+   let depth = list.max_hits.map_or(list.depth, |max_hits| list.depth.max(max_hits + 1));
+   let list_request = to_word_list_request(request, list, depth);
+
+   if list_request.tokens.values().all(|positions| positions.is_empty()) {
+      return Ok(empty);
+   }
+
+   let schema = &view.schema;
+   let filtered = try_join_all(
+      segments
+         .iter()
+         .filter(|_| !list.filters.is_empty())
+         .map(|segment| async move { Ok::<_, QuarryError>(Arc::new(segment.with_filters(&list.filters, schema).await?)) }),
+   )
+   .await?;
+   let segments = if list.filters.is_empty() { segments } else { &filtered[..] };
+
+   let (holders, terms) = try_join(
+      async {
+         if list.words != WordListWords::All {
+            return Ok(None);
+         }
+
+         list_documents_holding_all(segments, schema, &list_request, &list_word_forms(&list_request.tokens)).await.map(Some)
+      },
+      plan_terms(segments, schema, &list_request, synonym_terms),
+   )
+   .await?;
+
+   if holders.as_ref().is_some_and(|holders| holders.iter().all(HashSet::is_empty)) {
+      return Ok(empty);
+   }
+
+   let rarity = holders.as_ref().filter(|_| list.rarity_weighted).map_or(1.0, |holders| get_rarity(holders, segments));
+   let lexical = LexicalContext { terms: &terms, segments, schema, depth, only: holders.as_deref() };
+   let mut scores = retrieve_lexical(&lexical).await?;
+
+   if list.max_hits.is_some_and(|max_hits| scores.len() > max_hits) {
+      scores.clear();
+   }
+
+   scores.truncate(list.depth);
+   Ok(FoundWordList { scores, rarity })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FusedListName {
    Lexical,
    Exact,
    Vector,
+
+   /// An extra word list, by its index in the request.
+   Words(usize),
 }
 
 /// One ranked list's item, whichever retrieval produced it.
@@ -417,6 +514,7 @@ struct FusedItem {
 struct FusedList {
    name: FusedListName,
    weight: f64,
+   rrf_k: f64,
    items: Vec<FusedItem>,
 }
 
@@ -438,26 +536,36 @@ fn find_or_add_candidate<'a>(
 /// Fuse ranked lists, each document gaining its weighted credit from every list that holds
 /// it (docs/ranking.md#fusion). A document's best child comes from the best-ranked list
 /// that gives it one, the earlier list on equal ranks.
-fn fuse(lists: &[FusedList], view: &EpochView, rrf_k: f64, method: FusionMethod) -> Vec<Candidate> {
+fn fuse(lists: &[FusedList], view: &EpochView, method: FusionMethod) -> Vec<Candidate> {
    let mut candidates: Vec<Candidate> = Vec::new();
    let mut by_key: HashMap<u64, usize> = HashMap::new();
 
+   fuse_into(&mut candidates, &mut by_key, lists, view, method);
+   candidates
+}
+
+/// Fuse ranked lists into candidates that other lists already gave.
+fn fuse_into(
+   candidates: &mut Vec<Candidate>,
+   by_key: &mut HashMap<u64, usize>,
+   lists: &[FusedList],
+   view: &EpochView,
+   method: FusionMethod,
+) {
    for list in lists {
       let scale = ListScale::new(&list.items, method);
 
       for (index, item) in list.items.iter().enumerate() {
          let key = get_key(&view.segments, item.segment_index, item.ordinal);
 
-         let candidate = find_or_add_candidate(&mut candidates, &mut by_key, key, item.segment_index, item.ordinal);
+         let candidate = find_or_add_candidate(candidates, by_key, key, item.segment_index, item.ordinal);
          let rank = index + 1;
 
          candidate.set_list(list.name, ListRank { rank, score: item.score });
-         candidate.score += scale.credit(list.weight, rank, item.score, rrf_k);
+         candidate.score += scale.credit(list.weight, rank, item.score, list.rrf_k);
          candidate.offer_best_child(rank, item.best_child_index);
       }
    }
-
-   candidates
 }
 
 /// How one list turns a document into credit: by rank, or by its score shifted by `offset`
@@ -914,8 +1022,13 @@ async fn build_hits(
          rank: request.from + index + 1,
          id,
          score: candidate.score,
-         lexical: candidate.lexical.map(|lexical| RankedScore { rank: lexical.rank, score: lexical.score }),
-         vector: candidate.vector.map(|vector| RankedScore { rank: vector.rank, score: vector.score }),
+         lexical: candidate.lexical.map(RankedScore::from),
+         vector: candidate.vector.map(RankedScore::from),
+         word_lists: (!request.word_lists.is_empty()).then(|| {
+            let get = |index: usize| candidate.word_lists.get(index).copied().flatten();
+
+            (0..request.word_lists.len()).map(|index| get(index).map(RankedScore::from)).collect()
+         }),
          best_child,
          stored: StoredFields(stored),
          sort,
@@ -975,12 +1088,13 @@ async fn rank_words_first(
    phrase_tokens: &Tokens,
    weight: f64,
 ) -> Result<Vec<Candidate>> {
+   let rrf_k = request.fusion.rrf_k;
    let lists = [
-      FusedList { name: FusedListName::Lexical, weight: 1.0, items: to_fused_items(&lexical.scores, from_lexical) },
-      FusedList { name: FusedListName::Exact, weight: 1.0, items: to_fused_items(&exact.scores, from_lexical) },
+      FusedList { name: FusedListName::Lexical, weight: 1.0, rrf_k, items: to_fused_items(&lexical.scores, from_lexical) },
+      FusedList { name: FusedListName::Exact, weight: 1.0, rrf_k, items: to_fused_items(&exact.scores, from_lexical) },
    ];
 
-   let mut words = fuse(&lists, view, request.fusion.rrf_k, FusionMethod::Rrf);
+   let mut words = fuse(&lists, view, FusionMethod::Rrf);
 
    load_sort_keys(&mut words, Some(&exact.terms), segments, &view.schema, request).await?;
 
@@ -1130,7 +1244,7 @@ async fn search_in_scope(
 
    let is_words_first = request.match_mode == MatchMode::ExactWordsFirst;
 
-   let (lexical, exact, vector, similarity, unknown_word, keyword_hits) = futures::try_join!(
+   let (lexical, exact, vector, similarity, unknown_word, keyword_hits, word_lists) = futures::try_join!(
       get_lexical_list(&segments, view, request, &synonym_terms),
       async {
          // In exact mode the main list already searches only exact tokens.
@@ -1152,7 +1266,21 @@ async fn search_in_scope(
       })),
       find_unknown_word(&segments, view, request),
       list_keyword_clauses(&segments, request),
+      try_join_all(request.word_lists.iter().map(|list| get_word_list(view, request, list, &segments, &synonym_terms))),
    )?;
+
+   let extra_lists: Vec<FusedList> = request
+      .word_lists
+      .iter()
+      .zip(&word_lists)
+      .enumerate()
+      .map(|(index, (list, found))| FusedList {
+         name: FusedListName::Words(index),
+         weight: list.weight * found.rarity,
+         rrf_k: list.rrf_k,
+         items: to_fused_items(&found.scores, from_lexical),
+      })
+      .collect();
 
    let lexical_weight = unknown_word.map_or(request.fusion.lexical_weight, |unknown_word| unknown_word.lexical_weight);
    let vector_weight = unknown_word.and_then(|unknown_word| unknown_word.vector_weight).unwrap_or(request.fusion.vector_weight);
@@ -1160,12 +1288,14 @@ async fn search_in_scope(
    let mut candidates = if is_words_first {
       rank_words_first(&lexical, &exact, &segments, view, request, &phrase_tokens, lexical_weight).await?
    } else {
+      let rrf_k = request.fusion.rrf_k;
       let lists = [
-         FusedList { name: FusedListName::Lexical, weight: lexical_weight, items: to_fused_items(&lexical.scores, from_lexical) },
-         FusedList { name: FusedListName::Exact, weight: lexical_weight, items: to_fused_items(&exact.scores, from_lexical) },
+         FusedList { name: FusedListName::Lexical, weight: lexical_weight, rrf_k, items: to_fused_items(&lexical.scores, from_lexical) },
+         FusedList { name: FusedListName::Exact, weight: lexical_weight, rrf_k, items: to_fused_items(&exact.scores, from_lexical) },
          FusedList {
             name: FusedListName::Vector,
             weight: vector_weight,
+            rrf_k,
             items: to_fused_items(&vector, |score| FusedItem {
                segment_index: score.segment_index,
                ordinal: score.ordinal,
@@ -1175,7 +1305,7 @@ async fn search_in_scope(
          },
       ];
 
-      fuse(&lists, view, request.fusion.rrf_k, request.fusion.method)
+      fuse(&lists, view, request.fusion.method)
    };
 
    // Exact words first has its word list's sort keys already, and no tiers beyond it.
@@ -1188,6 +1318,7 @@ async fn search_in_scope(
 
    let mut by_key: HashMap<u64, usize> = candidates.iter().enumerate().map(|(position, candidate)| (candidate.key, position)).collect();
 
+   fuse_into(&mut candidates, &mut by_key, &extra_lists, view, request.fusion.method);
    add_keyword_hits(&mut candidates, &mut by_key, &keyword_hits, &segments, view, request.depth);
 
    let is_below_floor =
@@ -1453,6 +1584,7 @@ mod tests {
          score: 0.5,
          lexical: Some(RankedScore { rank: 2, score: 1.25 }),
          vector: None,
+         word_lists: None,
          best_child: Some(serde_json::json!({ "key": "c1" })),
          stored: StoredFields(vec![("title".to_string(), serde_json::json!("T")), ("a".to_string(), serde_json::json!(1))]),
          sort: None,

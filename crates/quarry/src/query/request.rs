@@ -229,6 +229,42 @@ pub struct SimilarityVectorInput {
    pub unknown_word_weight: Option<f64>,
 }
 
+/// Which of the query's words a document must hold to be in a word list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WordListWords {
+   /// Any word, as the main word list.
+   #[default]
+   Any,
+
+   /// Every word, each in any of its forms.
+   All,
+}
+
+/// One more word list for the request to fuse (docs/ranking.md#extra-word-lists).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WordListInput {
+   pub fields: Vec<String>,
+   pub weight: f64,
+   #[serde(default)]
+   pub boosts: Option<IndexMap<String, f64>>,
+   #[serde(default)]
+   pub variants: Option<Vec<String>>,
+   #[serde(default)]
+   pub words: Option<WordListWords>,
+   #[serde(default)]
+   pub filters: Option<Vec<FilterInput>>,
+   #[serde(default)]
+   pub depth: Option<f64>,
+   #[serde(default)]
+   pub rrf_k: Option<f64>,
+   #[serde(default)]
+   pub max_hits: Option<f64>,
+   #[serde(default)]
+   pub rarity_weighted: Option<bool>,
+}
+
 /// A search request as JSON (docs/query.md#request). Integer properties are `f64` where
 /// a fractional value is rejected with a message rather than a parse failure.
 #[derive(Debug, Clone, Deserialize)]
@@ -293,6 +329,8 @@ pub struct SearchRequest {
    pub excluded: Option<Tokens>,
    #[serde(default)]
    pub minimum_should_match: Option<MinimumShouldMatch>,
+   #[serde(default)]
+   pub word_lists: Option<Vec<WordListInput>>,
    #[serde(default)]
    pub pins: Option<Vec<Pin>>,
    #[serde(default)]
@@ -494,6 +532,38 @@ pub struct WordRules {
    pub minimum_should_match: Option<MinimumShouldMatch>,
 }
 
+/// A validated extra word list with every default filled in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WordList {
+   pub fields: Vec<String>,
+   pub boosts: IndexMap<String, f64>,
+
+   /// The variants whose tokens the list uses, or `None` for every variant of the request.
+   pub variants: Option<Vec<String>>,
+   pub words: WordListWords,
+
+   /// The list's own filters, which apply together with the request's.
+   pub filters: Vec<Filter>,
+   pub depth: usize,
+   pub weight: f64,
+   pub rrf_k: f64,
+
+   /// The list is empty when more documents than this qualify for it.
+   pub max_hits: Option<usize>,
+
+   /// Whether the list's credit is scaled by how few documents hold every word.
+   pub rarity_weighted: bool,
+}
+
+impl WordList {
+   /// The tokens the list uses: the request's, of the list's variants.
+   pub fn list_tokens(&self, tokens: &Tokens) -> Tokens {
+      let is_used = |variant: &String| self.variants.as_ref().is_none_or(|variants| variants.contains(variant));
+
+      tokens.iter().filter(|(variant, _)| is_used(variant)).map(|(variant, list)| (variant.clone(), list.clone())).collect()
+   }
+}
+
 /// A validated request with every default filled in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NormalizedRequest {
@@ -537,6 +607,9 @@ pub struct NormalizedRequest {
    pub field_match: Vec<FieldMatch>,
    pub keyword_match: Vec<KeywordMatch>,
    pub word_rules: WordRules,
+
+   /// The extra word lists, which fuse with the main one.
+   pub word_lists: Vec<WordList>,
    pub pins: Vec<Pin>,
    pub prefix: PrefixOptions,
 
@@ -600,6 +673,7 @@ pub const MAX_PINS: usize = 1_000;
 pub const MAX_PREFIX_TOKENS: usize = 100;
 pub const MAX_SKIP_WORDS: usize = 1_000;
 pub const MAX_REQUIRED_ANY: usize = 100;
+pub const MAX_WORD_LISTS: usize = 20;
 pub const MAX_CLAIMS: usize = 10_000;
 pub const MAX_VECTOR_SCAN_TARGET: f64 = 10_000_000.0;
 pub const MAX_VECTOR_OVERSAMPLE: f64 = 1_000.0;
@@ -641,6 +715,17 @@ pub fn assert_claim_sizes(claims: &[Claim]) -> Result<()> {
    Ok(())
 }
 
+fn assert_filter_sizes(name: &str, filters: &[FilterInput]) -> Result<()> {
+   assert_count(name, filters.len(), MAX_FILTERS)?;
+
+   for values in filters.iter().flat_map(|filter| [&filter.any_of, &filter.none_of, &filter.starts_with]).flatten() {
+      assert_count("a filter", values.len(), MAX_FILTER_VALUES)?;
+      assert_strings("a filter", values)?;
+   }
+
+   Ok(())
+}
+
 /// The limits on how much a request holds: its lists and its strings.
 fn assert_request_sizes(request: &SearchRequest) -> Result<()> {
    for (name, tokens) in [("tokens", &request.tokens), ("required", &request.required), ("excluded", &request.excluded)] {
@@ -661,17 +746,17 @@ fn assert_request_sizes(request: &SearchRequest) -> Result<()> {
 
    let fields = request.fields.as_deref().unwrap_or(&[]);
 
-   if fields.iter().collect::<HashSet<_>>().len() != fields.len() {
+   if has_duplicates(fields) {
       return Err(invalid("invalid search request: fields names each field at most once"));
    }
 
-   let filters = request.filters.as_deref().unwrap_or(&[]);
+   let word_lists = request.word_lists.as_deref().unwrap_or(&[]);
 
-   assert_count("filters", filters.len(), MAX_FILTERS)?;
+   assert_count("wordLists", word_lists.len(), MAX_WORD_LISTS)?;
+   assert_filter_sizes("filters", request.filters.as_deref().unwrap_or(&[]))?;
 
-   for values in filters.iter().flat_map(|filter| [&filter.any_of, &filter.none_of, &filter.starts_with]).flatten() {
-      assert_count("a filter", values.len(), MAX_FILTER_VALUES)?;
-      assert_strings("a filter", values)?;
+   for list in word_lists {
+      assert_filter_sizes("the filters of a word list", list.filters.as_deref().unwrap_or(&[]))?;
    }
 
    let keyword_match = request.keyword_match.as_deref().unwrap_or(&[]);
@@ -744,7 +829,15 @@ fn assert_request_values(request: &SearchRequest) -> Result<()> {
       }
    }
 
-   let has_bad_boost = request.boosts.iter().flatten().any(|(_, boost)| *boost <= 0.0);
+   for list in request.word_lists.iter().flatten() {
+      check_range("wordLists.weight", Some(list.weight), 0.0, unbounded)?;
+      check_range("wordLists.rrfK", list.rrf_k, 0.0, unbounded)?;
+      optional_int("wordLists.depth", list.depth, 1.0, MAX_DEPTH as f64)?;
+      optional_int("wordLists.maxHits", list.max_hits, 1.0, MAX_DEPTH as f64)?;
+   }
+
+   let list_boosts = request.word_lists.iter().flatten().flat_map(|list| list.boosts.iter().flatten());
+   let has_bad_boost = request.boosts.iter().flatten().chain(list_boosts).any(|(_, boost)| *boost <= 0.0);
    let has_bad_pin = request.pins.iter().flatten().any(|pin| pin.id.is_empty() || pin.rank < 1 || pin.rank > MAX_RESULTS);
 
    if has_bad_boost || has_bad_pin {
@@ -943,14 +1036,15 @@ fn normalize_facets(request: &SearchRequest, schema: &IndexSchema) -> Result<Vec
    inputs.iter().map(|facet| normalize_facet(facet, schema)).collect()
 }
 
-fn assert_fields_and_boosts(request: &SearchRequest, fields: &[String], schema: &IndexSchema) -> Result<()> {
+/// Check that fields are text fields and that boosts name field variants of the schema.
+fn assert_text_fields_and_boosts(fields: &[String], boosts: Option<&IndexMap<String, f64>>, schema: &IndexSchema) -> Result<()> {
    for name in fields {
       if schema.fields.get(name).and_then(FieldDefinition::as_text).is_none() {
          return Err(invalid(format!("not a text field: {name}")));
       }
    }
 
-   for field_variant in request.boosts.iter().flat_map(|boosts| boosts.keys()) {
+   for field_variant in boosts.into_iter().flat_map(|boosts| boosts.keys()) {
       let mut parts = field_variant.split('.');
       let name = parts.next().unwrap_or("");
       let variant = parts.next().unwrap_or("");
@@ -960,6 +1054,12 @@ fn assert_fields_and_boosts(request: &SearchRequest, fields: &[String], schema: 
          return Err(invalid(format!("boost names an unknown field variant: {field_variant}")));
       }
    }
+
+   Ok(())
+}
+
+fn assert_fields_and_boosts(request: &SearchRequest, fields: &[String], schema: &IndexSchema) -> Result<()> {
+   assert_text_fields_and_boosts(fields, request.boosts.as_ref(), schema)?;
 
    let pins = request.pins.as_deref().unwrap_or(&[]);
    let ids: HashSet<&str> = pins.iter().map(|pin| pin.id.as_str()).collect();
@@ -1071,6 +1171,24 @@ pub fn to_exact_request(request: &NormalizedRequest) -> NormalizedRequest {
    }
 }
 
+/// Derive the request that retrieves an extra word list to `depth`: the list's tokens,
+/// fields, and weights, and no vector. An all-words list scores every word, so that each
+/// document it allows has a score.
+pub fn to_word_list_request(request: &NormalizedRequest, list: &WordList, depth: usize) -> NormalizedRequest {
+   let is_all = list.words == WordListWords::All;
+
+   NormalizedRequest {
+      tokens: list.list_tokens(&request.tokens),
+      fields: list.fields.clone(),
+      boosts: list.boosts.clone(),
+      vector: None,
+      vectors: Vec::new(),
+      common_words: if is_all { CommonWords::Score } else { request.common_words },
+      depth,
+      ..request.clone()
+   }
+}
+
 /// Derive the request that plans a variant's typed tokens in some fields, for asking which
 /// words units hold rather than for scoring.
 pub fn to_typed_request(request: &NormalizedRequest, fields: &[String], variant: &str, tokens: &[TokenPosition]) -> NormalizedRequest {
@@ -1111,6 +1229,62 @@ fn resolve_fusion(request: &SearchRequest, schema: &IndexSchema) -> FusionOption
       below_floor: fusion.below_floor.unwrap_or(schema.query_defaults.below_floor),
       method: fusion.method.unwrap_or(schema.query_defaults.fusion_method),
    }
+}
+
+fn has_duplicates(names: &[String]) -> bool {
+   names.iter().collect::<HashSet<_>>().len() != names.len()
+}
+
+/// Validate one extra word list and fill in its defaults, which `depth` and `rrf_k` are
+/// (docs/ranking.md#extra-word-lists).
+fn resolve_word_list(
+   input: &WordListInput,
+   request: &SearchRequest,
+   tokens: &Tokens,
+   depth: usize,
+   rrf_k: f64,
+   schema: &IndexSchema,
+) -> Result<WordList> {
+   let variants = input.variants.as_deref().unwrap_or(&[]);
+   let words = input.words.unwrap_or_default();
+
+   if input.fields.is_empty() || has_duplicates(&input.fields) || has_duplicates(variants) {
+      return Err(invalid("a word list names at least one field, and each field and variant at most once"));
+   }
+
+   assert_text_fields_and_boosts(&input.fields, input.boosts.as_ref(), schema)?;
+
+   if let Some(variant) = variants.iter().find(|variant| !has_text_variant(schema, variant)) {
+      return Err(invalid(format!("a word list names an unknown variant: {variant}")));
+   }
+
+   if input.rarity_weighted == Some(true) && words != WordListWords::All {
+      return Err(invalid("a word list is rarityWeighted only with words all"));
+   }
+
+   let list = WordList {
+      fields: input.fields.clone(),
+      boosts: input.boosts.clone().or_else(|| request.boosts.clone()).unwrap_or_default(),
+      variants: input.variants.clone(),
+      words,
+      filters: input.filters.iter().flatten().map(|filter| normalize_filter(filter, schema)).collect::<Result<Vec<_>>>()?,
+      depth: input.depth.map_or(depth, |value| value as usize),
+      weight: input.weight,
+      rrf_k: input.rrf_k.unwrap_or(rrf_k),
+      max_hits: input.max_hits.map(|value| value as usize),
+      rarity_weighted: input.rarity_weighted.unwrap_or(false),
+   };
+
+   // The words of an all-words list are the positions of its variants, so the variants
+   // must agree on how many positions the query has.
+   let mut lengths = list.list_tokens(tokens).into_values().map(|positions| positions.len()).filter(|length| *length > 0);
+   let first = lengths.next();
+
+   if words == WordListWords::All && lengths.any(|length| Some(length) != first) {
+      return Err(invalid("a word list with words all needs the same number of positions in each of its variants' tokens"));
+   }
+
+   Ok(list)
 }
 
 fn resolve_prefix(request: &SearchRequest) -> Result<PrefixOptions> {
@@ -1300,6 +1474,14 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       }
    }
 
+   let fusion = resolve_fusion(request, schema);
+   let word_lists = request
+      .word_lists
+      .iter()
+      .flatten()
+      .map(|input| resolve_word_list(input, request, &tokens, depth, fusion.rrf_k, schema))
+      .collect::<Result<Vec<_>>>()?;
+
    let prefix = resolve_prefix(request)?;
    let repair = resolve_repair(request, schema)?;
    let normalized = NormalizedRequest {
@@ -1323,7 +1505,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       common_words: request.common_words.unwrap_or(defaults.common_words),
       common_words_share: request.common_words_share.unwrap_or(defaults.common_words_share),
       synonyms: resolve_synonyms(request, schema, match_mode),
-      fusion: resolve_fusion(request, schema),
+      fusion,
       vector_scan_target: request.vector_scan_target.map_or(defaults.vector_scan_target, |value| value as usize),
       vector_oversample: request.vector_oversample.unwrap_or(defaults.vector_oversample),
       vector_rows_per_document: request.vector_rows_per_document.map_or(defaults.vector_rows_per_document, |value| value as usize),
@@ -1331,6 +1513,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       field_match,
       keyword_match,
       word_rules,
+      word_lists,
       pins: request.pins.clone().unwrap_or_default(),
       prefix,
       repair,

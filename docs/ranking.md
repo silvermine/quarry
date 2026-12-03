@@ -737,6 +737,10 @@ A list that gives no child never removes the child of another list. Thus a docum
 document-unit vector field ranks first keeps the child that its words matched. A document
 has no best child only when no list gives one.
 
+An [extra word list](#extra-word-lists) gives its own lexical best child, from its own
+fields. On equal ranks, the earlier list gives the child: the lexical list, the exact
+list, the vector list, and then the extra word lists in request order.
+
 ## Similarity scoring
 
 Rank fusion gives the first document of a list full credit, however weak its match is. A
@@ -811,6 +815,73 @@ the values it holds. Each entry gives its weight to each candidate that holds a 
 adds at most `depth` documents that nothing else found, in index order. Values match
 exactly, so the caller normalizes them the same way when it writes and when it queries.
 
+## Extra word lists
+
+The main word list ranks every searched field together. Thus a short field that holds
+every word of the query can rank below fields that hold some of the words many times, and
+fall outside `depth`. Each entry of the request's `wordLists` adds one more lexical
+retrieval, of the fields that the entry names, and fuses it as one more list. An entry can
+do these things:
+
+   * Rank one field alone, such as a title, or a field of phrases that editors chose.
+   * Keep only the documents that hold every word of the query.
+   * Rank the documents that pass its own filters. With one entry for each category, one
+     request returns the best documents of each category.
+
+```text
+tokens          the request's tokens, of the entry's variants (every variant by default)
+weights         the entry's boosts, or else the request's boosts, or else the schema's weights
+eligible        eligible(d) for the request, and d passes each of the entry's filters
+words           for an all-words entry: one word for each position that holds a token in any
+                   of the entry's variants; its forms are the tokens of that position in
+                   each variant, with their alternatives
+holds           d holds a word when any field of the entry, in d or in any child of d, holds
+                   any form of the word in the variant of that form
+holders         for an all-words entry: the documents that hold every word
+list            a lexical list of the entry's fields, tokens, and weights: the eligible
+                   documents (for an all-words entry, only holders) by s(d) descending, then
+                   index-wide ordinal ascending
+gate            with maxHits: when more than maxHits documents are in the list, the list is
+                   empty
+kept            the first depth documents of the list
+rarity          1 by default; for an all-words entry with rarityWeighted:
+                   idf(n, N) / idf(1, N), where idf(x, N) = ln(1 + (N − x + 0.5) / (x + 0.5)),
+                   n is the number of holders in the index as stored, whether or not they
+                   are eligible, and N is the number of documents in the epoch's segments
+fused(d)        += (weight × rarity) × credit(d), where credit(d) is that of the request's
+                   fusion.method, and a credit by rank uses the entry's rrfK
+```
+
+   * **A list like the main one.** [Lexical retrieval](#lexical-retrieval) builds each
+     list, with its own plan, bounds, and θ at its own depth. Thus the list is exact, as
+     the main list is. Synonyms, pair terms, and the request's
+     [word rules](query.md#word-rules) apply to it as they apply to the main list.
+   * **All words.** The variants of an all-words entry give the words. Position *i* of
+     each variant is a form of word *i*, as an entry of `requiredAny` lists the forms of
+     one word. Thus each of those variants must have the same number of positions. A
+     request whose variants do not agree, such as a variant that leaves words out, names
+     the variants to use. An [empty position](#empty-positions) in every variant is no
+     word. Each word can be in a different field of the entry. Synonyms do not count,
+     because the rule is about the words themselves. An all-words list scores every term:
+     it never leaves a [common word](#leaving-common-words-to-their-pairs) to its pairs,
+     so that each holder has a score.
+   * **The gate.** A match in a short field says much when few documents have it, and
+     little when thousands have it. With `maxHits`, a list that more than `maxHits`
+     documents qualify for adds nothing. The gate counts eligible documents, so it can
+     open for one caller and not for another. It counts beyond the entry's `depth`.
+   * **Rarity.** The gate is all or nothing. `rarityWeighted` scales the credit of the
+     list instead: it treats the match of every word as one term, with the number of
+     holders as its document frequency. The scale is the IDF of that term, as
+     [impacts](formats/lexical.md#impacts) calculate it, divided by the IDF of a term that
+     one document holds. Thus it is 1 when one document holds every word, and it decreases
+     toward 0 as more documents do. The count is of the index as stored. Thus the scale
+     does not depend on the caller or on a filter. An entry can use the gate, the scale,
+     or both.
+   * **Reads.** An all-words entry reads the postings of each word whole, in the fields of
+     the entry, as a [word rule](query.md#word-rules) does. An entry with filters reads
+     the fast-value columns of its own filters. The lists run in the same rounds as the
+     main list.
+
 ## Exact words first
 
 `exactFirst` sorts exact matches before everything else. Thus, when a searcher misspells a
@@ -825,6 +896,7 @@ word list       lists = lexical, exact, each with weight 1
                 order = exact matches first, then every other document, each by score
                 keep the first `depth`; documents still tied keep the index's order
 final           fused(d) = lexicalWeight / (rrfK + rank in the word list)
+                         + the credit of each extra word list
                          + the bonus of each of `vectors`
 ```
 
@@ -843,7 +915,8 @@ With `fusion.unknownWord`, in any match mode, a query with such a word uses othe
 ```text
 unknown         a word of the named variant whose most common alternative's units across the
                 searched fields, in all segments, number fewer than maxUnits
-weights         word lists: unknownWord.lexicalWeight
+weights         the lexical and exact lists: unknownWord.lexicalWeight
+                each extra word list: its own weight, as always
                 vector: unknownWord.vectorWeight, if given
                 each of vectors: its unknownWordWeight, if given
 ```
