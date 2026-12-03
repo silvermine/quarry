@@ -262,7 +262,9 @@ fn get_pair_cost(first: &[u32], second: &[u32], step: u32) -> f64 {
 struct PairScore {
    weight: f64,
    proximity: f64,
-   is_in_order: bool,
+
+   /// The field's share when the pair is in order there, otherwise 0.
+   in_order: f64,
 }
 
 /// List the dictionary entries of a word's alternatives that the field holds.
@@ -299,11 +301,13 @@ struct WindowWord {
    terms: Vec<usize>,
 }
 
-/// A pair's two words in one positioned field, as indexes into the window's words.
+/// A pair's two words in one positioned field, as indexes into the window's words, and
+/// the share of a pair's credit that a match in this field earns.
 #[derive(Clone, Copy)]
 struct PairField {
    first: usize,
    second: usize,
+   share: f64,
 }
 
 /// What a window's bonuses read: each distinct term and word once, and for each pair, its
@@ -352,6 +356,22 @@ impl<'a> PlanBuilder<'a> {
    }
 }
 
+/// The weight of a field variant for this request: its boost, or else its schema weight.
+fn get_field_weight(field: &TextField, field_variant: &str, variant: &str, request: &NormalizedRequest) -> f64 {
+   request.boosts.get(field_variant).copied().unwrap_or(field.variants[variant].weight)
+}
+
+/// Turn each pair field's weight into its share of a pair's credit: its weight relative to
+/// the highest weight among the window's field variants, or all of it when the request
+/// does not weight phrases by field (docs/ranking.md#phrase-rescore).
+fn set_field_shares(pair_fields: &mut [Vec<PairField>], is_field_weighted: bool) {
+   let highest = pair_fields.iter().flatten().fold(0.0, |highest, field| js_max(highest, field.share));
+
+   for field in pair_fields.iter_mut().flatten() {
+      field.share = if is_field_weighted { field.share / highest } else { 1.0 };
+   }
+}
+
 fn plan_window<'a>(pairs: &'a [PhrasePair], schema: &IndexSchema, request: &NormalizedRequest) -> WindowPlan<'a> {
    let mut builder = PlanBuilder::default();
    let mut pair_fields = Vec::with_capacity(pairs.len());
@@ -369,10 +389,12 @@ fn plan_window<'a>(pairs: &'a [PhrasePair], schema: &IndexSchema, request: &Norm
          let first = builder.add_word(&field_variant, is_child, &pair.first);
          let second = builder.add_word(&field_variant, is_child, &pair.second);
 
-         fields.push(PairField { first, second });
+         fields.push(PairField { first, second, share: get_field_weight(field, &field_variant, &pair.variant, request) });
       }
       pair_fields.push(fields);
    }
+
+   set_field_shares(&mut pair_fields, request.phrase.field_weighted);
 
    WindowPlan {
       terms: builder.terms,
@@ -609,7 +631,8 @@ impl SegmentScorer {
    /// A candidate's proximity bonus (proximity mode): each pair of query tokens scores
    /// 1/(1 + cost) for its cheapest co-occurrence in either order, below `phrase.maxGap`,
    /// weighted by the pair's summed IDF; `phrase.inOrderShare` of the bonus instead
-   /// rewards query neighbors that appear as exact in-order neighbors.
+   /// rewards query neighbors that appear as exact in-order neighbors. Each field's
+   /// proximity and in-order credit is scaled by the field's share.
    fn get_proximity_bonus(
       &self,
       candidate: &PhraseCandidate,
@@ -621,10 +644,10 @@ impl SegmentScorer {
       let step = request.phrase.max_empty_between as u32 + 1;
       let mut total_weight = 0.0;
       let mut proximity = 0.0;
-      let mut in_order = 0;
+      let mut in_order = 0.0;
 
       for ((fields, weights), pair) in plan.pair_fields.iter().zip(&self.weights).zip(pairs) {
-         let mut best = PairScore { weight: 0.0, proximity: 0.0, is_in_order: false };
+         let mut best = PairScore { weight: 0.0, proximity: 0.0, in_order: 0.0 };
 
          for (field, &weight) in fields.iter().zip(weights) {
             let (Some(first), Some(second)) = (units[field.first], units[field.second]) else {
@@ -632,11 +655,12 @@ impl SegmentScorer {
             };
 
             let cost = get_best_unit_cost(first, second, step);
-            let pair_proximity = if cost < request.phrase.max_gap { 1.0 / (1.0 + cost) } else { 0.0 };
+            let pair_proximity = field.share * if cost < request.phrase.max_gap { 1.0 / (1.0 + cost) } else { 0.0 };
 
             if weight * pair_proximity > best.weight * best.proximity {
-               best =
-                  PairScore { weight, proximity: pair_proximity, is_in_order: cost == 0.0 && has_adjacent_positions(first, second, step) };
+               let is_in_order = cost == 0.0 && has_adjacent_positions(first, second, step);
+
+               best = PairScore { weight, proximity: pair_proximity, in_order: if is_in_order { field.share } else { 0.0 } };
             }
 
             best.weight = js_max(best.weight, weight);
@@ -644,33 +668,32 @@ impl SegmentScorer {
 
          total_weight += best.weight;
          proximity += best.weight * best.proximity;
-         in_order += usize::from(pair.is_query_adjacent && best.is_in_order);
+         in_order += if pair.is_query_adjacent { best.in_order } else { 0.0 };
       }
 
       let proximity_share = if total_weight > 0.0 { proximity / total_weight } else { 0.0 };
-      let order_share = if plan.query_adjacent > 0 { in_order as f64 / plan.query_adjacent as f64 } else { 0.0 };
+      let order_share = if plan.query_adjacent > 0 { in_order / plan.query_adjacent as f64 } else { 0.0 };
 
       request.phrase.weight * (((1.0 - request.phrase.in_order_share) * proximity_share) + (request.phrase.in_order_share * order_share))
    }
 
    /// A candidate's phrase bonus (adjacent mode): (phraseWeight x matchedPairs) /
    /// totalPairs, where a pair matches when, in any searched positions-enabled field, the
-   /// second word follows the first within one step within one value or one child.
+   /// second word follows the first within one step within one value or one child, and
+   /// counts as the largest share among the fields where it matches.
    fn get_phrase_bonus(&self, candidate: &PhraseCandidate, plan: &WindowPlan<'_>, request: &NormalizedRequest) -> f64 {
       let units = self.list_word_units(candidate, plan);
       let step = request.phrase.max_empty_between as u32 + 1;
-      let matched = plan
-         .pair_fields
-         .iter()
-         .filter(|fields| {
-            fields.iter().any(|field| match (units[field.first], units[field.second]) {
-               (Some(first), Some(second)) => has_adjacent_positions(first, second, step),
-               _ => false,
-            })
-         })
-         .count();
+      let is_matched = |field: &&PairField| match (units[field.first], units[field.second]) {
+         (Some(first), Some(second)) => has_adjacent_positions(first, second, step),
+         _ => false,
+      };
 
-      (request.phrase.weight * matched as f64) / plan.pair_fields.len() as f64
+      // A pair earns the largest share among the fields where it matches.
+      let matched: f64 =
+         plan.pair_fields.iter().map(|fields| fields.iter().filter(is_matched).fold(0.0, |share, field| js_max(share, field.share))).sum();
+
+      (request.phrase.weight * matched) / plan.pair_fields.len() as f64
    }
 }
 

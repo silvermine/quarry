@@ -2,7 +2,7 @@
 //! the accumulation of posting contributions into document and child scores
 //! (docs/ranking.md#the-plan, docs/ranking.md#document-and-child-scores).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use futures::future::try_join_all;
@@ -11,15 +11,15 @@ use indexmap::IndexMap;
 
 use crate::errors::Result;
 use crate::formats::lexical::dictionary::DictionaryEntry;
-use crate::formats::lexical::pairs::{list_query_pairs, QueryPair};
+use crate::formats::lexical::pairs::{get_pair_token, list_query_pairs, QueryPair};
 use crate::formats::lexical::postings::PostingArrays;
 use crate::formats::lexical::term_key::get_term_key;
-use crate::formats::token_position::{list_token_groups, TokenPosition};
+use crate::formats::token_position::{list_distinct_words, list_token_groups, TokenPosition};
 use crate::js_math::{js_max, js_min};
 use crate::query::idf::get_idf;
 use crate::query::request::{to_typed_request, NormalizedRequest};
 use crate::query::segment_state::SegmentState;
-use crate::schema::index_schema::{list_pair_variants, CommonWords, FieldDefinition, IndexSchema, TextField, Unit};
+use crate::schema::index_schema::{list_pair_variants, CommonWords, FieldDefinition, FusionMethod, IndexSchema, TextField, Unit};
 use crate::synonyms::expand::SynonymTerm;
 
 /// One planned term: one (segment, field variant, token), in plan order
@@ -252,6 +252,72 @@ pub async fn plan_terms(
    let terms = drop_common_words(found, segments, request);
 
    Ok(weight_synonyms(terms, segments, request))
+}
+
+/// Number each of a variant's tokens by its word: the group of alternatives that scoring
+/// counts once.
+fn number_words(positions: &[TokenPosition]) -> HashMap<String, u32> {
+   let groups = list_token_groups(positions).into_iter().enumerate();
+
+   groups.flat_map(|(index, tokens)| tokens.into_iter().map(move |token| (token.to_string(), index as u32))).collect()
+}
+
+/// Number each pair token of two consecutive distinct words of a source variant by the
+/// first word's place. A document can hold every one of these pairs at one time, which
+/// is not true of the other pairs that a query makes.
+fn number_consecutive_pairs(positions: &[TokenPosition]) -> HashMap<String, u32> {
+   let words = list_distinct_words(positions);
+   let mut pairs: HashMap<String, u32> = HashMap::new();
+
+   for (index, neighbors) in words.windows(2).enumerate() {
+      let combinations = neighbors[0].tokens().iter().flat_map(|first| neighbors[1].tokens().iter().map(move |second| (first, second)));
+
+      for (first, second) in combinations.filter(|(first, second)| first != second) {
+         pairs.entry(get_pair_token(first, second)).or_insert(index as u32);
+      }
+   }
+
+   pairs
+}
+
+/// Get the most that a word list's query can score in its best field, which the
+/// `scoreShare` fusion method divides scores by (docs/ranking.md#fusion): for each field,
+/// the sum over its variants and their words of the largest bound, among the segments and
+/// the word's alternatives, of a planned term. Synonym terms and the pair terms of words
+/// that are not consecutive are left out. `request` is the request that the plan was made
+/// from. Other fusion methods never read the ceiling, so they get 0.
+pub fn get_score_ceiling(terms: &[PlannedTerm], request: &NormalizedRequest, schema: &IndexSchema) -> f64 {
+   if request.fusion.method != FusionMethod::ScoreShare {
+      return 0.0;
+   }
+
+   let no_tokens = Vec::new();
+   let get_tokens = |variant: &str| request.tokens.get(variant).unwrap_or(&no_tokens);
+   let mut words: HashMap<&str, HashMap<String, u32>> = HashMap::new();
+   let mut pairs: HashMap<&str, HashMap<String, u32>> = HashMap::new();
+
+   // Each field's words, in variant then word order, which is the order of the sum.
+   let mut fields: IndexMap<&str, BTreeMap<(&str, u32), f64>> = IndexMap::new();
+
+   for term in terms.iter().filter(|term| term.synonym.is_none()) {
+      let source =
+         schema.as_text(&term.field).and_then(|field| field.variants.get(&term.variant)).and_then(|config| config.pairs_of.as_deref());
+      let numbers = match source {
+         Some(source) => pairs.entry(source).or_insert_with(|| number_consecutive_pairs(get_tokens(source))),
+         None => words.entry(term.variant.as_str()).or_insert_with(|| number_words(get_tokens(&term.variant))),
+      };
+
+      let Some(&word) = numbers.get(&term.token) else {
+         continue;
+      };
+
+      let bound = (term.weight * term.entry.max_impact as f64) / term.segment.reader.entry.impact_scale;
+      let ceiling = fields.entry(term.field.as_str()).or_default().entry((term.variant.as_str(), word)).or_insert(0.0);
+
+      *ceiling = js_max(*ceiling, bound);
+   }
+
+   fields.values().map(|words| words.values().sum::<f64>()).fold(0.0, js_max)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -745,6 +811,17 @@ pub fn score_documents(
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn only_pairs_of_consecutive_words_are_numbered_for_the_ceiling() {
+      let positions: Vec<TokenPosition> = serde_json::from_value(serde_json::json!(["to", ["be", "is"], null, "or", "to"])).unwrap();
+      let pairs = number_consecutive_pairs(&positions);
+      let mut listed: Vec<(String, u32)> = pairs.into_iter().map(|(token, index)| (token.replace('\u{0}', "+"), index)).collect();
+
+      listed.sort();
+      assert_eq!(listed, [("be+or".to_string(), 1), ("be+to".to_string(), 0), ("is+or".to_string(), 1), ("is+to".to_string(), 0)]);
+      assert_eq!(number_words(&positions), HashMap::from([("to".into(), 0), ("be".into(), 1), ("is".into(), 1), ("or".into(), 2)]));
+   }
 
    #[test]
    fn accumulators_sum_the_same_dense_or_sparse() {

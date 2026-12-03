@@ -1070,3 +1070,435 @@ async fn collapse_keeps_one_result_per_value_and_counts_the_rest() {
       assert!(engine.search(serde_json::from_value(request.clone()).unwrap()).await.is_err(), "{request}");
    }
 }
+
+#[tokio::test]
+async fn a_list_with_no_child_does_not_erase_the_best_child() {
+   let schema = json!({
+      "fields": {
+         "body": { "kind": "text", "unit": "child", "variants": { "exact": { "weight": 1.0 } } },
+         "documentVector": { "kind": "vector", "unit": "document", "dims": DIMS },
+      },
+   });
+   let make = |id: &str, bodies: &[&[&str]], axes: &[usize]| {
+      let children: Vec<Value> = bodies
+         .iter()
+         .enumerate()
+         .map(|(index, body)| json!({ "key": format!("p{index}"), "fields": { "body": { "exact": body } } }))
+         .collect();
+
+      json!({ "id": id, "children": children, "vectors": { "documentVector": encode(&get_axis_vector(axes)) } })
+   };
+   let documents = [
+      make("first", &[&["storm", "storm"]], &[5]),
+      make("second", &[&["storm"]], &[6]),
+      make("third", &[&["calm"], &["storm", "over", "the", "quiet", "harbor", "tonight"]], &[0]),
+   ];
+   let engine = build_engine_with(schema, &documents).await;
+   let vector = json!({ "field": "documentVector", "f32": encode(&get_axis_vector(&[0])) });
+   let request = json!({ "index": "test", "tokens": { "exact": [ "storm" ] }, "vector": vector });
+   let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+   let third = response.hits.iter().find(|hit| hit.id == "third").unwrap();
+
+   // The vector list ranks the document first but names no child; the word list ranks it
+   // third and found its second child.
+   assert_eq!((third.vector.unwrap().rank, third.lexical.unwrap().rank), (1, 3));
+   assert_eq!(third.best_child.as_ref().map(|child| child["key"].clone()), Some(json!("p1")));
+}
+
+fn get_two_field_schema() -> Value {
+   let text = |weight: f64| json!({ "kind": "text", "variants": { "exact": { "weight": weight, "positions": true } } });
+
+   json!({ "fields": { "title": text(2.0), "body": text(1.0) } })
+}
+
+/// The phrase bonus of each document: its score with the rescore less its score without.
+async fn list_phrase_gains(engine: &Engine, mode: &str, field_weighted: Option<bool>, extra: Value) -> HashMap<String, f64> {
+   let scores = |phrase: Value| {
+      let mut request = json!({ "index": "test", "tokens": { "exact": [ "quiet", "harbor" ] }, "phrase": phrase });
+
+      request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+
+      async {
+         let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+
+         response.hits.iter().map(|hit| (hit.id.clone(), hit.score)).collect::<HashMap<_, _>>()
+      }
+   };
+   let with = scores(json!({ "enabled": true, "mode": mode, "weight": 1.0, "fieldWeighted": field_weighted })).await;
+   let without = scores(json!({ "enabled": false })).await;
+
+   with.iter().map(|(id, score)| (id.clone(), score - without[id])).collect()
+}
+
+#[tokio::test]
+async fn a_field_weighted_phrase_bonus_scales_with_the_weight_of_its_field() {
+   let documents = [
+      json!({ "id": "title", "fields": { "title": { "exact": [ "quiet", "harbor" ] }, "body": { "exact": [ "calm" ] } } }),
+      json!({ "id": "body", "fields": { "title": { "exact": [ "calm" ] }, "body": { "exact": [ "quiet", "harbor" ] } } }),
+      json!({ "id": "both", "fields": { "title": { "exact": [ "quiet", "harbor" ] }, "body": { "exact": [ "quiet", "harbor" ] } } }),
+      json!({ "id": "other", "fields": { "title": { "exact": [ "storm" ] }, "body": { "exact": [ "storm" ] } } }),
+   ];
+   let engine = build_engine_with(get_two_field_schema(), &documents).await;
+   let is_near = |gain: f64, wanted: f64| (gain - wanted).abs() < 1e-9;
+
+   for mode in ["adjacent", "proximity"] {
+      let plain = list_phrase_gains(&engine, mode, None, json!({})).await;
+      let weighted = list_phrase_gains(&engine, mode, Some(true), json!({})).await;
+      let boosted = list_phrase_gains(&engine, mode, Some(true), json!({ "boosts": { "body.exact": 8.0 } })).await;
+
+      // By default a phrase earns the same in every field.
+      assert!(["title", "body", "both"].iter().all(|id| is_near(plain[*id], 1.0)), "{mode} {plain:?}");
+
+      // The body has half the weight of the title, so a phrase there earns half; a phrase
+      // in both fields earns what its best field gives.
+      assert!(is_near(weighted["title"], 1.0) && is_near(weighted["body"], 0.5) && is_near(weighted["both"], 1.0), "{mode} {weighted:?}");
+
+      // A boost replaces the schema's weight, so the title now has a quarter of the highest.
+      assert!(is_near(boosted["title"], 0.25) && is_near(boosted["body"], 1.0), "{mode} {boosted:?}");
+   }
+}
+
+#[tokio::test]
+async fn the_schema_default_of_a_field_weighted_phrase_applies_and_serializes_only_when_set() {
+   let documents = [
+      json!({ "id": "body", "fields": { "title": { "exact": [ "calm" ] }, "body": { "exact": [ "quiet", "harbor" ] } } }),
+      json!({ "id": "other", "fields": { "title": { "exact": [ "storm" ] }, "body": { "exact": [ "storm" ] } } }),
+   ];
+   let mut schema = get_two_field_schema();
+
+   schema["queryDefaults"] = json!({ "phraseFieldWeighted": true });
+
+   let set = build_engine_with(schema.clone(), &documents).await;
+   let gains = list_phrase_gains(&set, "adjacent", None, json!({})).await;
+
+   assert!((gains["body"] - 0.5).abs() < 1e-9, "{gains:?}");
+
+   let stored = |schema: Value| serde_json::to_string(&parse_index_schema(schema).unwrap()).unwrap();
+
+   assert!(stored(schema).contains("\"phraseFieldWeighted\":true"));
+   assert!(!stored(get_two_field_schema()).contains("phraseFieldWeighted"));
+   assert!(serde_json::from_value::<SearchRequest>(json!({ "index": "test", "phrase": { "fieldWeighted": 1 } })).is_err());
+}
+
+fn get_word_list_schema() -> Value {
+   let text = |variants: Value| json!({ "kind": "text", "variants": variants });
+   let variants = || json!({ "exact": { "weight": 1.0, "exact": true }, "loose": { "weight": 1.0 } });
+
+   json!({ "fields": { "title": text(variants()), "body": text(variants()), "tag": { "kind": "keyword", "fast": true } } })
+}
+
+fn make_titled(id: &str, title: &[&str], body: &[&str], tag: &str) -> Value {
+   json!({ "id": id, "fields": { "title": { "exact": title, "loose": title }, "body": { "exact": body, "loose": body }, "tag": [ tag ] } })
+}
+
+fn get_word_list_documents() -> Vec<Value> {
+   vec![
+      make_titled("full", &["quiet", "harbor"], &["calm"], "a"),
+      make_titled("longer", &["the", "quiet", "old", "harbor"], &["calm"], "b"),
+      make_titled("split", &["quiet"], &["harbor", "harbor", "quiet"], "a"),
+      make_titled("body", &["calm"], &["quiet", "harbor"], "b"),
+      make_titled("other", &["storm"], &["storm"], "a"),
+      make_titled("more", &["storm"], &["storm"], "b"),
+   ]
+}
+
+/// Each hit's score and its place in each extra word list, by ID.
+async fn search_word_lists(engine: &Engine, word_lists: Value, extra: Value) -> HashMap<String, (f64, Vec<Option<usize>>)> {
+   let mut request = json!({
+      "index": "test", "tokens": { "exact": [ "quiet", "harbor" ] }, "phrase": { "enabled": false }, "wordLists": word_lists,
+   });
+
+   request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+
+   let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+   let get_ranks = |hit: &quarry::query::search::SearchHit| -> Vec<Option<usize>> {
+      hit.word_lists.iter().flatten().map(|list| list.map(|ranked| ranked.rank)).collect()
+   };
+
+   response.hits.iter().map(|hit| (hit.id.clone(), (hit.score, get_ranks(hit)))).collect()
+}
+
+#[tokio::test]
+async fn an_all_words_list_holds_only_documents_with_every_word_in_its_fields() {
+   let engine = build_engine_with(get_word_list_schema(), &get_word_list_documents()).await;
+   let plain = search_word_lists(&engine, json!([]), json!({})).await;
+   let all = search_word_lists(&engine, json!([ { "fields": [ "title" ], "words": "all", "weight": 1.0 } ]), json!({})).await;
+   let any = search_word_lists(&engine, json!([ { "fields": [ "title" ], "weight": 1.0 } ]), json!({})).await;
+
+   // Only two titles hold both words; the shorter one scores higher.
+   assert_eq!(all["full"].1, vec![Some(1)]);
+   assert_eq!(all["longer"].1, vec![Some(2)]);
+   assert_eq!((&all["split"].1, &all["body"].1), (&vec![None], &vec![None]));
+
+   // The list adds its own credit by rank, and nothing to a document it does not hold.
+   assert!((all["full"].0 - plain["full"].0 - (1.0 / 61.0)).abs() < 1e-12);
+   assert_eq!(all["body"].0, plain["body"].0);
+
+   // A list of any word also holds the title with one of them.
+   assert_eq!(any["split"].1.len(), 1);
+   assert!(any["split"].1[0].is_some() && any["body"].1[0].is_none());
+   assert!(plain["full"].1.is_empty());
+}
+
+#[tokio::test]
+async fn a_word_list_finds_documents_that_the_main_list_does_not_search() {
+   let engine = build_engine_with(get_word_list_schema(), &get_word_list_documents()).await;
+   let lists = json!([ { "fields": [ "title" ], "words": "all", "weight": 1.0, "rrfK": 9 } ]);
+   let found = search_word_lists(&engine, lists, json!({ "fields": [ "body" ] })).await;
+
+   // The body of "full" holds neither word; only the title list finds it, with its own rrfK.
+   assert_eq!(found["full"], (0.1, vec![Some(1)]));
+   assert!(found.contains_key("body") && !found.contains_key("other"));
+}
+
+#[tokio::test]
+async fn max_hits_empties_a_word_list_that_too_many_documents_qualify_for() {
+   let engine = build_engine_with(get_word_list_schema(), &get_word_list_documents()).await;
+   let search = |max_hits: usize| {
+      search_word_lists(
+         &engine,
+         json!([ { "fields": [ "title" ], "words": "all", "weight": 1.0, "maxHits": max_hits, "depth": 1 } ]),
+         json!({}),
+      )
+   };
+
+   // Two titles qualify. The gate counts them all, though the list keeps one.
+   assert_eq!(search(1).await["full"].1, vec![None]);
+
+   let kept = search(2).await;
+
+   assert_eq!((&kept["full"].1, &kept["longer"].1), (&vec![Some(1)], &vec![None]));
+}
+
+#[tokio::test]
+async fn a_rarity_weighted_list_scales_its_credit_by_how_few_documents_match() {
+   let engine = build_engine_with(get_word_list_schema(), &get_word_list_documents()).await;
+   let plain = search_word_lists(&engine, json!([]), json!({})).await;
+   let search = |rarity_weighted: bool, filters: Value| {
+      let list = json!({ "fields": [ "title" ], "words": "all", "weight": 1.0, "rarityWeighted": rarity_weighted, "filters": filters });
+
+      search_word_lists(&engine, json!([list]), json!({}))
+   };
+   let gain = |found: &HashMap<String, (f64, Vec<Option<usize>>)>| found["full"].0 - plain["full"].0;
+   let idf = |holders: f64, documents: f64| (1.0 + ((documents - holders + 0.5) / (holders + 0.5))).ln();
+
+   // Two of six documents hold both words in the title, whatever the filters let through.
+   let rarity = idf(2.0, 6.0) / idf(1.0, 6.0);
+   let whole = gain(&search(false, json!([])).await);
+
+   assert!((gain(&search(true, json!([])).await) - (whole * rarity)).abs() < 1e-12);
+   assert!((gain(&search(true, json!([ { "field": "tag", "anyOf": [ "a" ] } ])).await) - (whole * rarity)).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn each_word_list_has_its_own_filters_and_variants() {
+   let engine = build_engine_with(get_word_list_schema(), &get_word_list_documents()).await;
+   let list = |tag: &str| json!({ "fields": [ "title", "body" ], "weight": 0.0, "filters": [ { "field": "tag", "anyOf": [ tag ] } ] });
+   let found = search_word_lists(&engine, json!([list("a"), list("b")]), json!({})).await;
+   let by_list = |index: usize| -> Vec<&str> {
+      let mut held: Vec<(usize, &str)> = found.iter().filter_map(|(id, (_, ranks))| ranks[index].map(|rank| (rank, id.as_str()))).collect();
+
+      held.sort();
+      held.into_iter().map(|(_, id)| id).collect()
+   };
+
+   // Each list ranks the documents of its own tag; the request itself has no filter.
+   assert_eq!(by_list(0).len() + by_list(1).len(), 4);
+   assert!(by_list(0).iter().all(|id| ["full", "split"].contains(id)) && by_list(1).iter().all(|id| ["longer", "body"].contains(id)));
+
+   // A request filter still applies to every list.
+   let filtered = search_word_lists(&engine, json!([list("b")]), json!({ "filters": [ { "field": "tag", "anyOf": [ "a" ] } ] })).await;
+
+   assert!(filtered.values().all(|(_, ranks)| ranks == &vec![None]));
+
+   // A list uses only the variants it names: "harbors" is a word of the exact variant only.
+   let tokens = json!({ "exact": [ "quiet", "harbors" ], "loose": [ "quiet", "harbor" ] });
+   let search = |variants: Value| {
+      let lists = json!([ { "fields": [ "title" ], "words": "all", "weight": 1.0, "variants": variants } ]);
+
+      search_word_lists(&engine, lists, json!({ "tokens": tokens }))
+   };
+
+   assert_eq!(search(json!(["exact"])).await["full"].1, vec![None]);
+   assert_eq!(search(json!(["loose"])).await["full"].1, vec![Some(1)]);
+   assert_eq!(search(json!(["exact", "loose"])).await["full"].1, vec![Some(1)]);
+}
+
+#[tokio::test]
+async fn a_word_list_is_validated() {
+   let engine = build_engine_with(get_word_list_schema(), &get_word_list_documents()).await;
+   let is_refused = |word_lists: Value, tokens: Value| {
+      let request = json!({ "index": "test", "tokens": tokens, "wordLists": word_lists });
+
+      async {
+         match serde_json::from_value::<SearchRequest>(request) {
+            Ok(parsed) => engine.search(parsed).await.is_err(),
+            Err(_) => true,
+         }
+      }
+   };
+   let tokens = || json!({ "exact": [ "quiet", "harbor" ] });
+   let with = |change: Value| {
+      let mut list = json!({ "fields": [ "title" ], "weight": 1.0 });
+
+      list.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+      json!([list])
+   };
+
+   assert!(!is_refused(with(json!({})), tokens()).await);
+
+   let bad = [
+      json!({ "fields": [] }),
+      json!({ "fields": [ "title", "title" ] }),
+      json!({ "fields": [ "tag" ] }),
+      json!({ "weight": -1.0 }),
+      json!({ "weight": null }),
+      json!({ "rrfK": -1.0 }),
+      json!({ "depth": 0 }),
+      json!({ "depth": MAX_DEPTH + 1 }),
+      json!({ "maxHits": 0 }),
+      json!({ "maxHits": 1.5 }),
+      json!({ "words": "most" }),
+      json!({ "variants": [ "nope" ] }),
+      json!({ "boosts": { "title.nope": 2.0 } }),
+      json!({ "boosts": { "title.exact": 0.0 } }),
+      json!({ "rarityWeighted": true }),
+      json!({ "filters": [ { "field": "title", "anyOf": [ "x" ] } ] }),
+      json!({ "unknown": true }),
+   ];
+
+   for change in bad {
+      assert!(is_refused(with(change.clone()), tokens()).await, "{change}");
+   }
+
+   // The words of an all-words list are positions, so its variants must have as many each.
+   let uneven = json!({ "exact": [ "quiet", "harbor" ], "loose": [ "quiet" ] });
+
+   assert!(is_refused(with(json!({ "words": "all" })), uneven.clone()).await);
+   assert!(!is_refused(with(json!({ "words": "all", "variants": [ "exact" ] })), uneven.clone()).await);
+   assert!(!is_refused(with(json!({})), uneven).await);
+
+   let many: Vec<Value> = (0..21).map(|_| json!({ "fields": [ "title" ], "weight": 1.0 })).collect();
+
+   assert!(is_refused(json!(many), tokens()).await);
+}
+
+#[tokio::test]
+async fn a_word_list_adds_to_exact_words_first_and_obeys_word_rules() {
+   let engine = build_engine_with(get_word_list_schema(), &get_word_list_documents()).await;
+   let lists = json!([ { "fields": [ "title" ], "words": "all", "weight": 1.0 } ]);
+   let plain = search_word_lists(&engine, json!([]), json!({ "match": "exactWordsFirst" })).await;
+   let found = search_word_lists(&engine, lists.clone(), json!({ "match": "exactWordsFirst" })).await;
+
+   assert!((found["full"].0 - plain["full"].0 - (1.0 / 61.0)).abs() < 1e-12);
+   assert_eq!(found["body"].0, plain["body"].0);
+
+   // A word that the request excludes keeps a document out of every list.
+   let ruled = search_word_lists(&engine, lists, json!({ "excluded": { "exact": [ "old" ] } })).await;
+
+   assert!(!ruled.contains_key("longer"));
+   assert_eq!(ruled["full"].1, vec![Some(1)]);
+}
+
+/// Each hit's fused score by ID, with the phrase rescore off.
+async fn list_fused_scores(engine: &Engine, mut request: Value) -> HashMap<String, f64> {
+   request["index"] = json!("test");
+   request["phrase"] = json!({ "enabled": false });
+
+   let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+
+   response.hits.iter().map(|hit| (hit.id.clone(), hit.score)).collect()
+}
+
+#[tokio::test]
+async fn score_share_credits_a_list_by_its_share_of_the_best_possible_score() {
+   let engine = build_engine(&[
+      make_document("short", "storm", &[], &[0], &[0]),
+      make_document("middle", "storm over harbor", &[], &[1], &[1]),
+      make_document("long", "storm over the quiet harbor tonight", &[], &[2], &[2]),
+      make_document("other", "calm", &[], &[3], &[3]),
+   ])
+   .await;
+   let search = |fusion: Value| list_fused_scores(&engine, json!({ "tokens": { "exact": [ "storm" ] }, "fusion": fusion }));
+   let shares = search(json!({ "method": "scoreShare", "lexicalWeight": 2.0 })).await;
+   let squared = search(json!({ "method": "scoreShare", "lexicalWeight": 2.0, "shareExponent": 2.0 })).await;
+
+   // The shortest title holds the word at its maximum impact, which is the ceiling. The
+   // others keep their distance from it; the weakest is not pushed to 0, as minMax does.
+   assert_eq!(shares["short"], 2.0);
+   assert!(shares["middle"] < 2.0 && shares["long"] < shares["middle"] && shares["long"] > 0.0, "{shares:?}");
+   assert!(!shares.contains_key("other"));
+
+   for id in ["short", "middle", "long"] {
+      let share = shares[id] / 2.0;
+
+      assert!((squared[id] - (2.0 * share * share)).abs() < 1e-12, "{id}");
+   }
+
+   // A rank-fused vector list earns its similarity.
+   let vector = json!({ "field": "titleVector", "f32": encode(&get_axis_vector(&[0, 1])) });
+   let fused = list_fused_scores(&engine, json!({ "vector": vector, "fusion": { "method": "scoreShare" } })).await;
+
+   assert!((fused["short"] - 0.5f64.sqrt()).abs() < 0.02 && fused["long"].abs() < 0.02, "{fused:?}");
+
+   for exponent in [0.0, -1.0] {
+      let request = json!({ "index": "test", "tokens": { "exact": [ "storm" ] }, "fusion": { "shareExponent": exponent } });
+
+      assert!(engine.search(serde_json::from_value(request).unwrap()).await.is_err());
+   }
+}
+
+#[tokio::test]
+async fn the_score_share_ceiling_is_the_best_field_with_every_word() {
+   let text = |weight: f64| json!({ "kind": "text", "variants": { "exact": { "weight": weight } } });
+   let schema = json!({ "fields": { "title": text(4.0), "body": text(1.0) } });
+   let make =
+      |id: &str, title: &[&str], body: &[&str]| json!({ "id": id, "fields": { "title": { "exact": title }, "body": { "exact": body } } });
+   let documents = [
+      make("title", &["quiet", "harbor"], &["calm"]),
+      make("body", &["calm"], &["quiet", "harbor"]),
+      make("half", &["quiet", "calm"], &["calm"]),
+      make("both", &["quiet", "harbor"], &["quiet", "harbor"]),
+      make("other", &["storm"], &["storm"]),
+      make("more", &["storm", "calm"], &["storm", "calm"]),
+   ];
+   let engine = build_engine_with(schema, &documents).await;
+   let tokens = || json!({ "exact": [ "quiet", "harbor" ] });
+   let fusion = || json!({ "method": "scoreShare" });
+   let shares = list_fused_scores(&engine, json!({ "tokens": tokens(), "fusion": fusion() })).await;
+
+   // Both words at their best in the most-weighted field is the whole share; a match in
+   // a second field cannot add to it.
+   assert_eq!((shares["title"], shares["both"]), (1.0, 1.0));
+
+   // The same match in a field of a quarter of the weight earns about a quarter, and one
+   // word of two earns about half.
+   assert!(shares["body"] > 0.15 && shares["body"] < 0.35, "{shares:?}");
+   assert!(shares["half"] > 0.3 && shares["half"] < 0.6, "{shares:?}");
+
+   // Each list has the ceiling of its own fields and weights.
+   let lists = json!([ { "fields": [ "body" ], "weight": 1.0 } ]);
+   let with_list = list_fused_scores(&engine, json!({ "tokens": tokens(), "fusion": fusion(), "wordLists": lists })).await;
+
+   assert!((with_list["body"] - shares["body"] - 1.0).abs() < 1e-12, "{with_list:?}");
+   assert_eq!(with_list["title"], shares["title"]);
+
+   // A schema sets the method and its exponent as defaults.
+   let schema = serde_json::to_value(
+      parse_index_schema(json!({ "fields": {}, "queryDefaults": { "fusionMethod": "scoreShare", "shareExponent": 2 } })).unwrap(),
+   );
+
+   assert!(schema.unwrap()["queryDefaults"]["shareExponent"] == json!(2.0));
+}
+
+#[tokio::test]
+async fn exact_words_first_credits_its_word_list_by_rank_under_score_share() {
+   let engine = build_engine_with(get_word_list_schema(), &get_word_list_documents()).await;
+   let search = |method: &str| {
+      let request = json!({ "tokens": { "exact": [ "quiet", "harbor" ] }, "match": "exactWordsFirst", "fusion": { "method": method } });
+
+      list_fused_scores(&engine, request)
+   };
+
+   assert_eq!(search("scoreShare").await, search("rrf").await);
+}

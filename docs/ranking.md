@@ -719,18 +719,75 @@ A list whose scores are all equal gives every document a `minMax` credit of 1 an
 never found. The scale of a fused score then depends on the method. This is important for
 anything added to the fused score, such as [similarity bonuses](#similarity-scoring) and
 [field matching](#field-matching). [Exact words first](#exact-words-first) always credits
-its word list by rank, because the order of that list is not a score.
+its word list by rank, with every method, because the order of that list is not a score.
 
-**Best child.** The best child of a document is the child behind its better-ranked list
-entry:
+**Share of the best score.** The normalized methods compare a document only with the other
+documents of its list. Thus the best document of a list earns the same credit when it
+matches well and when it matches badly. With `fusion.method` set to `scoreShare`, each
+word list credits a document by its score divided by the most that the query can score in
+one field. The credit is absolute: it is from 0 to 1, as a similarity is, and it has the
+same meaning for every query.
 
-   * Its lexical best child ([Document and child scores](#document-and-child-scores)), if
-     its lexical rank is better
-   * Its vector best child, if its vector rank is better
-   * Its lexical best child, when the ranks are equal
+```text
+term ceiling    for a planned term of the list's own tokens (field variant f.v, token t):
+                   the largest (weight × maxImpact) / impactScale among the epoch's segments
+word ceiling    in f.v: the largest term ceiling among the alternatives of the word
+                for a pair variant: the largest term ceiling among the pair terms of
+                   uᵢ and uᵢ₊₁, two consecutive distinct words of its source variant
+field ceiling   for a field f of the list: Σ of its word ceilings, over its variants in UTF-8
+                   byte order of variant name, and in a variant over the words in order of
+                   first occurrence
+ceiling         the largest field ceiling among the fields of the list
+share(d)        max(0, min(1, score(d) / ceiling)); 1 when the ceiling is 0
+scoreShare      credit(d) = share(d), or share(d) ^ shareExponent when shareExponent is not 1
+                vector list: the same, with score(d) = v(d) and a ceiling of 1
+fused(d)        = Σ over lists holding d of weight × credit(d)
+```
 
-A document has no best child when its chosen list gives none: no child with c(*x*) > 0, or
-a vector row that belongs to the document itself.
+   * **The best field, not every field.** The ceiling is the score of a document that
+     holds the query as a phrase in its most-weighted field, with each term at its maximum
+     impact. Variants of one field add, because a field that holds a word holds it in each
+     of its variants. Fields do not add. Thus a document that holds every word in the best
+     field earns almost the full weight. A match in a second field, or a
+     [breadth bonus](#document-and-child-scores), moves the document toward the limit of
+      1. The same match in a field of a quarter of the weight earns about a quarter.
+   * **Pair terms.** The ceiling counts only the [pair terms](#pair-terms) of consecutive
+     words, because one document can hold all of those at one time. The other pair terms
+     of the query still add to scores. A query whose words are all
+     [left to their pairs](#leaving-common-words-to-their-pairs) thus keeps a ceiling
+     above 0.
+   * **What is not counted.** Synonym terms are not in the ceiling. A term that no segment
+     holds, or that the plan leaves out, adds nothing, because no document can score with
+     it.
+   * **One ceiling for each list.** The ceiling is the largest among the segments. Thus
+     the credit of a document does not depend on which segment holds it. The lexical list,
+     the exact list, and each [extra word list](#extra-word-lists) have their own
+     ceilings, from their own fields, tokens, and weights. The ceiling comes from the
+     dictionary entries that the plan already holds, so it adds no reads.
+   * **The exponent.** `fusion.shareExponent` changes the shape of the credit. A value
+     above 1 decreases the credit of weak matches more than that of strong matches. A
+     value below 1 does the opposite. The value depends on the corpus, so the default is
+     1.
+
+**Best child.** Each list can give a document a child: its lexical best child
+([Document and child scores](#document-and-child-scores)) or its vector best child
+([Vector retrieval](#the-algorithm)). A list gives no child when no child of the document
+has c(*x*) > 0, or when the vector row belongs to the document itself. The best child of a
+document is the child from the list that ranks the document best, among the lists that
+give it a child:
+
+   * Its lexical best child, if only the lexical list gives a child, or if its lexical
+     rank is better than or equal to its vector rank
+   * Its vector best child, if only the vector list gives a child, or if its vector rank
+     is better
+
+A list that gives no child never removes the child of another list. Thus a document that a
+document-unit vector field ranks first keeps the child that its words matched. A document
+has no best child only when no list gives one.
+
+An [extra word list](#extra-word-lists) gives its own lexical best child, from its own
+fields. On equal ranks, the earlier list gives the child: the lexical list, the exact
+list, the vector list, and then the extra word lists in request order.
 
 ## Similarity scoring
 
@@ -806,6 +863,73 @@ the values it holds. Each entry gives its weight to each candidate that holds a 
 adds at most `depth` documents that nothing else found, in index order. Values match
 exactly, so the caller normalizes them the same way when it writes and when it queries.
 
+## Extra word lists
+
+The main word list ranks every searched field together. Thus a short field that holds
+every word of the query can rank below fields that hold some of the words many times, and
+fall outside `depth`. Each entry of the request's `wordLists` adds one more lexical
+retrieval, of the fields that the entry names, and fuses it as one more list. An entry can
+do these things:
+
+   * Rank one field alone, such as a title, or a field of phrases that editors chose.
+   * Keep only the documents that hold every word of the query.
+   * Rank the documents that pass its own filters. With one entry for each category, one
+     request returns the best documents of each category.
+
+```text
+tokens          the request's tokens, of the entry's variants (every variant by default)
+weights         the entry's boosts, or else the request's boosts, or else the schema's weights
+eligible        eligible(d) for the request, and d passes each of the entry's filters
+words           for an all-words entry: one word for each position that holds a token in any
+                   of the entry's variants; its forms are the tokens of that position in
+                   each variant, with their alternatives
+holds           d holds a word when any field of the entry, in d or in any child of d, holds
+                   any form of the word in the variant of that form
+holders         for an all-words entry: the documents that hold every word
+list            a lexical list of the entry's fields, tokens, and weights: the eligible
+                   documents (for an all-words entry, only holders) by s(d) descending, then
+                   index-wide ordinal ascending
+gate            with maxHits: when more than maxHits documents are in the list, the list is
+                   empty
+kept            the first depth documents of the list
+rarity          1 by default; for an all-words entry with rarityWeighted:
+                   idf(n, N) / idf(1, N), where idf(x, N) = ln(1 + (N − x + 0.5) / (x + 0.5)),
+                   n is the number of holders in the index as stored, whether or not they
+                   are eligible, and N is the number of documents in the epoch's segments
+fused(d)        += (weight × rarity) × credit(d), where credit(d) is that of the request's
+                   fusion.method, and a credit by rank uses the entry's rrfK
+```
+
+   * **A list like the main one.** [Lexical retrieval](#lexical-retrieval) builds each
+     list, with its own plan, bounds, and θ at its own depth. Thus the list is exact, as
+     the main list is. Synonyms, pair terms, and the request's
+     [word rules](query.md#word-rules) apply to it as they apply to the main list.
+   * **All words.** The variants of an all-words entry give the words. Position *i* of
+     each variant is a form of word *i*, as an entry of `requiredAny` lists the forms of
+     one word. Thus each of those variants must have the same number of positions. A
+     request whose variants do not agree, such as a variant that leaves words out, names
+     the variants to use. An [empty position](#empty-positions) in every variant is no
+     word. Each word can be in a different field of the entry. Synonyms do not count,
+     because the rule is about the words themselves. An all-words list scores every term:
+     it never leaves a [common word](#leaving-common-words-to-their-pairs) to its pairs,
+     so that each holder has a score.
+   * **The gate.** A match in a short field says much when few documents have it, and
+     little when thousands have it. With `maxHits`, a list that more than `maxHits`
+     documents qualify for adds nothing. The gate counts eligible documents, so it can
+     open for one caller and not for another. It counts beyond the entry's `depth`.
+   * **Rarity.** The gate is all or nothing. `rarityWeighted` scales the credit of the
+     list instead: it treats the match of every word as one term, with the number of
+     holders as its document frequency. The scale is the IDF of that term, as
+     [impacts](formats/lexical.md#impacts) calculate it, divided by the IDF of a term that
+     one document holds. Thus it is 1 when one document holds every word, and it decreases
+     toward 0 as more documents do. The count is of the index as stored. Thus the scale
+     does not depend on the caller or on a filter. An entry can use the gate, the scale,
+     or both.
+   * **Reads.** An all-words entry reads the postings of each word whole, in the fields of
+     the entry, as a [word rule](query.md#word-rules) does. An entry with filters reads
+     the fast-value columns of its own filters. The lists run in the same rounds as the
+     main list.
+
 ## Exact words first
 
 `exactFirst` sorts exact matches before everything else. Thus, when a searcher misspells a
@@ -820,6 +944,7 @@ word list       lists = lexical, exact, each with weight 1
                 order = exact matches first, then every other document, each by score
                 keep the first `depth`; documents still tied keep the index's order
 final           fused(d) = lexicalWeight / (rrfK + rank in the word list)
+                         + the credit of each extra word list
                          + the bonus of each of `vectors`
 ```
 
@@ -838,7 +963,8 @@ With `fusion.unknownWord`, in any match mode, a query with such a word uses othe
 ```text
 unknown         a word of the named variant whose most common alternative's units across the
                 searched fields, in all segments, number fewer than maxUnits
-weights         word lists: unknownWord.lexicalWeight
+weights         the lexical and exact lists: unknownWord.lexicalWeight
+                each extra word list: its own weight, as always
                 vector: unknownWord.vectorWeight, if given
                 each of vectors: its unknownWordWeight, if given
 ```
@@ -983,6 +1109,19 @@ phrase          for each d in the top `window` by fused score (only these can ga
      A result shows the best child, so the bonus should reward words that are together in
      that child. Also, judged relevance data ranks better with this rule than with the
      best pair in any child.
+   * **Field weights.** By default, a phrase earns the same bonus in every field. With
+     `phrase.fieldWeighted`, both modes multiply the credit of a pair by the share of the
+     field where the pair matched. That share is the weight of the field variant
+     ([Definitions](#definitions)) divided by the highest weight among the field variants
+     that the rescore reads. Thus a phrase in the most-weighted field earns the full
+     credit, and a phrase in a field of half that weight earns half. A boost in the
+     request changes the shares, because it replaces the weight of its variant.
+
+```text
+share           share(f) = 1 by default; with phrase.fieldWeighted, for variant v:
+                   weight of f.v / the highest weight among every searched field variant
+                   that has positions and whose variant gives at least one pair
+```
 
 ### Adjacent mode
 
@@ -991,10 +1130,12 @@ adjacent        pairs = for each positions-enabled variant v with two or more qu
                    the pairs (tᵢ, tⱼ) of tokens of tokens[v] with at most k empty positions,
                    and nothing else, between them, where k = phrase.maxEmptyBetween;
                    totalPairs = their count
-                a pair of variant v matches if, in any searched field of d (one of the
-                   request's fields) with v positions-enabled, some position p of tᵢ has
+                a pair of variant v matches in a searched field f of d (one of the
+                   request's fields) with v positions-enabled if some position p of tᵢ has
                    a position q of tⱼ with p < q ≤ p + k + 1 in the same value or child
-                bonus(d) = (phraseWeight × matchedPairs) / totalPairs
+                credit = the largest share(f) among the fields where the pair matches, or
+                   0 when it matches in none
+                bonus(d) = (phraseWeight × Σ credit over the pairs) / totalPairs
 ```
 
 ### Proximity mode
@@ -1019,14 +1160,14 @@ per field       for each searched field f with v positions-enabled whose segment
                       most common held alternative's for a word with several, and
                       N the segment's units (documents or children), at least df
                    cost(f) = the least cost over d's values or children in f; ∞ if none holds both
-                   prox(f) = 1 / (1 + cost(f)) when cost(f) < phrase.maxGap,
+                   prox(f) = share(f) × (1 / (1 + cost(f))) when cost(f) < phrase.maxGap,
                              otherwise 0
 per pair        w = the largest w(f), or 0 when no field qualifies
                 prox = prox(f) of the field with the largest w(f) × prox(f) above 0 (the
-                   first in request order on a tie), or 0 when there is none; the pair is in
-                   order when that field's cost is 0
+                   first in request order on a tie), or 0 when there is none
+                inOrder = share(f) of that field when its cost is 0, otherwise 0
 shares          proximityShare = Σ w × prox / Σ w over every pair of every variant (0 if Σ w = 0)
-                inOrderShare = in-order query neighbors / query neighbors (0 if none)
+                inOrderShare = Σ inOrder over the query neighbors / query neighbors (0 if none)
 bonus(d)        phraseWeight × ((1 − o) × proximityShare + o × inOrderShare)
                 where o = phrase.inOrderShare, 0.25 by default
 ```
@@ -1179,8 +1320,9 @@ Specifically:
    * **Vector retrieval is approximate but deterministic.** Its result is a pure function
      of the epoch and the request, as specified above.
    * **Every score is reproducible.** All arithmetic is `f64` in the orders fixed above.
-     Thus every score is bit-identical across implementations, except the recency factor:
-     its `pow` is bit-identical only in one implementation.
+     Thus every score is bit-identical across implementations, except the recency factor
+     and a `scoreShare` credit with a `shareExponent` other than 1: their `pow` is
+     bit-identical only in one implementation.
 
 ### How to test it
 

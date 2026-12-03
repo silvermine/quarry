@@ -602,6 +602,7 @@ into a vector.
 | `requiredAny` | Words of which every result must hold any one form: an array with one entry for each word, each entry the forms of that word as tokens by variant ([Word rules](#word-rules)) | None |
 | `excluded` | Words no result may hold, as tokens by variant ([Word rules](#word-rules)) | None |
 | `minimumShouldMatch` | `variant` and `value`: how many of that variant's query tokens a result must hold ([Word rules](#word-rules)) | `queryDefaults.minimumShouldMatch`, or none |
+| `wordLists` | More word lists to fuse with the main one, each a lexical retrieval of its own `fields` with its own `weight`. An entry also takes `boosts`, `variants` (the variants of `tokens` that it uses), `words` (`any`, or `all` to keep only the documents that hold every word), `filters` (its own, with the request's), `depth`, `rrfK`, `maxHits` (the list is empty when more documents qualify), and `rarityWeighted` ([Ranking](ranking.md#extra-word-lists)) | None. In an entry: the request's `boosts`, every variant, `any`, no filters, the request's `depth` and `fusion.rrfK`, no `maxHits`, and `false` |
 | `filters` | Conditions every returned document must meet, combined with AND | None |
 | `facets` | Fast fields to count the candidates by; see [facets](#facets) | None |
 | `sort` | Fast fields to order results by, each `field` with an `order` of `asc` (the default) or `desc`; see [sort](#sort) | Score order |
@@ -616,13 +617,15 @@ into a vector.
 | `phrase.maxGap` | In `proximity` mode, the co-occurrence cost at which a pair of tokens stops earning a bonus; greater than 0 ([Ranking](ranking.md#proximity-mode)) | `queryDefaults.phraseMaxGap` |
 | `phrase.inOrderShare` | In `proximity` mode, the share of the bonus that rewards exact in-order neighbors, from 0 to 1 | `queryDefaults.phraseInOrderShare` |
 | `phrase.maxEmptyBetween` | For texts with this many empty positions at every boundary between two words: the phrase rescore counts distances in steps of up to this many + 1 positions, in both modes; an integer from 0 to 8 ([Ranking](ranking.md#phrase-rescore)). An engine that does not know the option refuses a request that sends it, so upgrade the engines before the clients send it | `queryDefaults.phraseMaxEmptyBetween` |
+| `phrase.fieldWeighted` | Whether a phrase earns its bonus in proportion to the weight of the field where it matched, relative to the most-weighted field that the rescore reads ([Ranking](ranking.md#phrase-rescore)) | `queryDefaults.phraseFieldWeighted`, `false` by default |
 | `synonyms.enabled` | Whether the epoch's [synonym set](synonyms.md) adds alternatives for the request's tokens | `queryDefaults.synonymsEnabled`, `true` by default |
 | `synonyms.weight` | The multiplier on a synonym term's weight, from 0 to 1 ([Synonyms](synonyms.md#scoring)) | `queryDefaults.synonymWeight` |
 | `commonWords` | `score` scores every term; `pairs` leaves the most common words that the query's pair terms cover to those pairs ([Ranking](ranking.md#leaving-common-words-to-their-pairs)) | `queryDefaults.commonWords` |
 | `commonWordsShare` | In `pairs` mode, the share of a segment's units above which a covered word is left out, from 0 to 1 | `queryDefaults.commonWordsShare` |
 | `match` | `loose` ranks by score alone; `exactFirst` puts documents holding every typed word, in an `exact` variant, ahead of the rest; `exactWordsFirst` applies the same order inside the word list only, then merges ([Ranking](ranking.md#exact-words-first)); `exact` searches only `exact` variants, ignoring the vector ([Ranking](ranking.md#exact-matching)) | `queryDefaults.match` |
-| `fusion.method` | How each list's documents earn credit: `rrf` by rank, `minMax` by score rescaled between the list's lowest and highest, or `zScore` by score in standard deviations from the list's mean ([Ranking](ranking.md#fusion)) | `queryDefaults.fusionMethod`, `rrf` by default |
+| `fusion.method` | How each list's documents earn credit: `rrf` by rank, `minMax` by score rescaled between the list's lowest and highest, `zScore` by score in standard deviations from the list's mean, or `scoreShare` by score as a share of the most that the query can score ([Ranking](ranking.md#fusion)) | `queryDefaults.fusionMethod`, `rrf` by default |
 | `fusion.rrfK` | The reciprocal rank fusion constant | `queryDefaults.rrfK` |
+| `fusion.shareExponent` | With `scoreShare`, the power that each share is raised to; finite and greater than 0 ([Ranking](ranking.md#fusion)) | `queryDefaults.shareExponent`, 1 by default |
 | `fusion.lexicalWeight`, `fusion.vectorWeight` | Per-list multipliers in fusion | `queryDefaults.lexicalWeight` and `vectorWeight`, 1.0 each by default |
 | `fusion.unknownWord` | What to do when a query word is rare: `variant`, the variant whose tokens are counted; `maxUnits`, the unit count below which a word is unknown; `lexicalWeight`, the word lists' weight then; and optionally `vectorWeight`, the `vector` list's weight then ([Ranking](ranking.md#unknown-words)) | `queryDefaults.unknownWord`, or none |
 | `fusion.belowFloor` | `drop` returns nothing when no word matched and no document reaches a similarity floor; `nearest` returns the nearest documents despite their floors ([Ranking](ranking.md#similarity-scoring)) | `queryDefaults.belowFloor`, `drop` by default |
@@ -671,6 +674,15 @@ The engine never clamps or ignores an out-of-range value.
      schema. `weight` and `unknownWordWeight` must be at least 0, and `floor` must be from
      0 to below 1. A `fusion.unknownWord` must name a variant that the schema has, and its
      weights must be at least 0.
+   * **Extra word lists.** `wordLists` has at most 20 entries. Each entry has `fields`, at
+     least one text field and each at most once, and a `weight` that is finite and at
+     least 0. `boosts` name field variants of the schema and are greater than 0.
+     `variants` names text variants of the schema, each at most once. `words` is `any` or
+     `all`. `filters` obey the rules of the request's `filters`, and the limits below.
+     `depth` and `maxHits` are integers from 1 to 10,000. `rrfK` is finite and at least 0.
+     `rarityWeighted` needs `words` to be `all`. With `words` set to `all`, each of the
+     entry's variants that has tokens in the request must have the same number of
+     positions ([Ranking](ranking.md#extra-word-lists)).
    * **Exact modes.** A `match` of `exactFirst`, `exactWordsFirst`, or `exact` must have
      tokens for at least one variant that the schema declares `exact`. A `match` of
      `exactWordsFirst` cannot have a `vector` ([Ranking](ranking.md#exact-words-first)).
@@ -704,7 +716,8 @@ The engine never clamps or ignores an out-of-range value.
      | --- | --- |
      | Positions in each variant of `tokens`, `required`, `excluded`, and each entry of `requiredAny`, empty positions included | 1,000 |
      | Entries of `requiredAny`, each of which names at least one word | 100 |
-     | `filters` | 100 |
+     | `filters`, and the `filters` of each entry of `wordLists` | 100 |
+     | `wordLists` | 20 |
      | Values of one filter | 10,000 |
      | `keywordMatch` clauses, and the values of each | 100 and 1,000 |
      | `pins` | 1,000 |
@@ -965,13 +978,14 @@ The values above are examples.
 | `hits[].id` | The document's ID |
 | `hits[].score` | The final score: fused, plus any phrase bonus, times any recency factor |
 | `hits[].lexical`, `hits[].vector` | The document's rank and score in each retrieval list; omitted for a list the document is not in |
+| `hits[].wordLists` | Present when the request has `wordLists`: the document's rank and score in each extra word list, in request order, with `null` for a list that does not hold it |
 | `hits[].bestChild` | The child that best matched (`key` and `anchor` from the document store), for deep-linking; omitted when the match was on the document itself |
 | `hits[].stored` | The schema's `stored` fields from the document store |
 | `hits[].collapsed` | Present when the request [collapses](#collapse): how many other candidates share the hit's value |
 | `hits[].matchedEntries` | Present when the index has [access entries](formats/permissions.md#access-entries): the entries through which the caller reaches the hit, each by its place in the document's `entries` list, from 0. An entry is listed when the claims can see it and it passes each entry filter. A document that was written with no entries reports `[ 0 ]` |
 | `hits[].highlights` | Present when the request asks for [highlights](#highlights): each field variant's `field`, `variant`, `positions`, and for a child-unit field `child` |
 | `hits[].sort` | Present when the request sorts: the hit's sort values, then its ID, which a [`searchAfter`](#sort) takes to continue after it |
-| `candidates` | Distinct eligible documents across both retrieval lists before paging |
+| `candidates` | Distinct eligible documents across the retrieval lists before paging |
 | `belowFloor` | Present and `true` when `fusion.belowFloor` is `nearest` and the hits came from below the similarity floors |
 | `rewrites` | Present when wildcards or repair changed a word or would have: one entry per word with `variant`, `position` (its index in that variant's tokens), `typed`, `replacement`, `reason`, and `applied` ([wildcards and repair](#wildcards-and-repair)) |
 | `facets` | Present when the request names facets: one entry per facet, in request order, with its `field`, `values` (`value` and `count`) for a keyword or `ranges` (`key` and `count`), `min`, and `max` for a date or number, and `missing` ([Facets](#facets)) |

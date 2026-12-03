@@ -1,7 +1,7 @@
 //! Lexical retrieval with MaxScore and block-max pruning: the exact lexical list, read in
 //! rounds that skip whatever provably cannot change it (docs/ranking.md#lexical-retrieval).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::future::try_join_all;
@@ -51,6 +51,18 @@ pub struct LexicalContext<'a> {
    pub segments: &'a [Arc<SegmentState>],
    pub schema: &'a IndexSchema,
    pub depth: usize,
+
+   /// Per segment, the only documents the list may hold, when a word list limits them.
+   pub only: Option<&'a [HashSet<u32>]>,
+}
+
+impl LexicalContext<'_> {
+   /// Whether the list may hold a document: eligible for a word list, and among the
+   /// documents the list is limited to.
+   fn is_eligible(&self, score: &LexicalScore) -> bool {
+      self.only.is_none_or(|only| only[score.segment_index].contains(&score.ordinal))
+         && self.segments[score.segment_index].is_word_eligible(score.ordinal)
+   }
 }
 
 /// The postings applied so far for one term: a shared list when nothing needs copying.
@@ -153,12 +165,12 @@ fn score_applied(states: &[TermState<'_>], context: &LexicalContext<'_>) -> Vec<
 struct EligibleQueue<'a> {
    heap: Vec<LexicalScore>,
    ord_bases: Vec<u64>,
-   segments: &'a [Arc<SegmentState>],
+   context: &'a LexicalContext<'a>,
    size: usize,
 }
 
 impl<'a> EligibleQueue<'a> {
-   fn new(mut scores: Vec<LexicalScore>, context: &LexicalContext<'a>) -> EligibleQueue<'a> {
+   fn new(mut scores: Vec<LexicalScore>, context: &'a LexicalContext<'a>) -> EligibleQueue<'a> {
       // Documents a worker already knows are ineligible never enter the heap, so a warm
       // query pops only the documents it may still return.
       scores.retain(|score| !context.segments[score.segment_index].is_known_ineligible(score.ordinal));
@@ -168,7 +180,7 @@ impl<'a> EligibleQueue<'a> {
       let mut queue = EligibleQueue {
          heap: scores,
          ord_bases: context.segments.iter().map(|segment| segment.reader.entry.ord_base as u64).collect(),
-         segments: context.segments,
+         context,
          size,
       };
 
@@ -188,7 +200,7 @@ impl<'a> EligibleQueue<'a> {
          self.heap[0] = self.heap[self.size];
          self.sift_down(0);
 
-         if self.segments[top.segment_index].is_word_eligible(top.ordinal) {
+         if self.context.is_eligible(&top) {
             return Some(top);
          }
       }
@@ -471,10 +483,6 @@ fn get_score_bound(candidate: &LexicalScore, states: &[TermState<'_>], context: 
    partial + missing
 }
 
-fn is_eligible(context: &LexicalContext<'_>, score: &LexicalScore) -> bool {
-   context.segments[score.segment_index].is_word_eligible(score.ordinal)
-}
-
 /// What one list's round-2 read returned.
 enum ListRead {
    Whole(Arc<PostingArrays>),
@@ -523,7 +531,7 @@ fn apply_reads(states: &mut [TermState<'_>], reads: Vec<(usize, ListRead)>) {
 async fn complete_child_counts(states: &mut [TermState<'_>], context: &LexicalContext<'_>) -> Result<()> {
    let mut scores = score_applied(states, context);
 
-   scores.retain(|score| is_eligible(context, score));
+   scores.retain(|score| context.is_eligible(score));
 
    let theta = get_theta(&EligibleQueue::new(scores.clone(), context).take(context.depth), context.depth);
 
@@ -570,7 +578,7 @@ pub async fn retrieve_lexical(context: &LexicalContext<'_>) -> Result<Vec<Lexica
    // the head is ordered.
    let mut first_pass = score_applied(&states, context);
 
-   first_pass.retain(|score| is_eligible(context, score));
+   first_pass.retain(|score| context.is_eligible(score));
 
    let theta = get_theta(&EligibleQueue::new(first_pass.clone(), context).take(context.depth), context.depth);
 
