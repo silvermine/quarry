@@ -459,16 +459,16 @@ mod tests {
          .filters
          .iter()
          .map(|filter| match filter {
-            Filter::AnyOf { field, values } => {
+            Filter::AnyOf { field, values, .. } => {
                json!({ "kind": "anyOf", "field": field, "values": values })
             }
             Filter::NoneOf { field, values } => {
                json!({ "kind": "noneOf", "field": field, "values": values })
             }
-            Filter::StartsWith { field, prefixes } => {
+            Filter::StartsWith { field, prefixes, .. } => {
                json!({ "kind": "startsWith", "field": field, "prefixes": prefixes })
             }
-            Filter::Range { field, bounds } => {
+            Filter::Range { field, bounds, .. } => {
                let mut value = json!({ "kind": "range", "field": field });
 
                for (name, bound) in [("gt", bounds.gt), ("gte", bounds.gte), ("lt", bounds.lt), ("lte", bounds.lte)] {

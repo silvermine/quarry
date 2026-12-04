@@ -424,6 +424,21 @@ async fn get_vector_list(
    Ok(scores)
 }
 
+/// The segments that a list with its own filters searches: the request's, with the
+/// list's filters added.
+async fn list_filtered_segments(
+   segments: &[Arc<SegmentState>],
+   filters: &[Filter],
+   schema: &IndexSchema,
+) -> Result<Vec<Arc<SegmentState>>> {
+   if filters.is_empty() {
+      return Ok(segments.to_vec());
+   }
+
+   try_join_all(segments.iter().map(|segment| async move { Ok::<_, QuarryError>(Arc::new(segment.with_filters(filters, schema).await?)) }))
+      .await
+}
+
 /// What an extra word list found: its documents, best first, and the share of its weight
 /// that the rarity of its match leaves it.
 struct FoundWordList {
@@ -461,14 +476,8 @@ async fn get_word_list(
    }
 
    let schema = &view.schema;
-   let filtered = try_join_all(
-      segments
-         .iter()
-         .filter(|_| !list.filters.is_empty())
-         .map(|segment| async move { Ok::<_, QuarryError>(Arc::new(segment.with_filters(&list.filters, schema).await?)) }),
-   )
-   .await?;
-   let segments = if list.filters.is_empty() { segments } else { &filtered[..] };
+   let filtered = list_filtered_segments(segments, &list.filters, schema).await?;
+   let segments = &filtered[..];
 
    let (holders, terms) = try_join(
       async {
@@ -1270,9 +1279,14 @@ fn add_similarity(
 struct SimilarityList {
    scores: Vec<VectorScore>,
    row_counts: Option<Vec<Option<Arc<FastValueColumn>>>>,
+
+   /// The segments that the vector searched, with its own filters, when it has a fallback
+   /// field.
+   searched: Option<Vec<Arc<SegmentState>>>,
 }
 
-/// Retrieve a similarity vector's list, with the row count column its fallback needs.
+/// Retrieve a similarity vector's list, limited by its own filters, with the row count
+/// column its fallback needs.
 async fn get_similarity_list(
    segments: &[Arc<SegmentState>],
    view: &EpochView,
@@ -1281,7 +1295,13 @@ async fn get_similarity_list(
 ) -> Result<SimilarityList> {
    let column = get_row_count_column(&vector.query.field);
    let breadth = Breadth { decay: request.vector_breadth_decay, floor: vector.floor };
-   let (scores, row_counts) = try_join(get_vector_list(segments, view, request, &vector.query, breadth), async {
+   let search = async {
+      let searched = list_filtered_segments(segments, &vector.filters, &view.schema).await?;
+      let scores = get_vector_list(&searched, view, request, &vector.query, breadth).await?;
+
+      Ok::<_, QuarryError>((searched, scores))
+   };
+   let ((searched, scores), row_counts) = try_join(search, async {
       match vector.fallback_index {
          Some(_) => {
             try_join_all(segments.iter().map(|segment| segment.reader.get_fast_column(&column, FastValueKind::Number))).await.map(Some)
@@ -1291,26 +1311,29 @@ async fn get_similarity_list(
    })
    .await?;
 
-   Ok(SimilarityList { scores, row_counts })
+   Ok(SimilarityList { scores, row_counts, searched: vector.fallback_index.map(|_| searched) })
 }
 
 /// Score each document that has no row in a similarity vector's field by its similarity in
 /// the vector's fallback field, from the fallback's list (docs/ranking.md#similarity-scoring). A segment built without the row
-/// count column gives no document a fallback.
+/// count column gives no document a fallback. The fallback is the vector's bonus, so the
+/// vector's own filters apply to it.
 fn add_fallback_scores(lists: Vec<SimilarityList>, view: &EpochView, request: &NormalizedRequest) -> Vec<Vec<VectorScore>> {
    let fallbacks: Vec<Vec<VectorScore>> = request
       .vectors
       .iter()
       .zip(&lists)
       .map(|(vector, list)| {
-         let (Some(source), Some(counts)) = (vector.fallback_index, &list.row_counts) else {
+         let (Some(source), Some(counts), Some(searched)) = (vector.fallback_index, &list.row_counts, &list.searched) else {
             return Vec::new();
          };
 
          let has_no_row = |score: &&VectorScore| {
             counts[score.segment_index].as_ref().and_then(|column| column.get_number(score.ordinal).ok().flatten()) == Some(0.0)
          };
-         lists[source].scores.iter().filter(has_no_row).cloned().collect()
+         let passes = |score: &&VectorScore| searched[score.segment_index].is_eligible(score.ordinal);
+
+         lists[source].scores.iter().filter(has_no_row).filter(passes).cloned().collect()
       })
       .collect();
 

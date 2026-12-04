@@ -110,10 +110,11 @@ pub async fn load_vocabulary(context: &SearchContext, view: &EpochView) -> Resul
    Ok(Some(vocabulary))
 }
 
-/// The facet counts a request's `anyOf` filters select.
+/// The facet counts a request's `anyOf` filters select. A filter with `orMissing` also
+/// passes documents that no count holds, so it narrows nothing.
 fn get_scope(vocabulary: &Vocabulary, request: &NormalizedRequest) -> FacetScope {
    vocabulary.get_facet_scope(request.filters.iter().filter_map(|filter| match filter {
-      Filter::AnyOf { field, values } => Some((field.as_str(), values.as_slice())),
+      Filter::AnyOf { field, values, or_missing: false } => Some((field.as_str(), values.as_slice())),
       _ => None,
    }))
 }

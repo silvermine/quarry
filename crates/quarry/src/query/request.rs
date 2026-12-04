@@ -51,6 +51,8 @@ pub struct FilterInput {
    pub lt: Option<FilterBound>,
    #[serde(default)]
    pub lte: Option<FilterBound>,
+   #[serde(default)]
+   pub or_missing: Option<bool>,
 }
 
 /// A facet as a request names it: a fast field, and for a keyword how many values to
@@ -232,6 +234,8 @@ pub struct SimilarityVectorInput {
    pub unknown_word_weight: Option<f64>,
    #[serde(default)]
    pub missing: Option<MissingVector>,
+   #[serde(default)]
+   pub filters: Option<Vec<FilterInput>>,
 }
 
 /// Which of the query's words a document must hold to be in a word list.
@@ -366,12 +370,13 @@ pub struct SearchRequest {
    pub as_typed: bool,
 }
 
+/// A request's filter. With `or_missing`, a document with no value in the field passes too.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Filter {
-   AnyOf { field: String, values: Vec<String> },
+   AnyOf { field: String, values: Vec<String>, or_missing: bool },
    NoneOf { field: String, values: Vec<String> },
-   StartsWith { field: String, prefixes: Vec<String> },
-   Range { field: String, bounds: Bounds },
+   StartsWith { field: String, prefixes: Vec<String>, or_missing: bool },
+   Range { field: String, bounds: Bounds, or_missing: bool },
 }
 
 impl Filter {
@@ -380,6 +385,14 @@ impl Filter {
          Filter::AnyOf { field, .. } | Filter::NoneOf { field, .. } | Filter::StartsWith { field, .. } | Filter::Range { field, .. } => {
             field
          }
+      }
+   }
+
+   /// Whether a document with no value in the filter's field passes it.
+   pub fn passes_missing(&self) -> bool {
+      match self {
+         Filter::AnyOf { or_missing, .. } | Filter::StartsWith { or_missing, .. } | Filter::Range { or_missing, .. } => *or_missing,
+         Filter::NoneOf { .. } => true,
       }
    }
 }
@@ -464,6 +477,9 @@ pub struct SimilarityVector {
    /// The index, in the request's `vectors`, of the vector whose similarity scores a
    /// document with no row in this field.
    pub fallback_index: Option<usize>,
+
+   /// The filters a document must pass to earn this vector's bonus.
+   pub filters: Vec<Filter>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -834,6 +850,10 @@ fn assert_request_sizes(request: &SearchRequest) -> Result<()> {
       assert_filter_sizes("the filters of a word list", list.filters.as_deref().unwrap_or(&[]))?;
    }
 
+   for vector in request.vectors.iter().flatten() {
+      assert_filter_sizes("the filters of a vector", vector.filters.as_deref().unwrap_or(&[]))?;
+   }
+
    let keyword_match = request.keyword_match.as_deref().unwrap_or(&[]);
 
    assert_count("keywordMatch", keyword_match.len(), MAX_KEYWORD_MATCHES)?;
@@ -966,12 +986,17 @@ fn normalize_filter(filter: &FilterInput, schema: &IndexSchema) -> Result<Filter
       return Err(invalid(format!("filter field must be a fast keyword, date, or number field: {}", filter.field)));
    }
 
+   let or_missing = filter.or_missing.unwrap_or(false);
+
    if is_entry_field || matches!(field, Some(FieldDefinition::Keyword(_))) {
       return match (&filter.any_of, &filter.none_of, &filter.starts_with) {
-         (Some(values), None, None) => Ok(Filter::AnyOf { field: filter.field.clone(), values: values.clone() }),
+         (Some(values), None, None) => Ok(Filter::AnyOf { field: filter.field.clone(), values: values.clone(), or_missing }),
+         (None, Some(_), None) if or_missing => {
+            Err(invalid(format!("a noneOf filter already passes a document with no value, so it takes no orMissing: {}", filter.field)))
+         }
          (None, Some(values), None) => Ok(Filter::NoneOf { field: filter.field.clone(), values: values.clone() }),
          (None, None, Some(prefixes)) if prefixes.iter().all(|prefix| !prefix.is_empty()) => {
-            Ok(Filter::StartsWith { field: filter.field.clone(), prefixes: prefixes.clone() })
+            Ok(Filter::StartsWith { field: filter.field.clone(), prefixes: prefixes.clone(), or_missing })
          }
          (None, None, Some(_)) => Err(invalid(format!("a startsWith filter takes no empty string: {}", filter.field))),
          _ => Err(invalid(format!("keyword filters take one of anyOf, noneOf, and startsWith: {}", filter.field))),
@@ -980,7 +1005,15 @@ fn normalize_filter(filter: &FilterInput, schema: &IndexSchema) -> Result<Filter
 
    let is_date = matches!(field, Some(FieldDefinition::Date(_)));
 
-   Ok(Filter::Range { field: filter.field.clone(), bounds: to_bounds([&filter.gt, &filter.gte, &filter.lt, &filter.lte], is_date)? })
+   Ok(Filter::Range {
+      field: filter.field.clone(),
+      bounds: to_bounds([&filter.gt, &filter.gte, &filter.lt, &filter.lte], is_date)?,
+      or_missing,
+   })
+}
+
+fn normalize_filters(filters: Option<&[FilterInput]>, schema: &IndexSchema) -> Result<Vec<Filter>> {
+   filters.into_iter().flatten().map(|filter| normalize_filter(filter, schema)).collect()
 }
 
 /// Read a range's `gt`, `gte`, `lt`, and `lte`, in that order.
@@ -1189,7 +1222,9 @@ fn resolve_similarity_vectors(request: &SearchRequest, schema: &IndexSchema) -> 
             return Err(invalid(format!("the fallbackField of {} must be another of the request's vectors", input.field)));
          }
 
-         Ok(SimilarityVector { query, weight, floor, unknown_word_weight, fallback_index })
+         let filters = normalize_filters(input.filters.as_deref(), schema)?;
+
+         Ok(SimilarityVector { query, weight, floor, unknown_word_weight, fallback_index, filters })
       })
       .collect()
 }
@@ -1361,7 +1396,7 @@ fn resolve_word_list(
       boosts: input.boosts.clone().or_else(|| request.boosts.clone()).unwrap_or_default(),
       variants: input.variants.clone(),
       words,
-      filters: input.filters.iter().flatten().map(|filter| normalize_filter(filter, schema)).collect::<Result<Vec<_>>>()?,
+      filters: normalize_filters(input.filters.as_deref(), schema)?,
       depth: input.depth.map_or(depth, |value| value as usize),
       weight: input.weight,
       rrf_k: input.rrf_k.unwrap_or(rrf_k),
@@ -1529,7 +1564,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       check_unknown_word(schema, unknown_word).map_err(invalid)?;
    }
 
-   let filters = request.filters.iter().flatten().map(|filter| normalize_filter(filter, schema)).collect::<Result<Vec<_>>>()?;
+   let filters = normalize_filters(request.filters.as_deref(), schema)?;
    let facets = normalize_facets(request, schema)?;
    let defaults = &schema.query_defaults;
 

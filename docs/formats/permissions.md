@@ -95,7 +95,7 @@ Other rules:
 
    * A document with no entries is stored as one entry with no audiences and no values, so
      `defaultVisibility` decides it. Such an entry fails an `anyOf` or `startsWith` filter
-     on an entry field.
+     on an entry field, unless the filter has `orMissing` ([Query](../query.md#request)).
    * An entry with no audiences follows `defaultVisibility`.
    * A document holds at most 65,535 entries, and an entry holds at most 65,535 audiences.
    * With entry fields, the audiences of a document go in its entries. An upsert with

@@ -832,11 +832,31 @@ fallback        for each document d with no row, in the fallback field's list, a
      ([Schema](schema.md#field-options)) keeps the count, and a segment built without it
      gives no fallback.
    * **From the fallback's own list.** The fallback reads the documents that the fallback
-     field's entry already found, with that entry's query vector and depth. Thus it reads
-     no vector rows, only the row count column. A document that the fallback list did not
-     find earns nothing.
+     field's entry already found, with that entry's query vector, depth, and `filters`.
+     Thus it reads no vector rows, only the row count column. A document that the fallback
+     list did not find earns nothing.
    * **Both bonuses add.** The fallback entry still gives its own bonus, with its own
      weight. The fallback adds the bonus that the missing field would give.
+
+**A filtered bonus.** An entry of `vectors` can give its bonus to some documents only. Its
+`filters` have the language of the request's `filters` ([Query](query.md#request)), but
+they apply to the entry's bonus only:
+
+   * **Retrieval of the entry only.** The entry searches its field among the documents
+     that pass the request's filters and its own. The other lists of the request do not
+     change.
+   * **No bonus, same place.** A document that fails the entry's filters earns no bonus
+     from the entry. It keeps every other credit, from words and from the other entries. A
+     document that only this entry would find is not a candidate.
+   * **The fallback too.** A fallback bonus is the entry's bonus, so the entry's filters
+     apply to it. The fallback entry's own filters apply too, because the fallback reads
+     its list.
+   * **Field absent, or value in a set.** With `orMissing`, a filter also passes a
+     document with no value in its field. Thus, to give the bonus only to documents whose
+     `key` is `a`, `b`, or `c`, and to every document with no `key`:
+     `{ "field": "key", "anyOf": [ "a", "b", "c" ], "orMissing": true }`.
+   * **Cost.** The entry's filters read the same fast-value columns as the request's
+     filters. An entry with no filters works as before.
 
 **Below every floor.** A query can match no word and have no document at any floor. A
 misspelled one-word query is an example. With `fusion.belowFloor` set to `drop`, the
