@@ -52,6 +52,20 @@ pub struct CorpusCounter {
    vector_rows: HashMap<String, u64>,
 }
 
+/// Count a document's rows in a vector field: whether it has the vector, for a
+/// document-unit field, or how many of its children have it. A merge's documents carry
+/// their rows encoded instead of as vectors.
+pub(crate) fn count_vector_rows(document: &SegmentDocument, field_name: &str, unit: Unit) -> u64 {
+   match unit {
+      Unit::Document => u64::from(document.vectors.contains_key(field_name) || document.vector_rows.contains_key(field_name)),
+      Unit::Child => document
+         .children
+         .iter()
+         .filter(|child| child.vectors.contains_key(field_name) || child.vector_rows.contains_key(field_name))
+         .count() as u64,
+   }
+}
+
 impl CorpusCounter {
    pub fn new(schema: &IndexSchema) -> CorpusCounter {
       CorpusCounter {
@@ -144,17 +158,7 @@ impl CorpusCounter {
          let Some(field) = field.as_vector() else {
             continue;
          };
-         // A merge's documents carry their rows encoded instead of as vectors.
-         let rows = match field.unit {
-            Unit::Document => u64::from(document.vectors.contains_key(field_name) || document.vector_rows.contains_key(field_name)),
-            Unit::Child => document
-               .children
-               .iter()
-               .filter(|child| child.vectors.contains_key(field_name) || child.vector_rows.contains_key(field_name))
-               .count() as u64,
-         };
-
-         *vector_rows.entry_ref(field_name.as_str()).or_default() += rows;
+         *vector_rows.entry_ref(field_name.as_str()).or_default() += count_vector_rows(document, field_name, field.unit);
       }
    }
 

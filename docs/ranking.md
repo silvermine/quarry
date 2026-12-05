@@ -809,6 +809,55 @@ defaults for them. A request names them, or the `similarity` of the vector field
 schema does. The bonus adds to every other score of the document, so the caller chooses a
 weight that suits the scale of those scores.
 
+**A missing vector.** A document with no row in a vector field, such as a document with no
+body text in a field of body chunks, earns no bonus from that field. It then loses to
+documents that have the field, however well it matches otherwise. With
+`missing.fallbackField`, an entry of `vectors` scores such a document by its similarity in
+another field of the request's `vectors` instead:
+
+```text
+no row          the document has no row in the entry's field: for a document-unit field, it
+                   sent no vector for the field; for a child-unit field, none of its
+                   children sent one (it has no children, or none with the field)
+fallback        for each document d with no row, in the fallback field's list, at or above
+                   the entry's floor: fused(d) += weight × (s − floor) / (1 − floor)
+                   with the entry's own weight and floor, and s its similarity in the
+                   fallback field, as the fallback list scored it: with
+                   vectorBreadthDecay above 0, its further rows add above the fallback
+                   entry's floor, not this entry's
+```
+
+   * **Row counts tell.** The vector search finds only near rows, so it cannot tell a
+     document with no row from a document with far rows. The field's `rowCounts`
+     ([Schema](schema.md#field-options)) keeps the count, and a segment built without it
+     gives no fallback.
+   * **From the fallback's own list.** The fallback reads the documents that the fallback
+     field's entry already found, with that entry's query vector, depth, and `filters`.
+     Thus it reads no vector rows, only the row count column. A document that the fallback
+     list did not find earns nothing.
+   * **Both bonuses add.** The fallback entry still gives its own bonus, with its own
+     weight. The fallback adds the bonus that the missing field would give.
+
+**A filtered bonus.** An entry of `vectors` can give its bonus to some documents only. Its
+`filters` have the language of the request's `filters` ([Query](query.md#request)), but
+they apply to the entry's bonus only:
+
+   * **Retrieval of the entry only.** The entry searches its field among the documents
+     that pass the request's filters and its own. The other lists of the request do not
+     change.
+   * **No bonus, same place.** A document that fails the entry's filters earns no bonus
+     from the entry. It keeps every other credit, from words and from the other entries. A
+     document that only this entry would find is not a candidate.
+   * **The fallback too.** A fallback bonus is the entry's bonus, so the entry's filters
+     apply to it. The fallback entry's own filters apply too, because the fallback reads
+     its list.
+   * **Field absent, or value in a set.** With `orMissing`, a filter also passes a
+     document with no value in its field. Thus, to give the bonus only to documents whose
+     `key` is `a`, `b`, or `c`, and to every document with no `key`:
+     `{ "field": "key", "anyOf": [ "a", "b", "c" ], "orMissing": true }`.
+   * **Cost.** The entry's filters read the same fast-value columns as the request's
+     filters. An entry with no filters works as before.
+
 **Below every floor.** A query can match no word and have no document at any floor. A
 misspelled one-word query is an example. With `fusion.belowFloor` set to `drop`, the
 default, such a query returns nothing. With `nearest`, three things occur for this query:
@@ -873,6 +922,8 @@ do these things:
 
    * Rank one field alone, such as a title, or a field of phrases that editors chose.
    * Keep only the documents that hold every word of the query.
+   * Keep only the documents with a value that holds the query's words and no other words,
+     such as a title or a chosen phrase that equals the query.
    * Rank the documents that pass its own filters. With one entry for each category, one
      request returns the best documents of each category.
 
@@ -886,6 +937,9 @@ words           for an all-words entry: one word for each position that holds a 
 holds           d holds a word when any field of the entry, in d or in any child of d, holds
                    any form of the word in the variant of that form
 holders         for an all-words entry: the documents that hold every word
+                for an exact entry: the documents d for which, in some field f of the entry
+                   and some variant v of the entry with wordCounts, one value of f.v holds
+                   every distinct query word of v and has as many distinct words as v has
 list            a lexical list of the entry's fields, tokens, and weights: the eligible
                    documents (for an all-words entry, only holders) by s(d) descending, then
                    index-wide ordinal ascending
@@ -913,6 +967,24 @@ fused(d)        += (weight × rarity) × credit(d), where credit(d) is that of t
      because the rule is about the words themselves. An all-words list scores every term:
      it never leaves a [common word](#leaving-common-words-to-their-pairs) to its pairs,
      so that each holder has a score.
+   * **Exact values.** A field can hold several values, such as the titles or chosen
+     phrases of one document. The producer separates them with
+     [empty positions](producers.md#empty-positions), and the engine never sees the other
+     words of a value. Thus the boundary and the word count of each value must come from
+     the build: the variant's `valueGap` ([Schema](schema.md#field-options)) names the
+     shortest run of empty positions that ends a value, and the builder records the first
+     position and the distinct word count of each value
+     ([value spans](formats/fast-values.md#value-spans)). A variant with `wordCounts` and
+     no `valueGap` is one value. A query word is held when the value holds any of its
+     alternatives, so the test compares tokens, not text, and works the same for a
+     language without spaces. Each query word needs a position of its own in the value, so
+     two query words that are alternatives at one position cover one word of the value. A
+     variant without `positions` cannot tell this, so there such query words count as two
+     words. Also, a value that repeats one position's alternatives gives each of those
+     query words its own position: the query `["solar","sun"]` matches the value
+     `[["solar","sun"],"panels",["solar","sun"]]`, which has two distinct words. A segment
+     built without the column holds no exact match. The list scores its holders as an
+     all-words list does, and `rarityWeighted` counts them.
    * **The gate.** A match in a short field says much when few documents have it, and
      little when thousands have it. With `maxHits`, a list that more than `maxHits`
      documents qualify for adds nothing. The gate counts eligible documents, so it can
@@ -926,9 +998,11 @@ fused(d)        += (weight × rarity) × credit(d), where credit(d) is that of t
      does not depend on the caller or on a filter. An entry can use the gate, the scale,
      or both.
    * **Reads.** An all-words entry reads the postings of each word whole, in the fields of
-     the entry, as a [word rule](query.md#word-rules) does. An entry with filters reads
-     the fast-value columns of its own filters. The lists run in the same rounds as the
-     main list.
+     the entry, as a [word rule](query.md#word-rules) does. An exact entry also reads the
+     word count or value span column of each variant that it tests, and, for a variant
+     with a `valueGap`, the positions of its words in the documents that have a value of
+     the right size. An entry with filters reads the fast-value columns of its own
+     filters. The lists run in the same rounds as the main list.
 
 ## Exact words first
 
@@ -1249,6 +1323,33 @@ also when its documents last changed. These rules apply:
 The `pow` function is not correctly rounded in every runtime. Thus the recency factor is
 not guaranteed to be bit-identical across implementations. It is deterministic in one
 implementation, and the paging guarantee needs no more than that.
+
+### Recency rules
+
+A decay by half-life is smooth, but many corpora have a few eras: documents before a
+redesign, documents of the current format, and so on. The schema's decay also gives the
+floor, the largest penalty, to every document with no date. A document without a date is
+often not old. The request's `recency`, or `queryDefaults.recency`, is a rule that
+replaces the schema's adjustment for the request:
+
+```text
+steps           (before₁, factor₁) … (beforeₙ, factorₙ), with before₁ < … < beforeₙ
+factor(d)       when d has no date: 1 for missing = neutral (no adjustment), or the smallest
+                   of factor₁ … factorₙ for missing = floor (1 when there are no steps)
+                when date(d) < beforeᵢ for some i: factorᵢ of the least such i
+                otherwise: 1 (no adjustment)
+score(d)        = fused(d) × factor(d), for each document that matches appliesTo
+```
+
+   * **The request replaces the schema.** With a rule, the schema's `adjustments.recency`
+     does not apply, so the two never multiply. A rule with no steps and `missing` set to
+     `neutral` turns recency off for the request.
+   * **The same place as the schema's adjustment.** The factor multiplies the score after
+     the phrase bonus and field matching, and only for the documents that match
+     `appliesTo`. Without `appliesTo`, it applies to every document.
+   * **Steps are dates, not ages.** A step compares the document's date with a fixed date,
+     so a rule's factor does not depend on time. Thus every page of a pinned epoch has an
+     identical ranking, as with the schema's adjustment.
 
 ## Final order, pins, and paging
 

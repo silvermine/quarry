@@ -153,6 +153,30 @@ pub fn list_distinct_words(positions: &[TokenPosition]) -> Vec<&TokenPosition> {
       .collect()
 }
 
+/// List a field's values, in order, as each value's first token position followed by its
+/// distinct word count. A run of at least `gap` empty positions ends one value and starts
+/// the next; a value with no token is no value (docs/formats/fast-values.md#value-spans).
+pub fn list_value_spans(positions: &[TokenPosition], gap: usize) -> Vec<u32> {
+   let mut starts: Vec<usize> = Vec::new();
+   let mut empty_run = 0;
+
+   for (index, position) in positions.iter().enumerate() {
+      if position.is_empty() {
+         empty_run += 1;
+         continue;
+      }
+
+      if starts.is_empty() || empty_run >= gap {
+         starts.push(index);
+      }
+      empty_run = 0;
+   }
+
+   let ends = starts.iter().skip(1).copied().chain(std::iter::once(positions.len()));
+
+   starts.iter().zip(ends).flat_map(|(&start, end)| [start as u32, list_distinct_words(&positions[start..end]).len() as u32]).collect()
+}
+
 /// List the indexes of the words that hold a token.
 pub fn list_words_holding(words: &[&TokenPosition], token: &str) -> Vec<usize> {
    (0..words.len()).filter(|&word| words[word].tokens().iter().any(|held| held == token)).collect()
@@ -359,5 +383,15 @@ mod tests {
       assert_eq!(words.len(), 3);
       assert_eq!(words[2], ["b", "d"]);
       assert_eq!(list_distinct_tokens(&positions), vec!["a", "b", "c", "d"]);
+   }
+
+   #[test]
+   fn values_split_at_runs_of_empty_positions_as_long_as_the_gap() {
+      let positions: Vec<TokenPosition> =
+         serde_json::from_value(serde_json::json!([null, "a", null, "b", "a", null, null, "c", null, null])).unwrap();
+
+      assert_eq!(list_value_spans(&positions, 2), vec![1, 2, 7, 1]);
+      assert_eq!(list_value_spans(&positions, 1), vec![1, 1, 3, 2, 7, 1]);
+      assert!(list_value_spans(&[TokenPosition::Empty], 1).is_empty());
    }
 }

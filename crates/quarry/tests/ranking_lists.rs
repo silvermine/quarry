@@ -1502,3 +1502,395 @@ async fn exact_words_first_credits_its_word_list_by_rank_under_score_share() {
 
    assert_eq!(search("scoreShare").await, search("rrf").await);
 }
+
+fn get_dated_schema(extra: Value) -> Value {
+   let mut schema = json!({
+      "fields": {
+         "title": { "kind": "text", "unit": "document", "variants": { "exact": { "weight": 1.0 } } },
+         "published": { "kind": "date", "fast": true },
+         "kind": { "kind": "keyword", "fast": true },
+      },
+   });
+
+   for (key, value) in extra.as_object().into_iter().flatten() {
+      schema[key] = value.clone();
+   }
+   schema
+}
+
+fn make_dated(id: &str, published: Option<&str>, kind: &str) -> Value {
+   let mut document = json!({ "id": id, "fields": { "title": { "exact": [ "harbor" ] }, "kind": [ kind ] } });
+
+   if let Some(published) = published {
+      document["fields"]["published"] = json!(published);
+   }
+   document
+}
+
+fn get_dated_documents() -> Vec<Value> {
+   vec![
+      make_dated("old", Some("1990-06-01"), "article"),
+      make_dated("mid", Some("2005-06-01"), "article"),
+      make_dated("new", Some("2020-06-01"), "article"),
+      make_dated("undated", None, "article"),
+   ]
+}
+
+fn get_stepped_recency(missing: &str) -> Value {
+   json!({
+      "field": "published",
+      "steps": [ { "before": "2000-01-01", "factor": 0.5 }, { "before": "2010-01-01", "factor": 0.8 } ],
+      "missing": missing,
+   })
+}
+
+#[tokio::test]
+async fn recency_steps_order_documents_by_date_and_a_missing_date_follows_the_rule() {
+   let engine = build_engine_with(get_dated_schema(json!({})), &get_dated_documents()).await;
+   let list = |recency: Value| list_ids(&engine, json!({ "tokens": { "exact": [ "harbor" ] }, "recency": recency }));
+
+   // Equal word scores rank in index order. A neutral missing date keeps the full score, and
+   // a floor takes the smallest step factor.
+   assert_eq!(list_ids(&engine, json!({ "tokens": { "exact": [ "harbor" ] } })).await, vec!["old", "mid", "new", "undated"]);
+   assert_eq!(list(get_stepped_recency("neutral")).await, vec!["new", "undated", "mid", "old"]);
+   assert_eq!(list(get_stepped_recency("floor")).await, vec!["new", "mid", "old", "undated"]);
+}
+
+#[tokio::test]
+async fn a_recency_rule_replaces_the_schema_adjustment_and_can_be_a_default() {
+   let adjustment = json!({ "recency": { "field": "published", "halfLifeDays": 3650, "floor": 0.1 } });
+   let documents = [make_dated("aged", Some("1990-06-01"), "article"), make_dated("fresh", Some("2025-06-01"), "news")];
+   let no_change = json!({ "field": "published", "missing": "neutral" });
+   let halve_articles = json!({ "field": "published", "steps": [ { "before": "2030-01-01", "factor": 0.5 } ], "appliesTo": { "field": "kind", "anyOf": [ "article" ] } });
+   let request = |recency: Option<&Value>| match recency {
+      Some(recency) => json!({ "tokens": { "exact": [ "harbor" ] }, "recency": recency }),
+      None => json!({ "tokens": { "exact": [ "harbor" ] } }),
+   };
+
+   // The schema's decay puts the fresh document first; a rule that changes nothing leaves
+   // index order, so it replaced the decay.
+   let engine = build_engine_with(get_dated_schema(json!({ "adjustments": adjustment })), &documents).await;
+
+   assert_eq!(list_ids(&engine, request(None)).await, vec!["fresh", "aged"]);
+   assert_eq!(list_ids(&engine, request(Some(&no_change))).await, vec!["aged", "fresh"]);
+
+   // A default rule replaces the decay too, and a request's rule replaces the default.
+   let defaults = json!({ "adjustments": adjustment, "queryDefaults": { "recency": no_change } });
+   let engine = build_engine_with(get_dated_schema(defaults), &documents).await;
+
+   assert_eq!(list_ids(&engine, request(None)).await, vec!["aged", "fresh"]);
+   assert_eq!(list_ids(&engine, request(Some(&halve_articles))).await, vec!["fresh", "aged"]);
+}
+
+#[tokio::test]
+async fn a_recency_rule_needs_a_date_field_and_ordered_steps() {
+   let engine = build_engine_with(get_dated_schema(json!({})), &get_dated_documents()).await;
+   let rules = [
+      json!({ "field": "kind" }),
+      json!({ "field": "published", "steps": [ { "before": "2010-01-01", "factor": 0.8 }, { "before": "2000-01-01", "factor": 0.5 } ] }),
+      json!({ "field": "published", "steps": [ { "before": "not a date", "factor": 0.8 } ] }),
+      json!({ "field": "published", "steps": [ { "before": "2010-01-01", "factor": -1 } ] }),
+      json!({ "field": "published", "appliesTo": { "field": "kind", "anyOf": [] } }),
+   ];
+
+   for rule in rules {
+      let request = json!({ "index": "test", "tokens": { "exact": [ "harbor" ] }, "recency": rule });
+      let parsed: SearchRequest = serde_json::from_value(request).unwrap();
+
+      assert!(engine.search(parsed).await.is_err(), "{rule}");
+   }
+
+   let schema = get_dated_schema(json!({ "queryDefaults": { "recency": { "field": "kind" } } }));
+
+   assert!(parse_index_schema(schema).is_err());
+}
+
+fn get_valued_schema() -> Value {
+   json!({
+      "fields": {
+         "phrases": {
+            "kind": "text",
+            "unit": "document",
+            "variants": { "exact": { "weight": 1.0, "positions": true, "wordCounts": true, "valueGap": 2 } },
+         },
+         "title": { "kind": "text", "unit": "document", "variants": { "exact": { "weight": 1.0, "wordCounts": true } } },
+      },
+   })
+}
+
+fn make_valued(id: &str, phrases: Value, title: &[&str]) -> Value {
+   json!({ "id": id, "fields": { "phrases": { "exact": phrases }, "title": { "exact": title } } })
+}
+
+/// List the documents an extra word list holds, sorted by ID.
+async fn list_word_list_ids(engine: &Engine, mut request: Value) -> Vec<String> {
+   request["index"] = json!("test");
+
+   let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+   let mut ids: Vec<String> = response
+      .hits
+      .iter()
+      .filter(|hit| hit.word_lists.as_ref().is_some_and(|lists| lists[0].is_some()))
+      .map(|hit| hit.id.clone())
+      .collect();
+
+   ids.sort();
+   ids
+}
+
+#[tokio::test]
+async fn an_exact_word_list_keeps_documents_with_a_value_of_only_the_query_words() {
+   let engine = build_engine_with(
+      get_valued_schema(),
+      &[
+         make_valued("only", json!(["solar", "panels"]), &["other"]),
+         make_valued("longer", json!(["solar", "panels", "roof"]), &["other"]),
+         make_valued("split", json!(["solar", null, null, "panels"]), &["other"]),
+         make_valued("second", json!(["green", "roof", null, null, "panels", "solar"]), &["other"]),
+         make_valued("inner-gap", json!(["solar", null, "panels"]), &["other"]),
+         make_valued("forms", json!([["solar", "sun"], "panels"]), &["other"]),
+      ],
+   )
+   .await;
+   let request = |tokens: Value| json!({ "tokens": { "exact": tokens }, "wordLists": [ { "fields": [ "phrases" ], "weight": 1.0, "words": "exact" } ] });
+
+   // A gap shorter than valueGap stays inside one value; words of two values never match
+   // together; a value matches in any order and through any form of a word.
+   assert_eq!(list_word_list_ids(&engine, request(json!(["solar", "panels"]))).await, vec!["forms", "inner-gap", "only", "second"]);
+   assert_eq!(list_word_list_ids(&engine, request(json!(["sun", "panels"]))).await, vec!["forms"]);
+   assert_eq!(list_word_list_ids(&engine, request(json!(["panels"]))).await, vec!["split"]);
+}
+
+#[tokio::test]
+async fn an_exact_word_list_treats_a_field_without_a_value_gap_as_one_value() {
+   let engine = build_engine_with(
+      get_valued_schema(),
+      &[
+         make_valued("whole", json!(["x"]), &["solar", "panels"]),
+         make_valued("more", json!(["x"]), &["solar", "panels", "roof"]),
+         make_valued("repeat", json!(["x"]), &["panels", "solar", "panels"]),
+      ],
+   )
+   .await;
+   let request = json!({
+      "tokens": { "exact": [ "solar", "panels" ] },
+      "wordLists": [ { "fields": [ "title" ], "weight": 1.0, "words": "exact", "rarityWeighted": true } ],
+   });
+
+   assert_eq!(list_word_list_ids(&engine, request).await, vec!["repeat", "whole"]);
+}
+
+#[tokio::test]
+async fn alternatives_at_one_position_cover_one_word_of_a_value() {
+   let mut schema = get_valued_schema();
+
+   schema["fields"]["label"] =
+      json!({ "kind": "text", "unit": "document", "variants": { "exact": { "weight": 1.0, "positions": true, "wordCounts": true } } });
+
+   let forms = json!([["solar", "sun"], "panels"]);
+   let mut document = make_valued("forms", forms.clone(), &["x"]);
+
+   document["fields"]["title"]["exact"] = forms.clone();
+   document["fields"]["label"] = json!({ "exact": forms });
+
+   let engine = build_engine_with(schema, &[document]).await;
+   let request = |field: &str, tokens: Value| json!({ "tokens": { "exact": tokens }, "wordLists": [ { "fields": [ field ], "weight": 1.0, "words": "exact" } ] });
+
+   // "solar" and "sun" are one word of the value, so "panels" is left over. A field with
+   // positions can tell, with or without a value gap; one without positions cannot.
+   assert!(list_word_list_ids(&engine, request("phrases", json!(["solar", "sun"]))).await.is_empty());
+   assert!(list_word_list_ids(&engine, request("label", json!(["solar", "sun"]))).await.is_empty());
+   assert_eq!(list_word_list_ids(&engine, request("label", json!(["sun", "panels"]))).await, vec!["forms"]);
+   assert_eq!(list_word_list_ids(&engine, request("title", json!(["solar", "sun"]))).await, vec!["forms"]);
+}
+
+#[tokio::test]
+async fn exact_words_need_word_counts_and_a_value_gap_needs_positions() {
+   let engine = build_engine(&[make_document("a", "harbor", &[], &[0], &[0])]).await;
+   let schema = get_schema();
+   let mut uncounted = schema.clone();
+
+   uncounted["fields"]["title"]["variants"]["exact"]["wordCounts"] = json!(false);
+
+   let engine_uncounted = build_engine_with(uncounted, &[make_document("a", "harbor", &[], &[0], &[0])]).await;
+   let request = json!({
+      "index": "test",
+      "tokens": { "exact": [ "harbor" ] },
+      "wordLists": [ { "fields": [ "title" ], "weight": 1.0, "words": "exact" } ],
+   });
+
+   assert!(engine.search(serde_json::from_value(request.clone()).unwrap()).await.is_ok());
+   assert!(engine_uncounted.search(serde_json::from_value(request).unwrap()).await.is_err());
+
+   let mut no_positions = get_valued_schema();
+
+   no_positions["fields"]["phrases"]["variants"]["exact"]["positions"] = json!(false);
+
+   let mut no_counts = get_valued_schema();
+
+   no_counts["fields"]["phrases"]["variants"]["exact"]["wordCounts"] = json!(false);
+
+   assert!(parse_index_schema(no_positions).is_err());
+   assert!(parse_index_schema(no_counts).is_err());
+}
+
+fn get_fallback_schema(row_counts: bool) -> Value {
+   json!({
+      "fields": {
+         "titleVector": { "kind": "vector", "unit": "document", "dims": DIMS },
+         "chunkVector": { "kind": "vector", "unit": "child", "dims": DIMS, "rowCounts": row_counts },
+      },
+   })
+}
+
+fn get_fallback_documents() -> Vec<Value> {
+   vec![
+      json!({ "id": "bodied", "vectors": { "titleVector": encode(&get_axis_vector(&[1])) }, "children": [ make_chunk("p0", &[0, 1]) ] }),
+      json!({ "id": "title-only", "vectors": { "titleVector": encode(&get_axis_vector(&[0])) } }),
+      json!({ "id": "far-body", "vectors": { "titleVector": encode(&get_axis_vector(&[0])) }, "children": [ make_chunk("p0", &[5]) ] }),
+   ]
+}
+
+fn get_fallback_vectors(missing: Option<Value>) -> Value {
+   let mut chunks = make_similarity("chunkVector", &[0], 1.0, 0.5);
+
+   if let Some(missing) = missing {
+      chunks["missing"] = missing;
+   }
+   json!([chunks, make_similarity("titleVector", &[0], 0.1, 0.5)])
+}
+
+#[tokio::test]
+async fn a_document_with_no_row_can_be_scored_by_a_fallback_field() {
+   let engine = build_engine_with(get_fallback_schema(true), &get_fallback_documents()).await;
+   let fallback = json!({ "fallbackField": "titleVector" });
+
+   // Without a fallback, a document with no chunk earns only its small title bonus. With
+   // one, its title stands in for its chunks; a document whose chunks are far keeps 0.
+   assert_eq!(list_ids(&engine, json!({ "vectors": get_fallback_vectors(None) })).await, vec!["bodied", "far-body", "title-only"]);
+   assert_eq!(
+      list_ids(&engine, json!({ "vectors": get_fallback_vectors(Some(json!("zero"))) })).await,
+      vec!["bodied", "far-body", "title-only"]
+   );
+   assert_eq!(
+      list_ids(&engine, json!({ "vectors": get_fallback_vectors(Some(fallback)) })).await,
+      vec!["title-only", "bodied", "far-body"]
+   );
+}
+
+#[tokio::test]
+async fn a_fallback_needs_row_counts_and_another_vector_of_the_request() {
+   let counted = build_engine_with(get_fallback_schema(true), &get_fallback_documents()).await;
+   let uncounted = build_engine_with(get_fallback_schema(false), &get_fallback_documents()).await;
+   async fn search(engine: &Engine, vectors: Value) -> quarry::errors::Result<quarry::query::search::SearchResponse> {
+      let request = json!({ "index": "test", "vectors": vectors });
+
+      engine.search(serde_json::from_value(request).unwrap()).await
+   }
+   let only_chunks = json!([ { "field": "chunkVector", "f32": encode(&get_axis_vector(&[0])), "weight": 1.0, "floor": 0.5, "missing": { "fallbackField": "titleVector" } } ]);
+   let itself = get_fallback_vectors(Some(json!({ "fallbackField": "chunkVector" })));
+
+   assert!(search(&uncounted, get_fallback_vectors(Some(json!({ "fallbackField": "titleVector" })))).await.is_err());
+   assert!(search(&counted, only_chunks).await.is_err());
+   assert!(search(&counted, itself).await.is_err());
+
+   let mut schema = get_fallback_schema(true);
+
+   schema["fields"]["chunkVector"]["similarity"] = json!({ "weight": 1.0, "floor": 0.5, "missing": { "fallbackField": "titleVector" } });
+
+   let engine = build_engine_with(schema, &get_fallback_documents()).await;
+   let vectors =
+      json!([ { "field": "chunkVector", "f32": encode(&get_axis_vector(&[0])) }, make_similarity("titleVector", &[0], 0.1, 0.5) ]);
+
+   assert_eq!(list_ids(&engine, json!({ "vectors": vectors })).await, vec!["title-only", "bodied", "far-body"]);
+
+   // A default fallback whose field the request does not search gives no fallback, and no
+   // error: a document with no chunk earns nothing from the chunks.
+   let only_chunks = json!([ { "field": "chunkVector", "f32": encode(&get_axis_vector(&[0])) } ]);
+
+   assert_eq!(list_ids(&engine, json!({ "vectors": only_chunks })).await, vec!["bodied"]);
+}
+
+#[tokio::test]
+async fn or_missing_lets_a_document_with_no_value_pass_a_filter() {
+   let keyed = build_engine(&[
+      make_document("plain", "harbor", &[], &[0], &[0]),
+      make_document("allowed", "harbor", &["a"], &[0], &[0]),
+      make_document("other", "harbor", &["z"], &[0], &[0]),
+   ])
+   .await;
+   let dated = build_engine_with(get_dated_schema(json!({})), &get_dated_documents()).await;
+   async fn list(engine: &Engine, filter: Value) -> Vec<String> {
+      list_sorted(engine, json!({ "tokens": { "exact": [ "harbor" ] }, "filters": [ filter ] })).await
+   }
+
+   assert_eq!(list(&keyed, json!({ "field": "tag", "anyOf": [ "a" ] })).await, vec!["allowed"]);
+   assert_eq!(list(&keyed, json!({ "field": "tag", "anyOf": [ "a" ], "orMissing": true })).await, vec!["allowed", "plain"]);
+   assert_eq!(list(&keyed, json!({ "field": "tag", "startsWith": [ "z" ], "orMissing": true })).await, vec!["other", "plain"]);
+   assert_eq!(list(&dated, json!({ "field": "published", "gte": "2000-01-01" })).await, vec!["mid", "new"]);
+   assert_eq!(list(&dated, json!({ "field": "published", "gte": "2000-01-01", "orMissing": true })).await, vec!["mid", "new", "undated"]);
+
+   // A document with a value outside the set still fails.
+   assert_eq!(list(&dated, json!({ "field": "kind", "anyOf": [ "note" ], "orMissing": true })).await.len(), 0);
+
+   let none_of = json!({ "index": "test", "tokens": { "exact": [ "harbor" ] }, "filters": [ { "field": "tag", "noneOf": [ "z" ], "orMissing": true } ] });
+
+   assert!(keyed.search(serde_json::from_value(none_of).unwrap()).await.is_err());
+}
+
+#[tokio::test]
+async fn a_vector_filter_withholds_only_that_vector_s_bonus() {
+   let engine = build_engine(&[
+      make_document("plain", "harbor", &[], &[0], &[0]),
+      make_document("allowed", "harbor", &["a"], &[0], &[0]),
+      make_document("withheld", "harbor", &["z"], &[0], &[0]),
+      make_document("vector-only", "beacon", &["z"], &[0], &[0]),
+   ])
+   .await;
+   let search = |filters: Option<Value>| {
+      let mut vector = make_similarity("titleVector", &[0], 1.0, 0.5);
+
+      if let Some(filters) = filters {
+         vector["filters"] = filters;
+      }
+      list_fused_scores(&engine, json!({ "tokens": { "exact": [ "harbor" ] }, "vectors": [ vector ] }))
+   };
+   let all = search(None).await;
+   let filtered = search(Some(json!([ { "field": "tag", "anyOf": [ "a", "b", "c" ], "orMissing": true } ]))).await;
+
+   // A document that fails keeps its word credit and loses only the bonus of 1, and one
+   // that only the vector found is no longer a candidate.
+   assert_eq!(all.len(), 4);
+   assert_eq!(filtered.len(), 3);
+   assert!((filtered["plain"] - all["plain"]).abs() < 1e-9);
+   assert!((filtered["allowed"] - all["allowed"]).abs() < 1e-9);
+   assert!((all["withheld"] - filtered["withheld"] - 1.0).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn a_vector_filter_applies_to_its_fallback_and_is_validated() {
+   let mut schema = get_fallback_schema(true);
+   let mut documents = get_fallback_documents();
+
+   schema["fields"]["tag"] = json!({ "kind": "keyword", "fast": true });
+   schema["fields"]["title"] = json!({ "kind": "text", "variants": { "exact": { "weight": 1.0 } } });
+   documents[1]["fields"] = json!({ "tag": [ "z" ] });
+
+   let engine = build_engine_with(schema, &documents).await;
+   let vectors = |filter: Value| {
+      let mut vectors = get_fallback_vectors(Some(json!({ "fallbackField": "titleVector" })));
+
+      vectors[0]["filters"] = json!([filter]);
+      json!({ "vectors": vectors })
+   };
+
+   // The document with no chunk fails the chunk vector's filter, so its title no longer
+   // stands in for its chunks.
+   assert_eq!(list_ids(&engine, vectors(json!({ "field": "tag", "noneOf": [ "y" ] }))).await, vec!["title-only", "bodied", "far-body"]);
+   assert_eq!(list_ids(&engine, vectors(json!({ "field": "tag", "noneOf": [ "z" ] }))).await, vec!["bodied", "far-body", "title-only"]);
+
+   let mut request = vectors(json!({ "field": "title", "anyOf": [ "x" ] }));
+
+   request["index"] = json!("test");
+   assert!(engine.search(serde_json::from_value(request).unwrap()).await.is_err());
+}

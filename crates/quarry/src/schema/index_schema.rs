@@ -30,6 +30,9 @@ pub const MAX_RESULTS: usize = 1000;
 /// it.
 pub const MAX_EMPTY_BETWEEN: u32 = 8;
 
+/// The longest run of empty positions a schema can name as the end of a value.
+pub const MAX_VALUE_GAP: u32 = 1_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum Unit {
@@ -53,6 +56,11 @@ pub struct Variant {
    /// document-unit field can have it.
    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
    pub word_counts: bool,
+
+   /// With word counts: a run of at least this many empty positions ends one value of the
+   /// field and starts the next, and each value keeps its own word count.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub value_gap: Option<u32>,
 
    /// Makes this a pair variant derived by the builder from the named source variant.
    #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,17 +149,71 @@ struct VectorFieldInput {
    partitioning: Partitioning,
    #[serde(default)]
    similarity: Option<VectorSimilarity>,
+   #[serde(default)]
+   row_counts: bool,
 }
 
 /// How a request's `vectors` score this field unless the request says otherwise. The
 /// right numbers depend on the embedding model, which the schema knows.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VectorSimilarity {
    pub weight: f64,
    pub floor: f64,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub unknown_word_weight: Option<f64>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub missing: Option<MissingVector>,
+}
+
+/// What a similarity vector gives a document that has no row in its field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MissingVector {
+   /// `"zero"`: no bonus, as for a document far from the query.
+   Zero(ZeroBonus),
+
+   /// The similarity of the document in another vector field of the request.
+   Fallback(FallbackVector),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ZeroBonus {
+   Zero,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FallbackVector {
+   pub fallback_field: String,
+}
+
+impl MissingVector {
+   /// The field whose similarity stands in, when there is one.
+   pub fn get_fallback_field(&self) -> Option<&str> {
+      match self {
+         MissingVector::Zero(_) => None,
+         MissingVector::Fallback(fallback) => Some(&fallback.fallback_field),
+      }
+   }
+}
+
+/// Check what a vector field's similarity gives a document with no row against the schema:
+/// a fallback names another vector field, and the field itself keeps row counts.
+pub fn check_missing_vector(schema: &IndexSchema, field: &str, missing: &MissingVector) -> std::result::Result<(), String> {
+   let Some(fallback) = missing.get_fallback_field() else {
+      return Ok(());
+   };
+
+   let has_row_counts = schema.fields.get(field).and_then(FieldDefinition::as_vector).is_some_and(|vector| vector.row_counts);
+   let is_vector = schema.fields.get(fallback).and_then(FieldDefinition::as_vector).is_some();
+
+   if !has_row_counts || !is_vector || fallback == field {
+      return Err(format!("a fallbackField for {field} needs rowCounts on {field} and names another vector field"));
+   }
+
+   Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -164,6 +226,9 @@ pub struct VectorField {
    pub rescore_dims: u32,
    pub partitioning: Partitioning,
    pub similarity: Option<VectorSimilarity>,
+
+   /// Keeps each document's count of rows, which tells a document with no row apart.
+   pub row_counts: bool,
 
    /// Whether the input named `rescoreDims`. A defaulted one is added after the other
    /// keys, so it serializes last, as manifests store it.
@@ -178,6 +243,7 @@ impl From<VectorFieldInput> for VectorField {
          rescore_dims: input.rescore_dims.unwrap_or(0),
          partitioning: input.partitioning,
          similarity: input.similarity,
+         row_counts: input.row_counts,
          is_rescore_dims_given: input.rescore_dims.is_some(),
       }
    }
@@ -202,6 +268,11 @@ impl Serialize for VectorField {
 
       if let Some(similarity) = &self.similarity {
          state.serialize_field("similarity", similarity)?;
+      }
+
+      // Left out when false, so a schema without it keeps its hash.
+      if self.row_counts {
+         state.serialize_field("rowCounts", &true)?;
       }
 
       state.end()
@@ -522,6 +593,8 @@ pub struct QueryDefaults {
    pub field_match: Vec<FieldMatch>,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub minimum_should_match: Option<MinimumShouldMatch>,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub recency: Option<RecencyRule>,
 }
 
 impl Default for QueryDefaults {
@@ -557,6 +630,7 @@ impl Default for QueryDefaults {
          unknown_word: None,
          field_match: Vec::new(),
          minimum_should_match: None,
+         recency: None,
       }
    }
 }
@@ -616,7 +690,7 @@ pub struct TieBreak {
    pub order: SortOrder,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppliesTo {
    pub field: String,
@@ -631,6 +705,96 @@ pub struct Recency {
    pub floor: f64,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub applies_to: Option<AppliesTo>,
+}
+
+/// What a recency rule does to a document with no date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MissingDate {
+   /// The smallest factor of the rule's steps, as the schema's adjustment gives its floor.
+   #[default]
+   Floor,
+
+   /// No adjustment.
+   Neutral,
+}
+
+/// One step of a recency rule: the factor of a document dated before `before`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecencyStep {
+   pub before: String,
+   pub factor: f64,
+}
+
+/// A request's recency rule (docs/ranking.md#recency-rules): factors by date steps, and
+/// what a document with no date gets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecencyRule {
+   pub field: String,
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   pub steps: Vec<RecencyStep>,
+   #[serde(default)]
+   pub missing: MissingDate,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub applies_to: Option<AppliesTo>,
+}
+
+/// The most steps one recency rule may have.
+pub const MAX_RECENCY_STEPS: usize = 100;
+
+/// Parse a date as `Date.parse` does for the forms requests use: a `YYYY-MM-DD` date (as
+/// UTC midnight) or an ISO 8601 date-time with a zone.
+pub fn parse_date_millis(value: &str) -> Option<f64> {
+   use time::format_description::well_known::Rfc3339;
+
+   let text = if value.len() == 10 { format!("{value}T00:00:00Z") } else { value.to_string() };
+   let parsed = time::OffsetDateTime::parse(&text, &Rfc3339).ok()?;
+
+   Some((parsed.unix_timestamp_nanos() / 1_000_000) as f64)
+}
+
+/// Check what any recency adjustment reads: a fast date field, and a fast keyword
+/// `appliesTo` field with at least one value.
+fn check_recency_target(schema: &IndexSchema, field: &str, applies_to: Option<&AppliesTo>, problems: &mut Vec<String>) {
+   require_fast_field(schema, field, &["date"], "recency", problems);
+
+   let Some(applies_to) = applies_to else {
+      return;
+   };
+
+   require_fast_field(schema, &applies_to.field, &["keyword"], "recency appliesTo", problems);
+   check_range(problems, "recency.appliesTo.anyOf", !applies_to.any_of.is_empty(), "must not be empty");
+}
+
+/// Check a recency rule against the schema: a fast date field, a fast keyword `appliesTo`
+/// field, and steps in ascending date order with finite factors of at least 0.
+pub fn check_recency_rule(schema: &IndexSchema, rule: &RecencyRule) -> std::result::Result<(), String> {
+   let mut problems = Vec::new();
+
+   check_recency_target(schema, &rule.field, rule.applies_to.as_ref(), &mut problems);
+
+   if let Some(problem) = problems.into_iter().next() {
+      return Err(problem);
+   }
+
+   if rule.steps.len() > MAX_RECENCY_STEPS {
+      return Err(format!("recency takes at most {MAX_RECENCY_STEPS} steps"));
+   }
+
+   let dates = rule.steps.iter().map(|step| parse_date_millis(&step.before)).collect::<Option<Vec<f64>>>();
+   let is_ascending = dates.as_ref().is_some_and(|dates| dates.windows(2).all(|pair| pair[0] < pair[1]));
+
+   if !is_ascending {
+      return Err("recency.steps need ISO 8601 before dates in ascending order".to_string());
+   }
+
+   if rule.steps.iter().any(|step| !step.factor.is_finite() || step.factor < 0.0) {
+      return Err("recency.steps need finite factors of at least 0".to_string());
+   }
+
+   Ok(())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -840,10 +1004,6 @@ fn check_structure(schema: &IndexSchema, problems: &mut Vec<String>) {
    if let Some(recency) = &schema.adjustments.recency {
       check_range(problems, "adjustments.recency.halfLifeDays", recency.half_life_days > 0.0, "must be greater than 0");
       check_range(problems, "adjustments.recency.floor", (0.0..=1.0).contains(&recency.floor), "must be from 0 to 1");
-
-      if let Some(applies_to) = &recency.applies_to {
-         check_range(problems, "adjustments.recency.appliesTo.anyOf", !applies_to.any_of.is_empty(), "must not be empty");
-      }
    }
 
    let defaults = &schema.query_defaults;
@@ -1035,14 +1195,30 @@ fn check_ranking_defaults(schema: &IndexSchema, problems: &mut Vec<String>) {
       note(check_minimum_should_match(schema, minimum));
    }
 
+   if let Some(rule) = &defaults.recency {
+      note(check_recency_rule(schema, rule));
+   }
+
    for (name, field) in &schema.fields {
       if field.as_text().is_some_and(|text| text.unit == Unit::Child && text.variants.values().any(|variant| variant.word_counts)) {
          problems.push(format!("child-unit field {name} cannot keep wordCounts"));
       }
 
-      let Some(similarity) = field.as_vector().and_then(|vector| vector.similarity) else {
+      for (variant, config) in field.as_text().iter().flat_map(|text| text.variants.iter()) {
+         let is_valid_gap = config.value_gap.is_none_or(|gap| config.word_counts && config.positions && (1..=MAX_VALUE_GAP).contains(&gap));
+
+         if !is_valid_gap {
+            problems.push(format!("valueGap on {name}.{variant} needs wordCounts, positions, and a value from 1 to {MAX_VALUE_GAP}"));
+         }
+      }
+
+      let Some(similarity) = field.as_vector().and_then(|vector| vector.similarity.as_ref()) else {
          continue;
       };
+
+      if let Some(Err(problem)) = similarity.missing.as_ref().map(|missing| check_missing_vector(schema, name, missing)) {
+         problems.push(format!("vector field {name}: {problem}"));
+      }
 
       if similarity.weight < 0.0
          || similarity.unknown_word_weight.is_some_and(|weight| weight < 0.0)
@@ -1180,11 +1356,7 @@ pub fn parse_index_schema<V: Borrow<Value>>(input: V) -> Result<IndexSchema> {
    }
 
    if let Some(recency) = &schema.adjustments.recency {
-      require_fast_field(&schema, &recency.field, &["date"], "recency", &mut problems);
-
-      if let Some(applies_to) = &recency.applies_to {
-         require_fast_field(&schema, &applies_to.field, &["keyword"], "recency appliesTo", &mut problems);
-      }
+      check_recency_target(&schema, &recency.field, recency.applies_to.as_ref(), &mut problems);
    }
 
    if !problems.is_empty() {

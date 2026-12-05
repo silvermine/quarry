@@ -15,11 +15,12 @@ use crate::formats::token_position::{has_no_tokens, TokenPosition};
 use crate::producer::format::decode_lenient_base64;
 use crate::query::sort::SortScalar;
 use crate::schema::index_schema::{
-   check_field_match, check_minimum_should_match, check_unknown_word, has_text_variant, list_exact_variants, FieldDefinition, IndexSchema,
-   MAX_DEPTH, MAX_EMPTY_BETWEEN, MAX_RESULTS,
+   check_field_match, check_minimum_should_match, check_missing_vector, check_recency_rule, check_unknown_word, has_text_variant,
+   list_exact_variants, parse_date_millis, FieldDefinition, IndexSchema, Recency, MAX_DEPTH, MAX_EMPTY_BETWEEN, MAX_RESULTS,
 };
 pub use crate::schema::index_schema::{
-   BelowFloor, CommonWords, FieldMatch, FusionMethod, MatchMode, MinimumShouldMatch, PhraseMode, SortOrder, UnknownWord,
+   AppliesTo, BelowFloor, CommonWords, FieldMatch, FusionMethod, MatchMode, MinimumShouldMatch, MissingDate, MissingVector, PhraseMode,
+   RecencyRule, SortOrder, UnknownWord,
 };
 
 const DEFAULT_MIN_DEPTH: usize = 100;
@@ -50,6 +51,8 @@ pub struct FilterInput {
    pub lt: Option<FilterBound>,
    #[serde(default)]
    pub lte: Option<FilterBound>,
+   #[serde(default)]
+   pub or_missing: Option<bool>,
 }
 
 /// A facet as a request names it: a fast field, and for a keyword how many values to
@@ -229,6 +232,10 @@ pub struct SimilarityVectorInput {
    pub floor: Option<f64>,
    #[serde(default)]
    pub unknown_word_weight: Option<f64>,
+   #[serde(default)]
+   pub missing: Option<MissingVector>,
+   #[serde(default)]
+   pub filters: Option<Vec<FilterInput>>,
 }
 
 /// Which of the query's words a document must hold to be in a word list.
@@ -241,6 +248,16 @@ pub enum WordListWords {
 
    /// Every word, each in any of its forms.
    All,
+
+   /// Every word and no other word, in one value of a field whose variant keeps word counts.
+   Exact,
+}
+
+impl WordListWords {
+   /// Whether a document must hold every word of the query.
+   pub fn is_all(self) -> bool {
+      self != WordListWords::Any
+   }
 }
 
 /// One more word list for the request to fuse (docs/ranking.md#extra-word-lists).
@@ -334,6 +351,8 @@ pub struct SearchRequest {
    #[serde(default)]
    pub word_lists: Option<Vec<WordListInput>>,
    #[serde(default)]
+   pub recency: Option<RecencyRule>,
+   #[serde(default)]
    pub pins: Option<Vec<Pin>>,
    #[serde(default)]
    pub k: Option<f64>,
@@ -351,12 +370,13 @@ pub struct SearchRequest {
    pub as_typed: bool,
 }
 
+/// A request's filter. With `or_missing`, a document with no value in the field passes too.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Filter {
-   AnyOf { field: String, values: Vec<String> },
+   AnyOf { field: String, values: Vec<String>, or_missing: bool },
    NoneOf { field: String, values: Vec<String> },
-   StartsWith { field: String, prefixes: Vec<String> },
-   Range { field: String, bounds: Bounds },
+   StartsWith { field: String, prefixes: Vec<String>, or_missing: bool },
+   Range { field: String, bounds: Bounds, or_missing: bool },
 }
 
 impl Filter {
@@ -365,6 +385,14 @@ impl Filter {
          Filter::AnyOf { field, .. } | Filter::NoneOf { field, .. } | Filter::StartsWith { field, .. } | Filter::Range { field, .. } => {
             field
          }
+      }
+   }
+
+   /// Whether a document with no value in the filter's field passes it.
+   pub fn passes_missing(&self) -> bool {
+      match self {
+         Filter::AnyOf { or_missing, .. } | Filter::StartsWith { or_missing, .. } | Filter::Range { or_missing, .. } => *or_missing,
+         Filter::NoneOf { .. } => true,
       }
    }
 }
@@ -445,6 +473,13 @@ pub struct SimilarityVector {
 
    /// The weight when the query holds an unknown word; `weight` when omitted.
    pub unknown_word_weight: f64,
+
+   /// The index, in the request's `vectors`, of the vector whose similarity scores a
+   /// document with no row in this field.
+   pub fallback_index: Option<usize>,
+
+   /// The filters a document must pass to earn this vector's bonus.
+   pub filters: Vec<Filter>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -569,6 +604,53 @@ impl WordList {
    }
 }
 
+/// How a recency adjustment turns a document's date into a factor (docs/ranking.md#recency).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecencyCurve {
+   /// The schema's adjustment: max(floor, 0.5 ^ (age / halfLifeDays)), and the floor for a
+   /// document with no date.
+   Decay { half_life_days: f64, floor: f64 },
+
+   /// A recency rule: each step's date in milliseconds and factor, in ascending date order,
+   /// and the factor of a document with no date, or `None` to leave it as it is.
+   Steps { steps: Vec<(f64, f64)>, missing_factor: Option<f64> },
+}
+
+/// The recency adjustment in force for a request: the request's rule, else the schema's
+/// default rule, else the schema's adjustment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecencyOptions {
+   pub field: String,
+   pub applies_to: Option<AppliesTo>,
+   pub curve: RecencyCurve,
+}
+
+impl RecencyOptions {
+   /// Resolve a rule that `check_recency_rule` accepted.
+   fn from_rule(rule: &RecencyRule) -> RecencyOptions {
+      let steps: Vec<(f64, f64)> =
+         rule.steps.iter().filter_map(|step| parse_date_millis(&step.before).map(|before| (before, step.factor))).collect();
+      let missing_factor = match rule.missing {
+         MissingDate::Neutral => None,
+         MissingDate::Floor => Some(steps.iter().map(|&(_, factor)| factor).reduce(f64::min).unwrap_or(1.0)),
+      };
+
+      RecencyOptions {
+         field: rule.field.clone(),
+         applies_to: rule.applies_to.clone(),
+         curve: RecencyCurve::Steps { steps, missing_factor },
+      }
+   }
+
+   fn from_adjustment(recency: &Recency) -> RecencyOptions {
+      RecencyOptions {
+         field: recency.field.clone(),
+         applies_to: recency.applies_to.clone(),
+         curve: RecencyCurve::Decay { half_life_days: recency.half_life_days, floor: recency.floor },
+      }
+   }
+}
+
 /// A validated request with every default filled in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NormalizedRequest {
@@ -615,6 +697,10 @@ pub struct NormalizedRequest {
 
    /// The extra word lists, which fuse with the main one.
    pub word_lists: Vec<WordList>,
+
+   /// The recency adjustment in force: the request's rule, the default rule, or the
+   /// schema's adjustment.
+   pub recency: Option<RecencyOptions>,
    pub pins: Vec<Pin>,
    pub prefix: PrefixOptions,
 
@@ -764,6 +850,10 @@ fn assert_request_sizes(request: &SearchRequest) -> Result<()> {
       assert_filter_sizes("the filters of a word list", list.filters.as_deref().unwrap_or(&[]))?;
    }
 
+   for vector in request.vectors.iter().flatten() {
+      assert_filter_sizes("the filters of a vector", vector.filters.as_deref().unwrap_or(&[]))?;
+   }
+
    let keyword_match = request.keyword_match.as_deref().unwrap_or(&[]);
 
    assert_count("keywordMatch", keyword_match.len(), MAX_KEYWORD_MATCHES)?;
@@ -874,17 +964,6 @@ fn decode_vector(base64: &str, dims: u32) -> Result<Vec<f32>> {
    Ok(values)
 }
 
-/// Parse a date bound as `Date.parse` does for the forms filters use: a `YYYY-MM-DD`
-/// date (as UTC midnight) or an ISO 8601 date-time with a zone.
-fn parse_date_millis(value: &str) -> Option<f64> {
-   use time::format_description::well_known::Rfc3339;
-
-   let text = if value.len() == 10 { format!("{value}T00:00:00Z") } else { value.to_string() };
-   let parsed = time::OffsetDateTime::parse(&text, &Rfc3339).ok()?;
-
-   Some((parsed.unix_timestamp_nanos() / 1_000_000) as f64)
-}
-
 fn to_bound(value: &Option<FilterBound>, is_date: bool) -> Result<Option<f64>> {
    let Some(value) = value else {
       return Ok(None);
@@ -907,12 +986,17 @@ fn normalize_filter(filter: &FilterInput, schema: &IndexSchema) -> Result<Filter
       return Err(invalid(format!("filter field must be a fast keyword, date, or number field: {}", filter.field)));
    }
 
+   let or_missing = filter.or_missing.unwrap_or(false);
+
    if is_entry_field || matches!(field, Some(FieldDefinition::Keyword(_))) {
       return match (&filter.any_of, &filter.none_of, &filter.starts_with) {
-         (Some(values), None, None) => Ok(Filter::AnyOf { field: filter.field.clone(), values: values.clone() }),
+         (Some(values), None, None) => Ok(Filter::AnyOf { field: filter.field.clone(), values: values.clone(), or_missing }),
+         (None, Some(_), None) if or_missing => {
+            Err(invalid(format!("a noneOf filter already passes a document with no value, so it takes no orMissing: {}", filter.field)))
+         }
          (None, Some(values), None) => Ok(Filter::NoneOf { field: filter.field.clone(), values: values.clone() }),
          (None, None, Some(prefixes)) if prefixes.iter().all(|prefix| !prefix.is_empty()) => {
-            Ok(Filter::StartsWith { field: filter.field.clone(), prefixes: prefixes.clone() })
+            Ok(Filter::StartsWith { field: filter.field.clone(), prefixes: prefixes.clone(), or_missing })
          }
          (None, None, Some(_)) => Err(invalid(format!("a startsWith filter takes no empty string: {}", filter.field))),
          _ => Err(invalid(format!("keyword filters take one of anyOf, noneOf, and startsWith: {}", filter.field))),
@@ -921,7 +1005,15 @@ fn normalize_filter(filter: &FilterInput, schema: &IndexSchema) -> Result<Filter
 
    let is_date = matches!(field, Some(FieldDefinition::Date(_)));
 
-   Ok(Filter::Range { field: filter.field.clone(), bounds: to_bounds([&filter.gt, &filter.gte, &filter.lt, &filter.lte], is_date)? })
+   Ok(Filter::Range {
+      field: filter.field.clone(),
+      bounds: to_bounds([&filter.gt, &filter.gte, &filter.lt, &filter.lte], is_date)?,
+      or_missing,
+   })
+}
+
+fn normalize_filters(filters: Option<&[FilterInput]>, schema: &IndexSchema) -> Result<Vec<Filter>> {
+   filters.into_iter().flatten().map(|filter| normalize_filter(filter, schema)).collect()
 }
 
 /// Read a range's `gt`, `gte`, `lt`, and `lte`, in that order.
@@ -1108,7 +1200,7 @@ fn resolve_similarity_vectors(request: &SearchRequest, schema: &IndexSchema) -> 
    inputs
       .iter()
       .map(|input| {
-         let defaults = schema.fields.get(&input.field).and_then(FieldDefinition::as_vector).and_then(|field| field.similarity);
+         let defaults = schema.fields.get(&input.field).and_then(FieldDefinition::as_vector).and_then(|field| field.similarity.as_ref());
          let query = to_query_vector(&input.field, &input.f32, schema)?;
 
          let (Some(weight), Some(floor)) = (input.weight.or(defaults.map(|d| d.weight)), input.floor.or(defaults.map(|d| d.floor))) else {
@@ -1117,7 +1209,22 @@ fn resolve_similarity_vectors(request: &SearchRequest, schema: &IndexSchema) -> 
 
          let unknown_word_weight = input.unknown_word_weight.or(defaults.and_then(|d| d.unknown_word_weight)).unwrap_or(weight);
 
-         Ok(SimilarityVector { query, weight, floor, unknown_word_weight })
+         let missing = input.missing.as_ref().or(defaults.and_then(|d| d.missing.as_ref()));
+
+         missing.map(|missing| check_missing_vector(schema, &input.field, missing)).transpose().map_err(invalid)?;
+
+         // A schema default must never make a field required, so its fallback applies only
+         // when the request also searches the fallback field; one the request sends must.
+         let fallback = missing.and_then(MissingVector::get_fallback_field);
+         let fallback_index = fallback.and_then(|fallback| inputs.iter().position(|other| other.field == fallback));
+
+         if input.missing.is_some() && fallback.is_some() && fallback_index.is_none() {
+            return Err(invalid(format!("the fallbackField of {} must be another of the request's vectors", input.field)));
+         }
+
+         let filters = normalize_filters(input.filters.as_deref(), schema)?;
+
+         Ok(SimilarityVector { query, weight, floor, unknown_word_weight, fallback_index, filters })
       })
       .collect()
 }
@@ -1185,7 +1292,7 @@ pub fn to_exact_request(request: &NormalizedRequest) -> NormalizedRequest {
 /// fields, and weights, and no vector. An all-words list scores every word, so that each
 /// document it allows has a score.
 pub fn to_word_list_request(request: &NormalizedRequest, list: &WordList, depth: usize) -> NormalizedRequest {
-   let is_all = list.words == WordListWords::All;
+   let is_all = list.words.is_all();
 
    NormalizedRequest {
       tokens: list.list_tokens(&request.tokens),
@@ -1269,8 +1376,19 @@ fn resolve_word_list(
       return Err(invalid(format!("a word list names an unknown variant: {variant}")));
    }
 
-   if input.rarity_weighted == Some(true) && words != WordListWords::All {
-      return Err(invalid("a word list is rarityWeighted only with words all"));
+   if input.rarity_weighted == Some(true) && !words.is_all() {
+      return Err(invalid("a word list is rarityWeighted only with words all or exact"));
+   }
+
+   let is_counted = |name: &String| {
+      let text = schema.as_text(name);
+      let is_used = |variant: &String| variants.is_empty() || variants.contains(variant);
+
+      text.is_some_and(|text| text.variants.iter().any(|(variant, config)| config.word_counts && is_used(variant)))
+   };
+
+   if words == WordListWords::Exact && !input.fields.iter().any(is_counted) {
+      return Err(invalid("a word list with words exact needs a field whose variant keeps wordCounts"));
    }
 
    let list = WordList {
@@ -1278,7 +1396,7 @@ fn resolve_word_list(
       boosts: input.boosts.clone().or_else(|| request.boosts.clone()).unwrap_or_default(),
       variants: input.variants.clone(),
       words,
-      filters: input.filters.iter().flatten().map(|filter| normalize_filter(filter, schema)).collect::<Result<Vec<_>>>()?,
+      filters: normalize_filters(input.filters.as_deref(), schema)?,
       depth: input.depth.map_or(depth, |value| value as usize),
       weight: input.weight,
       rrf_k: input.rrf_k.unwrap_or(rrf_k),
@@ -1291,8 +1409,8 @@ fn resolve_word_list(
    let mut lengths = list.list_tokens(tokens).into_values().map(|positions| positions.len()).filter(|length| *length > 0);
    let first = lengths.next();
 
-   if words == WordListWords::All && lengths.any(|length| Some(length) != first) {
-      return Err(invalid("a word list with words all needs the same number of positions in each of its variants' tokens"));
+   if words.is_all() && lengths.any(|length| Some(length) != first) {
+      return Err(invalid("a word list with words all or exact needs the same number of positions in each of its variants' tokens"));
    }
 
    Ok(list)
@@ -1446,7 +1564,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       check_unknown_word(schema, unknown_word).map_err(invalid)?;
    }
 
-   let filters = request.filters.iter().flatten().map(|filter| normalize_filter(filter, schema)).collect::<Result<Vec<_>>>()?;
+   let filters = normalize_filters(request.filters.as_deref(), schema)?;
    let facets = normalize_facets(request, schema)?;
    let defaults = &schema.query_defaults;
 
@@ -1493,6 +1611,12 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       .map(|input| resolve_word_list(input, request, &tokens, depth, fusion.rrf_k, schema))
       .collect::<Result<Vec<_>>>()?;
 
+   if let Some(rule) = &request.recency {
+      check_recency_rule(schema, rule).map_err(invalid)?;
+   }
+
+   let rule = request.recency.as_ref().or(defaults.recency.as_ref());
+   let recency = rule.map(RecencyOptions::from_rule).or_else(|| schema.adjustments.recency.as_ref().map(RecencyOptions::from_adjustment));
    let prefix = resolve_prefix(request)?;
    let repair = resolve_repair(request, schema)?;
    let normalized = NormalizedRequest {
@@ -1525,6 +1649,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       keyword_match,
       word_rules,
       word_lists,
+      recency,
       pins: request.pins.clone().unwrap_or_default(),
       prefix,
       repair,

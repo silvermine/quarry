@@ -14,7 +14,7 @@ use crate::cache::lru_cache::LruCache;
 use crate::errors::{QuarryError, Result};
 use crate::formats::document_store::Tokens;
 use crate::formats::document_store::{get_id_hash, DocumentRow};
-use crate::formats::fast_values::FastValueKind;
+use crate::formats::fast_values::{get_row_count_column, FastValueColumn, FastValueKind};
 use crate::formats::roaring::TombstoneSet;
 use crate::js_math::{js_max, js_min};
 use crate::manifest::manifest::{SharedDictionaryRef, TombstoneEntry};
@@ -22,6 +22,7 @@ use crate::manifest::segment_entry::{get_row_group_record, SegmentEntry};
 use crate::metrics::read_context::{run_with_read_stats, ReadStats};
 use crate::query::collapse::{collapse, list_collapse_keys};
 use crate::query::exact::{list_exact_matches, ExactCandidate};
+use crate::query::exact_value::list_exact_value_holders;
 use crate::query::facets::{count_facets, FacetCounts};
 use crate::query::field_match::list_field_match_bonuses;
 use crate::query::highlight::{list_highlights, Highlight};
@@ -31,8 +32,8 @@ use crate::query::lexical::{get_score_ceiling, plan_terms, plan_typed_terms, Lex
 use crate::query::maxscore::{retrieve_lexical, LexicalContext};
 use crate::query::phrase::{join_synonym_tokens, list_phrase_bonuses, list_phrase_pairs, list_phrase_tokens, PhraseCandidate};
 use crate::query::request::{
-   to_exact_request, to_word_list_request, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, QueryVector, SimilarityVector, SortKey,
-   UnknownWord, WordList, WordListWords,
+   to_exact_request, to_word_list_request, AppliesTo, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, QueryVector, RecencyCurve,
+   SimilarityVector, SortKey, UnknownWord, WordList, WordListWords,
 };
 use crate::query::rewrite::{prepare_request, Rewrite};
 use crate::query::segment_reader::{load_tombstones, CachedObject, SegmentReader, TieredStore};
@@ -423,6 +424,21 @@ async fn get_vector_list(
    Ok(scores)
 }
 
+/// The segments that a list with its own filters searches: the request's, with the
+/// list's filters added.
+async fn list_filtered_segments(
+   segments: &[Arc<SegmentState>],
+   filters: &[Filter],
+   schema: &IndexSchema,
+) -> Result<Vec<Arc<SegmentState>>> {
+   if filters.is_empty() {
+      return Ok(segments.to_vec());
+   }
+
+   try_join_all(segments.iter().map(|segment| async move { Ok::<_, QuarryError>(Arc::new(segment.with_filters(filters, schema).await?)) }))
+      .await
+}
+
 /// What an extra word list found: its documents, best first, and the share of its weight
 /// that the rarity of its match leaves it.
 struct FoundWordList {
@@ -460,22 +476,18 @@ async fn get_word_list(
    }
 
    let schema = &view.schema;
-   let filtered = try_join_all(
-      segments
-         .iter()
-         .filter(|_| !list.filters.is_empty())
-         .map(|segment| async move { Ok::<_, QuarryError>(Arc::new(segment.with_filters(&list.filters, schema).await?)) }),
-   )
-   .await?;
-   let segments = if list.filters.is_empty() { segments } else { &filtered[..] };
+   let filtered = list_filtered_segments(segments, &list.filters, schema).await?;
+   let segments = &filtered[..];
 
    let (holders, terms) = try_join(
       async {
-         if list.words != WordListWords::All {
-            return Ok(None);
+         match list.words {
+            WordListWords::Any => Ok(None),
+            WordListWords::All => {
+               list_documents_holding_all(segments, schema, &list_request, &list_word_forms(&list_request.tokens)).await.map(Some)
+            }
+            WordListWords::Exact => list_exact_value_holders(segments, schema, &list_request).await.map(Some),
          }
-
-         list_documents_holding_all(segments, schema, &list_request, &list_word_forms(&list_request.tokens)).await.map(Some)
       },
       plan_terms(segments, schema, &list_request, synonym_terms),
    )
@@ -910,46 +922,79 @@ async fn apply_field_match(
    Ok(ordered)
 }
 
-async fn apply_recency(candidates: &mut [Candidate], segments: &[Arc<SegmentState>], view: &EpochView) -> Result<()> {
-   let Some(recency) = &view.schema.adjustments.recency else {
+/// The half-life decay of a date's age in days, from the epoch's `createdAt`; a date after it
+/// counts as age 0.
+fn get_decay(date: f64, created_at_millis: f64, half_life_days: f64) -> f64 {
+   let age = js_max(0.0, (created_at_millis - date) / MILLIS_PER_DAY);
+
+   0.5f64.powf(age / half_life_days)
+}
+
+/// The factor a recency curve gives a document's date, or `None` when it leaves the
+/// document as it is (docs/ranking.md#recency).
+fn get_recency_factor(curve: &RecencyCurve, date: Option<f64>, created_at_millis: f64) -> Option<f64> {
+   match (curve, date) {
+      (RecencyCurve::Decay { floor, .. }, None) => Some(*floor),
+      (RecencyCurve::Decay { half_life_days, floor }, Some(date)) => {
+         Some(js_max(*floor, get_decay(date, created_at_millis, *half_life_days)))
+      }
+      (RecencyCurve::Steps { missing_factor, .. }, None) => *missing_factor,
+      (RecencyCurve::Steps { steps, .. }, Some(date)) => steps.iter().find(|&&(before, _)| date < before).map(|&(_, factor)| factor),
+   }
+}
+
+/// Whether a candidate holds one of the values an `appliesTo` condition names; with no
+/// condition, every candidate does.
+async fn is_applied(applies_to: Option<&AppliesTo>, segment: &SegmentState, ordinal: u32) -> Result<bool> {
+   let Some(applies_to) = applies_to else {
+      return Ok(true);
+   };
+
+   let (column, strings) = segment.reader.get_fast_column_with_strings(&applies_to.field, FastValueKind::Keyword).await?;
+
+   let (Some(column), Some(strings)) = (column, strings) else {
+      return Ok(false);
+   };
+
+   let is_wanted = |id: u32| strings.get(id as usize).is_some_and(|value| applies_to.any_of.contains(value));
+   let is_held = column.keyword_ids(ordinal)?.any(is_wanted);
+
+   Ok(is_held)
+}
+
+/// Multiply each candidate's score by the factor of the request's recency adjustment.
+async fn apply_recency(
+   candidates: &mut [Candidate],
+   segments: &[Arc<SegmentState>],
+   view: &EpochView,
+   request: &NormalizedRequest,
+) -> Result<()> {
+   let Some(recency) = &request.recency else {
       return Ok(());
    };
 
+   let created_at_millis = view.created_at_millis as f64;
    let factors = {
       let candidates = &*candidates;
 
       try_join_all(candidates.iter().map(|candidate| async move {
-         let reader = &segments[candidate.segment_index].reader;
+         let segment = &segments[candidate.segment_index];
+         let (is_applied, dates) = try_join(
+            is_applied(recency.applies_to.as_ref(), segment, candidate.ordinal),
+            segment.reader.get_fast_column(&recency.field, FastValueKind::Date),
+         )
+         .await?;
 
-         if let Some(applies_to) = &recency.applies_to {
-            let column = reader.get_fast_column(&applies_to.field, FastValueKind::Keyword).await?;
-            let strings = reader.get_keyword_strings(&applies_to.field).await?;
-
-            let ids = match column {
-               Some(column) => column.list_keyword_ids(candidate.ordinal)?,
-               None => Vec::new(),
-            };
-
-            let is_applied =
-               ids.iter().filter_map(|id| strings.get(*id as usize)).any(|value| applies_to.any_of.iter().any(|wanted| wanted == value));
-
-            if !is_applied {
-               return Ok::<_, QuarryError>(None);
-            }
+         if !is_applied {
+            return Ok::<_, QuarryError>(None);
          }
 
-         let date = match reader.get_fast_column(&recency.field, FastValueKind::Date).await? {
+         let date = match dates {
             Some(dates) => dates.get_number(candidate.ordinal)?,
             None => None,
          };
 
-         let Some(date) = date else {
-            return Ok(Some(recency.floor));
-         };
-
-         let age = js_max(0.0, (view.created_at_millis as f64 - date) / MILLIS_PER_DAY);
-
-         Ok(Some(js_max(recency.floor, 0.5f64.powf(age / recency.half_life_days))))
+         Ok(get_recency_factor(&recency.curve, date, created_at_millis))
       }))
       .await?
    };
@@ -1229,6 +1274,85 @@ fn add_similarity(
    is_below_floor
 }
 
+/// A similarity vector's list, and its field's row count column, per segment, when it has
+/// a fallback field.
+struct SimilarityList {
+   scores: Vec<VectorScore>,
+   row_counts: Option<Vec<Option<Arc<FastValueColumn>>>>,
+
+   /// The segments that the vector searched, with its own filters, when it has a fallback
+   /// field.
+   searched: Option<Vec<Arc<SegmentState>>>,
+}
+
+/// Retrieve a similarity vector's list, limited by its own filters, with the row count
+/// column its fallback needs.
+async fn get_similarity_list(
+   segments: &[Arc<SegmentState>],
+   view: &EpochView,
+   request: &NormalizedRequest,
+   vector: &SimilarityVector,
+) -> Result<SimilarityList> {
+   let column = get_row_count_column(&vector.query.field);
+   let breadth = Breadth { decay: request.vector_breadth_decay, floor: vector.floor };
+   let search = async {
+      let searched = list_filtered_segments(segments, &vector.filters, &view.schema).await?;
+      let scores = get_vector_list(&searched, view, request, &vector.query, breadth).await?;
+
+      Ok::<_, QuarryError>((searched, scores))
+   };
+   let ((searched, scores), row_counts) = try_join(search, async {
+      match vector.fallback_index {
+         Some(_) => {
+            try_join_all(segments.iter().map(|segment| segment.reader.get_fast_column(&column, FastValueKind::Number))).await.map(Some)
+         }
+         None => Ok(None),
+      }
+   })
+   .await?;
+
+   Ok(SimilarityList { scores, row_counts, searched: vector.fallback_index.map(|_| searched) })
+}
+
+/// Score each document that has no row in a similarity vector's field by its similarity in
+/// the vector's fallback field, from the fallback's list (docs/ranking.md#similarity-scoring). A segment built without the row
+/// count column gives no document a fallback. The fallback is the vector's bonus, so the
+/// vector's own filters apply to it.
+fn add_fallback_scores(lists: Vec<SimilarityList>, view: &EpochView, request: &NormalizedRequest) -> Vec<Vec<VectorScore>> {
+   let fallbacks: Vec<Vec<VectorScore>> = request
+      .vectors
+      .iter()
+      .zip(&lists)
+      .map(|(vector, list)| {
+         let (Some(source), Some(counts), Some(searched)) = (vector.fallback_index, &list.row_counts, &list.searched) else {
+            return Vec::new();
+         };
+
+         let has_no_row = |score: &&VectorScore| {
+            counts[score.segment_index].as_ref().and_then(|column| column.get_number(score.ordinal).ok().flatten()) == Some(0.0)
+         };
+         let passes = |score: &&VectorScore| searched[score.segment_index].is_eligible(score.ordinal);
+
+         lists[source].scores.iter().filter(has_no_row).filter(passes).cloned().collect()
+      })
+      .collect();
+
+   lists
+      .into_iter()
+      .zip(fallbacks)
+      .map(|(list, fallback)| {
+         if fallback.is_empty() {
+            return list.scores;
+         }
+
+         let mut scores: Vec<VectorScore> = list.scores.into_iter().chain(fallback).collect();
+
+         scores.sort_by(|a, b| by_score_then_ordinal(&view.segments, a, b));
+         scores
+      })
+      .collect()
+}
+
 fn from_lexical(score: &LexicalScore) -> FusedItem {
    FusedItem { segment_index: score.segment_index, ordinal: score.ordinal, score: score.score, best_child_index: score.best_child_index }
 }
@@ -1292,14 +1416,13 @@ async fn search_in_scope(
             None => Ok(Vec::new()),
          }
       },
-      try_join_all(request.vectors.iter().map(|vector| {
-         get_vector_list(&segments, view, request, &vector.query, Breadth { decay: request.vector_breadth_decay, floor: vector.floor })
-      })),
+      try_join_all(request.vectors.iter().map(|vector| get_similarity_list(&segments, view, request, vector))),
       find_unknown_word(&segments, view, request),
       list_keyword_clauses(&segments, request),
       try_join_all(request.word_lists.iter().map(|list| get_word_list(view, request, list, &segments, &synonym_terms))),
    )?;
 
+   let similarity = add_fallback_scores(similarity, view, request);
    let extra_lists: Vec<FusedList> = request
       .word_lists
       .iter()
@@ -1376,7 +1499,7 @@ async fn search_in_scope(
 
    let mut fused = apply_field_match(fused, &segments, view, request).await?;
 
-   apply_recency(&mut fused, &segments, view).await?;
+   apply_recency(&mut fused, &segments, view, request).await?;
 
    let fused = match &request.collapse {
       Some(field) => collapse_candidates(fused, field, &segments, &view.schema, request).await?,

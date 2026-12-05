@@ -597,13 +597,13 @@ into a vector.
 | `fields` | The text fields to search | Every `text` field in the schema |
 | `boosts` | Weights keyed by field variant (`{field}.{variant}`); a boost replaces that variant's schema weight for this query | The schema's weights |
 | `vector` | `field`, a vector field in the schema, and `f32`, base64 of exactly that field's `dims` little-endian float32 values | No vector retrieval |
-| `vectors` | Vector fields scored by similarity instead of rank, each with `field` and `f32`, and optionally `weight`, `floor`, and `unknownWordWeight`, which default to the field's `similarity` in the schema ([Ranking](ranking.md#similarity-scoring)). A request takes `vector` or `vectors`, not both | None |
+| `vectors` | Vector fields scored by similarity instead of rank, each with `field` and `f32`, and optionally `weight`, `floor`, `unknownWordWeight`, and `missing` (`zero`, the default, or `{ "fallbackField": ... }`: another field of `vectors` whose similarity scores a document with no row in this field), which default to the field's `similarity` in the schema; a default fallback whose field the request does not name counts as `zero` ([Ranking](ranking.md#similarity-scoring)). An entry also takes `filters`, which a document must pass to earn the entry's bonus, its fallback bonus included; none by default. A request takes `vector` or `vectors`, not both | None |
 | `required` | Words every result must hold, as tokens by variant; not scored unless also in `tokens` ([Word rules](#word-rules)) | None |
 | `requiredAny` | Words of which every result must hold any one form: an array with one entry for each word, each entry the forms of that word as tokens by variant ([Word rules](#word-rules)) | None |
 | `excluded` | Words no result may hold, as tokens by variant ([Word rules](#word-rules)) | None |
 | `minimumShouldMatch` | `variant` and `value`: how many of that variant's query tokens a result must hold ([Word rules](#word-rules)) | `queryDefaults.minimumShouldMatch`, or none |
-| `wordLists` | More word lists to fuse with the main one, each a lexical retrieval of its own `fields` with its own `weight`. An entry also takes `boosts`, `variants` (the variants of `tokens` that it uses), `words` (`any`, or `all` to keep only the documents that hold every word), `filters` (its own, with the request's), `depth`, `rrfK`, `maxHits` (the list is empty when more documents qualify), and `rarityWeighted` ([Ranking](ranking.md#extra-word-lists)) | None. In an entry: the request's `boosts`, every variant, `any`, no filters, the request's `depth` and `fusion.rrfK`, no `maxHits`, and `false` |
-| `filters` | Conditions every returned document must meet, combined with AND | None |
+| `wordLists` | More word lists to fuse with the main one, each a lexical retrieval of its own `fields` with its own `weight`. An entry also takes `boosts`, `variants` (the variants of `tokens` that it uses), `words` (`any`; `all` to keep only the documents that hold every word; or `exact` to keep only the documents with a value that holds every word and no other), `filters` (its own, with the request's), `depth`, `rrfK`, `maxHits` (the list is empty when more documents qualify), and `rarityWeighted` ([Ranking](ranking.md#extra-word-lists)) | None. In an entry: the request's `boosts`, every variant, `any`, no filters, the request's `depth` and `fusion.rrfK`, no `maxHits`, and `false` |
+| `filters` | Conditions every returned document must meet, combined with AND. A filter with `orMissing: true` also passes a document with no value in its field | None |
 | `facets` | Fast fields to count the candidates by; see [facets](#facets) | None |
 | `sort` | Fast fields to order results by, each `field` with an `order` of `asc` (the default) or `desc`; see [sort](#sort) | Score order |
 | `searchAfter` | A sorted page's cursor: the `sort` of the last hit of the previous page ([Sort](#sort)) | None |
@@ -635,6 +635,7 @@ into a vector.
 | `vectorBreadthDecay` | How much a document's other close rows add to its vector score, from 0 to 1 ([Ranking](ranking.md#vector-retrieval)) | `queryDefaults.vectorBreadthDecay`, 0 (off) by default |
 | `fieldMatch` | Bonuses for documents whose whole field closely matches the query, each with `field`, `variant`, `weight`, and `minSimilarity` ([Ranking](ranking.md#field-matching)) | `queryDefaults.fieldMatch`, or none |
 | `keywordMatch` | Bonuses for documents holding an exact keyword value, each with `field`, `anyOf`, and `weight` ([Ranking](ranking.md#keyword-matching)) | None |
+| `recency` | A recency rule: `field`, a fast date field; `steps`, each a `before` date and the `factor` of a document dated before it; `missing`, `floor` or `neutral`; and optionally `appliesTo` (`field` and `anyOf`). It replaces the schema's recency adjustment ([Ranking](ranking.md#recency-rules)) | `queryDefaults.recency`, or none. In a rule: no steps and `floor` |
 | `pins` | Curated documents to place at fixed ranks: `id` and 1-based `rank` | None |
 | `prefix` | Wildcard words: `tokens` (the words to expand, sent in their positions as usual), `maxExpansions` (1 to 64), and `minLength`; see [wildcards and repair](#wildcards-and-repair) | No wildcards; 3 expansions, and words of at least 3 characters |
 | `repair` | Typo repair of one variant's words: `variant`, `edits` and `cjkEdits` (steps of `minLength` and `maxEdits`, 1 to 3), `minDocs`, `minGain`, `rareBelow`, `rareWeight` (0 to 1), and `skip` (words never repaired); see [wildcards and repair](#wildcards-and-repair) | No repair. With `repair`: `edits` of 1 from 4 characters and 2 from 8, `cjkEdits` of 1 from 2, `minDocs` 10, `minGain` 10, `rareBelow` 0, and `rareWeight` 0.3 |
@@ -672,17 +673,25 @@ The engine never clamps or ignores an out-of-range value.
    * **Similarity vectors.** Each field can appear at most once. A vector must have a
      `weight` and a `floor`, from the request or from the `similarity` of its field in the
      schema. `weight` and `unknownWordWeight` must be at least 0, and `floor` must be from
-     0 to below 1. A `fusion.unknownWord` must name a variant that the schema has, and its
-     weights must be at least 0.
+     0 to below 1. A `missing.fallbackField` that the request sends names another field of
+     the request's `vectors`, and the entry's own field has `rowCounts`. An entry's
+     `filters` obey the rules of the request's `filters`, and the limits below. A
+     `fusion.unknownWord` must name a variant that the schema has, and its weights must be
+     at least 0.
    * **Extra word lists.** `wordLists` has at most 20 entries. Each entry has `fields`, at
      least one text field and each at most once, and a `weight` that is finite and at
      least 0. `boosts` name field variants of the schema and are greater than 0.
-     `variants` names text variants of the schema, each at most once. `words` is `any` or
-     `all`. `filters` obey the rules of the request's `filters`, and the limits below.
-     `depth` and `maxHits` are integers from 1 to 10,000. `rrfK` is finite and at least 0.
-     `rarityWeighted` needs `words` to be `all`. With `words` set to `all`, each of the
-     entry's variants that has tokens in the request must have the same number of
-     positions ([Ranking](ranking.md#extra-word-lists)).
+     `variants` names text variants of the schema, each at most once. `words` is `any`,
+     `all`, or `exact`. With `exact`, one of the entry's fields has a variant of the entry
+     with `wordCounts`. `filters` obey the rules of the request's `filters`, and the
+     limits below. `depth` and `maxHits` are integers from 1 to 10,000. `rrfK` is finite
+     and at least 0. `rarityWeighted` needs `words` to be `all` or `exact`. With either,
+     each of the entry's variants that has tokens in the request must have the same number
+     of positions ([Ranking](ranking.md#extra-word-lists)).
+   * **Recency rules.** `recency.field` must be a fast `date` field, and
+     `recency.appliesTo.field` a fast `keyword` field with at least one value in `anyOf`.
+     `steps` has at most 100 entries. Each `before` is an ISO 8601 date or date-time, in
+     ascending order, and each `factor` is finite and at least 0.
    * **Exact modes.** A `match` of `exactFirst`, `exactWordsFirst`, or `exact` must have
      tokens for at least one variant that the schema declares `exact`. A `match` of
      `exactWordsFirst` cannot have a `vector` ([Ranking](ranking.md#exact-words-first)).
@@ -706,9 +715,11 @@ The engine never clamps or ignores an out-of-range value.
      below it, end the string with the path separator. A `date` or `number` field takes
      any of `gt`, `gte`, `lt`, and `lte`. Dates are ISO 8601 as in upsert operations
      ([Producers](producers.md)). A document with no value fails an `anyOf`, `startsWith`,
-     or range filter. A filter can also name an entry field, with the keyword tests. The
-     engine tests such a filter on each access entry of a document, together with the
-     claims ([Permissions](formats/permissions.md#access-entries)).
+     or range filter, unless the filter has `orMissing: true`. A `noneOf` filter already
+     passes such a document, so it takes no `orMissing`. A filter can also name an entry
+     field, with the keyword tests. The engine tests such a filter on each access entry of
+     a document, together with the claims
+     ([Permissions](formats/permissions.md#access-entries)).
    * **Sizes.** These limits keep the work of one request bounded. The engine refuses a
      request that is over a limit, and never cuts the request short:
 
@@ -716,7 +727,7 @@ The engine never clamps or ignores an out-of-range value.
      | --- | --- |
      | Positions in each variant of `tokens`, `required`, `excluded`, and each entry of `requiredAny`, empty positions included | 1,000 |
      | Entries of `requiredAny`, each of which names at least one word | 100 |
-     | `filters`, and the `filters` of each entry of `wordLists` | 100 |
+     | `filters`, and the `filters` of each entry of `wordLists` and `vectors` | 100 |
      | `wordLists` | 20 |
      | Values of one filter | 10,000 |
      | `keywordMatch` clauses, and the values of each | 100 and 1,000 |
@@ -1035,9 +1046,10 @@ can use them. Nothing changes unless the request asks.
      `repair.variant`. A caller sends that variant in the searcher's own spelling. Other
      variants, such as stemmed forms, keep the typed word.
    * **Scope.** Counts include only documents that the `wordList.claims` of the schema can
-     see. The `anyOf` filters of a request on `wordList.facets` fields narrow the counts
-     to the documents with those values. Thus a search of one site never gets a word that
-     only a different site holds.
+     see. The `anyOf` filters of a request, without `orMissing`, on `wordList.facets`
+     fields narrow the counts to the documents with those values. Thus a search of one
+     site never gets a word that only a different site holds. The facet counts cannot
+     represent documents with no value, so a filter with `orMissing` does not narrow them.
    * **The report.** Every change is an entry of the `rewrites` of the response, so a
      caller can tell what was searched. With `asTyped`, the search runs as sent and the
      entries have `applied: false`. This gives the "search instead for" link its search.

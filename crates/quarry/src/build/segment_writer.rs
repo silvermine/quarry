@@ -12,6 +12,7 @@ use hashbrown::{DefaultHashBuilder, HashMap, HashTable};
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
+use crate::build::corpus_counter::count_vector_rows;
 use crate::build::impacts::{get_bm25_score, get_idf, get_impact_scale, quantize_impact};
 use crate::build::word_list_writer::{build_word_list, list_visible, AudienceObjects, WordListScope};
 use crate::errors::{QuarryError, Result};
@@ -21,7 +22,10 @@ use crate::formats::document_store::{
    build_document_row, encode_child_map, encode_id_map, encode_row_group, get_id_hash, ChildReference, IDMapEntry, MAX_ROWS_PER_GROUP,
    ROWS_PER_GROUP,
 };
-use crate::formats::fast_values::{encode_date_column, encode_keyword_column, encode_number_column, get_word_count_column};
+use crate::formats::fast_values::{
+   encode_date_column, encode_keyword_column, encode_number_column, encode_u32_list_column, get_row_count_column, get_value_span_column,
+   get_word_count_column,
+};
 use crate::formats::header::{write_header, Magic, HEADER_SIZE};
 use crate::formats::lexical::dictionary::{
    encode_dictionary_block, encode_dictionary_index, DictionaryBlockRange, DictionaryEntry, DICTIONARY_BLOCK_ENTRIES, NO_POSITION_FILE,
@@ -32,7 +36,7 @@ use crate::formats::lexical::postings::{encode_posting_list, Posting, POSTINGS_P
 use crate::formats::lexical::term_key::{get_keyword_variant, get_term_key};
 use crate::formats::permissions::{build_string_table, encode_permission_index, encode_string_table, AccessEntry, AttributeSpec, Audience};
 use crate::formats::segment_meta::{encode_segment_meta, is_meta_section};
-use crate::formats::token_position::{get_field_length, list_distinct_words, TokenPosition};
+use crate::formats::token_position::{get_field_length, list_distinct_words, list_value_spans, TokenPosition};
 use crate::formats::vectors::{
    build_partitions, encode_partition_directory, encode_rescore_matrix, encode_row_map, encode_signature_matrix, get_signature,
    quantize_int8, PartitioningOptions, RowOwner, NO_CHILD,
@@ -1159,18 +1163,30 @@ fn write_fast_columns(documents: &[SegmentDocument], schema: &IndexSchema, files
    let mut columns = IndexMap::new();
 
    for (field_name, field) in &schema.fields {
-      for (variant_name, _) in field.as_text().iter().flat_map(|text| text.variants.iter()).filter(|(_, variant)| variant.word_counts) {
-         let name = get_word_count_column(field_name, variant_name);
-         let counts: Vec<Option<f64>> = documents
-            .iter()
-            .map(|document| {
-               let tokens = document.text.get(field_name).and_then(|variants| variants.get(variant_name));
-
-               Some(tokens.map_or(0, |tokens| list_distinct_words(tokens).len()) as f64)
-            })
-            .collect();
+      if let Some(vector) = field.as_vector().filter(|vector| vector.row_counts) {
+         let counts: Vec<Option<f64>> =
+            documents.iter().map(|document| Some(count_vector_rows(document, field_name, vector.unit) as f64)).collect();
+         let name = get_row_count_column(field_name);
 
          columns.insert(name.clone(), files.add(format!("fast/{name}.bin"), encode_number_column(&counts)));
+      }
+
+      for (variant_name, variant) in field.as_text().iter().flat_map(|text| text.variants.iter()).filter(|(_, variant)| variant.word_counts)
+      {
+         let units: Vec<&[TokenPosition]> = documents
+            .iter()
+            .map(|document| document.text.get(field_name).and_then(|variants| variants.get(variant_name)).map_or(&[][..], Vec::as_slice))
+            .collect();
+         let counts: Vec<Option<f64>> = units.iter().map(|tokens| Some(list_distinct_words(tokens).len() as f64)).collect();
+         let mut add_column = |name: String, bytes: Vec<u8>| columns.insert(name.clone(), files.add(format!("fast/{name}.bin"), bytes));
+
+         add_column(get_word_count_column(field_name, variant_name), encode_number_column(&counts));
+
+         if let Some(gap) = variant.value_gap {
+            let spans: Vec<Vec<u32>> = units.iter().map(|tokens| list_value_spans(tokens, gap as usize)).collect();
+
+            add_column(get_value_span_column(field_name, variant_name), encode_u32_list_column(&spans));
+         }
       }
 
       let key = format!("fast/{field_name}.bin");

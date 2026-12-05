@@ -523,29 +523,39 @@ impl SegmentState {
       }
    }
 
-   /// Whether a document holds one of a keyword filter's values, or `None` if its values
-   /// cannot be read; a filter rejects such a document, whichever way it points.
-   fn holds_filter_value(check: &FilterCheck, column: &FastValueColumn, ordinal: u32) -> Option<bool> {
-      let allowed = check.allowed_ids.as_ref();
+   /// Whether a document passes a keyword filter. A document whose values cannot be read
+   /// fails, whichever way the filter points.
+   fn passes_keyword(check: &FilterCheck, column: &FastValueColumn, ordinal: u32) -> bool {
+      let Ok(ids) = column.keyword_ids(ordinal) else {
+         return false;
+      };
+      let mut ids = ids.peekable();
 
-      column.keyword_ids(ordinal).ok().map(|mut ids| ids.any(|id| allowed.is_some_and(|allowed| allowed.contains(&id))))
+      if ids.peek().is_none() {
+         return check.filter.passes_missing();
+      }
+
+      let allowed = check.allowed_ids.as_ref();
+      let holds = ids.any(|id| allowed.is_some_and(|allowed| allowed.contains(&id)));
+
+      holds != matches!(check.filter, Filter::NoneOf { .. })
    }
 
    fn passes(check: &FilterCheck, ordinal: u32) -> bool {
-      // A segment with no column holds no value, which only an exclusion accepts.
+      // A segment with no column holds no value.
       let Some(column) = &check.column else {
-         return matches!(check.filter, Filter::NoneOf { .. });
+         return check.filter.passes_missing();
       };
 
-      let bounds = match &check.filter {
-         Filter::AnyOf { .. } | Filter::StartsWith { .. } => {
-            return SegmentState::holds_filter_value(check, column, ordinal).unwrap_or(false);
-         }
-         Filter::NoneOf { .. } => return SegmentState::holds_filter_value(check, column, ordinal) == Some(false),
-         Filter::Range { bounds, .. } => bounds,
+      let Filter::Range { bounds, .. } = &check.filter else {
+         return SegmentState::passes_keyword(check, column, ordinal);
       };
 
-      matches!(column.get_number(ordinal), Ok(Some(value)) if bounds.contains(value))
+      match column.get_number(ordinal) {
+         Ok(Some(value)) => bounds.contains(value),
+         Ok(None) => check.filter.passes_missing(),
+         Err(_) => false,
+      }
    }
 }
 
