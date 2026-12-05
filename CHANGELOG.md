@@ -3,6 +3,17 @@
 All notable changes to this project will be documented in this file.
 See [our coding standards][commit-messages] for commit guidelines.
 
+## [0.5.0](https://github.com/silvermine/quarry/compare/v0.4.0...v0.5.0) (2026-12-05)
+
+
+### Features
+
+* add an exact-value rule to word lists ([9fd25b9](https://github.com/silvermine/quarry/commit/9fd25b992ca05832f16c5d223ed866410f7f747d))
+* add filters to a similarity vector's bonus ([fe9f074](https://github.com/silvermine/quarry/commit/fe9f0741b267c116fc0d1f1180f6af055b7b4264))
+* add request-level recency rules ([2f2537e](https://github.com/silvermine/quarry/commit/2f2537e5fff96ea874363ed9ace724ebacf28cdf))
+* let a missing vector fall back to another field ([3b65f89](https://github.com/silvermine/quarry/commit/3b65f8925c8340bc7698f3fc46ddedc8c149a273))
+
+
 ## [0.4.0](https://github.com/silvermine/quarry/compare/v0.3.2...v0.4.0) (2026-12-03)
 
 
