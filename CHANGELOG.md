@@ -3,6 +3,14 @@
 All notable changes to this project will be documented in this file.
 See [our coding standards][commit-messages] for commit guidelines.
 
+### [0.7.1](https://github.com/silvermine/quarry/compare/v0.7.0...v0.7.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* log why a Lambda host fails an invocation ([765fd0d](https://github.com/silvermine/quarry/commit/765fd0d9c13287df982d21a91be64c42343fad0c))
+
+
 ## [0.7.0](https://github.com/silvermine/quarry/compare/v0.6.0...v0.7.0) (2026-12-16)
 
 
