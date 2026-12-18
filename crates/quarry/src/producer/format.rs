@@ -16,8 +16,8 @@ use serde_json::{Map, Number, Value};
 use crate::build::segment_writer::{SegmentChild, SegmentDocument, Tokens};
 use crate::errors::QuarryError;
 use crate::formats::permissions::{AccessEntry, Audience, AudienceAttribute};
-use crate::formats::spans::{FieldSpans, Span, SpanList, MAX_SPAN_OFFSET};
-use crate::formats::token_position::{has_no_tokens, TokenList, TokenPosition, MAX_ALTERNATIVES};
+use crate::formats::spans::{find_span_problem, FieldSpans, SpanList};
+use crate::formats::token_position::{has_no_tokens, TokenList, MAX_ALTERNATIVES};
 use crate::ids::ksuid::is_ksuid;
 use crate::schema::index_schema::{AttributeKind, FieldDefinition, IndexSchema, PermissionField, Unit, Variant};
 use crate::synonyms::compile::is_synonym_set_hash;
@@ -998,11 +998,10 @@ fn parse_spans(
             continue;
          }
 
-         if spans.len() != tokens.len() {
-            return fail(format!("{place} has {} spans for {} token positions", spans.len(), tokens.len()), line);
+         if let Some(problem) = find_span_problem(&place, tokens, &spans) {
+            return fail(problem, line);
          }
 
-         check_spans(&place, tokens, &spans, line)?;
          field_spans.insert(variant.clone(), spans);
       }
 
@@ -1012,22 +1011,6 @@ fn parse_spans(
    }
 
    Ok(result)
-}
-
-fn check_spans(place: &str, tokens: &[TokenPosition], spans: &[Span], line: Option<u64>) -> FormatResult<()> {
-   for (index, (token, span)) in tokens.iter().zip(spans).enumerate() {
-      match (token.is_empty(), span) {
-         (true, None) => {}
-         (true, Some(_)) => return fail(format!("{place}[{index}] must be null, because its position is empty"), line),
-         (false, None) => return fail(format!("{place}[{index}] must be a span, because its position holds a token"), line),
-         (false, Some([start, end])) if start > end || *end > MAX_SPAN_OFFSET => {
-            return fail(format!("{place}[{index}] must have start <= end, and end at most {MAX_SPAN_OFFSET}"), line);
-         }
-         (false, Some(_)) => {}
-      }
-   }
-
-   Ok(())
 }
 
 fn parse_children(children: Option<&Value>, schema: &IndexSchema, line: Option<u64>) -> FormatResult<Vec<SegmentChild>> {

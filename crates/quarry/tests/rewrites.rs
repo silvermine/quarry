@@ -16,7 +16,10 @@ use quarry::testing::memory_blob_store::MemoryBlobStore;
 fn get_schema() -> Value {
    json!({
       "fields": {
-         "title": { "kind": "text", "unit": "document", "variants": { "exact": { "weight": 1.0, "positions": true, "exact": true } } },
+         "title": { "kind": "text", "unit": "document", "variants": {
+            "exact": { "weight": 1.0, "positions": true, "exact": true },
+            "loose": { "weight": 1.0, "positions": true },
+         } },
          "site": { "kind": "keyword", "fast": true, "indexed": true },
          "audiences": { "kind": "permission", "defaultVisibility": "public" },
       },
@@ -194,6 +197,64 @@ async fn match_details_name_the_typed_words_a_split_replaced() {
    let indexes: Vec<&Value> = summary["words"].as_array().unwrap().iter().map(|word| &word["index"]).collect();
 
    assert_eq!(indexes, vec![&json!(0), &json!(0), &json!(1)]);
+}
+
+#[tokio::test]
+async fn a_split_keeps_the_spans_of_the_word_limit_in_step_with_the_tokens() {
+   let engine = build_engine(&get_repair_corpus()).await;
+   let request = json!({
+      "tokens": { "exact": [ "오늘날씨", "해설" ], "loose": [ "오늘날", "씨", "해", "설" ] },
+      "repair": repair(json!({})),
+      "matchDetails": {
+         "maxWords": 1,
+         "rankBy": "title.exact",
+         "spans": { "exact": [ [ 0, 4 ], [ 5, 7 ] ], "loose": [ [ 0, 3 ], [ 3, 4 ], [ 5, 6 ], [ 6, 7 ] ] },
+      },
+   });
+   let summary = serde_json::to_value(&search(&engine, request).await.match_details).unwrap();
+   let words: Vec<(&Value, &Value)> = summary["words"].as_array().unwrap().iter().map(|word| (&word["variant"], &word["index"])).collect();
+
+   // The rarest word is the one after the split, and the other variant keeps a part of it.
+   assert_eq!(words, vec![(&json!("exact"), &json!(1)), (&json!("loose"), &json!(2))]);
+}
+
+#[tokio::test]
+async fn a_split_without_spans_keeps_the_index_of_the_typed_word_for_each_part() {
+   let engine = build_engine(&get_repair_corpus()).await;
+   let request = json!({
+      "tokens": { "exact": [ "오늘날씨", "해설" ], "loose": [ "today", "note" ] },
+      "repair": repair(json!({})),
+      "matchDetails": { "maxWords": 1, "rankBy": "title.exact" },
+   });
+   let summary = serde_json::to_value(&search(&engine, request).await.match_details).unwrap();
+   let words: Vec<(&Value, &Value)> = summary["words"].as_array().unwrap().iter().map(|word| (&word["variant"], &word["index"])).collect();
+
+   // "해설" is at index 2 after the split, and lines up with the word that was sent at 1.
+   assert_eq!(words, vec![(&json!("exact"), &json!(1)), (&json!("loose"), &json!(1))]);
+}
+
+#[tokio::test]
+async fn each_part_of_a_split_has_the_span_of_the_whole_typed_word() {
+   let engine = build_engine(&get_repair_corpus()).await;
+   let request = json!({
+      "tokens": { "exact": [ "오늘날씨" ], "loose": [ "x", "오늘", "날씨" ] },
+      "repair": repair(json!({})),
+      "matchDetails": {
+         "maxWords": 1,
+         "rankBy": "title.exact",
+         "spans": { "exact": [ [ 2, 6 ] ], "loose": [ [ 0, 1 ], [ 2, 4 ], [ 4, 6 ] ] },
+      },
+   });
+   let summary = serde_json::to_value(&search(&engine, request).await.match_details).unwrap();
+   let list = |name: &str, variant: &str| -> Vec<u64> {
+      let words = summary[name].as_array().unwrap().iter();
+
+      words.filter(|word| word["variant"] == variant).map(|word| word["index"].as_u64().unwrap()).collect()
+   };
+
+   // Whichever part "exact" keeps, "loose" keeps the first word of the typed word.
+   assert_eq!((list("words", "exact"), list("omitted", "exact")), (vec![0], vec![0]));
+   assert_eq!((list("words", "loose"), list("omitted", "loose")), (vec![1], vec![0, 2]));
 }
 
 #[tokio::test]

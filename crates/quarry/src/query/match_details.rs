@@ -1,7 +1,7 @@
 //! Match details (docs/query.md#match-details): for each returned hit, how its fields match
 //! the request's words, as measures from 0 to 1, with the weights and settings they used.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::future::try_join_all;
@@ -14,6 +14,7 @@ use crate::formats::fast_values::{get_value_span_column, get_word_count_column, 
 use crate::formats::lexical::dictionary::DictionaryEntry;
 use crate::formats::lexical::pairs::list_neighbor_positions;
 use crate::formats::lexical::term_key::get_term_key;
+use crate::formats::spans::Span;
 use crate::formats::token_position::{list_distinct_word_indexes, TokenPosition};
 use crate::query::exact_value::list_value_ranges;
 use crate::query::field_match::get_similarity;
@@ -23,7 +24,7 @@ use crate::query::phrase::{
    get_candidate_range, get_pair_cost, get_pair_proximity, is_pairing_nearby, list_proximity_pair_indexes, read_unit_postings,
    PhraseCandidate, MAX_PAIR_DISTANCE,
 };
-use crate::query::request::{MatchDetails, NormalizedRequest};
+use crate::query::request::{MatchDetails, NormalizedRequest, WordLimit};
 use crate::query::segment_state::SegmentState;
 use crate::schema::index_schema::{IndexSchema, Unit, Variant};
 
@@ -183,7 +184,8 @@ pub async fn plan_match_details(
    details: &MatchDetails,
    held_tokens: &Tokens,
 ) -> Result<MatchPlan> {
-   let mut variants: Vec<&String> = request.tokens.keys().collect();
+   let mut variants: Vec<&String> =
+      request.tokens.iter().filter(|(_, positions)| !positions.is_empty()).map(|(variant, _)| variant).collect();
 
    variants.sort();
 
@@ -197,15 +199,9 @@ pub async fn plan_match_details(
          configs.filter(|(_, config)| config.pairs_of.is_none()).map(move |(variant, config)| (field, variant, config, text.unit))
       })
       .collect();
-   let ranking = details.word_limit.as_ref().map(|limit| {
-      let unit = schema.as_text(&limit.field).map_or(Unit::Document, |text| text.unit);
-
-      (format!("{}.{}", limit.field, limit.variant), &limit.variant, unit, limit.max_words)
-   });
+   let ranking = details.word_limit.as_ref().map(|limit| (format!("{}.{}", limit.field, limit.variant), &limit.variant));
    let looked_up = measured.iter().map(|(field, variant, _, _)| (format!("{field}.{variant}"), *variant));
-   let terms =
-      list_term_entries(segments, looked_up.chain(ranking.iter().map(|(name, variant, _, _)| (name.clone(), *variant))), held_tokens)
-         .await?;
+   let terms = list_term_entries(segments, looked_up.chain(ranking), held_tokens).await?;
    let mut plan = MatchPlan {
       fields: Vec::new(),
       words: HashMap::new(),
@@ -224,18 +220,19 @@ pub async fn plan_match_details(
          },
       },
    };
-   let kept = ranking.map(|(name, variant, unit, max_words)| list_kept_indexes(&plan, &request.tokens[variant], &name, unit, max_words));
+   let kept = details.word_limit.as_ref().map(|limit| {
+      let unit = schema.as_text(&limit.field).map_or(Unit::Document, |text| text.unit);
+
+      list_kept_words(&plan, &request.tokens[&limit.variant], limit, unit)
+   });
 
    for variant in &variants {
       let tokens = &request.tokens[variant.as_str()];
-      // A word is kept when any index it holds is kept, since another variant can keep two
-      // words apart that this one joins.
-      let is_kept = |index: &usize| {
-         kept
-            .as_ref()
-            .is_none_or(|kept| kept.iter().any(|&other| tokens.get(other).is_some_and(|token| token.is_same_word(&tokens[*index]))))
+      let words = list_distinct_word_indexes(tokens);
+      let (indexes, omitted) = match (&details.word_limit, &kept) {
+         (Some(limit), Some(kept)) => limit_words(tokens, words, variant, limit, kept),
+         _ => (words, Vec::new()),
       };
-      let (indexes, omitted): (Vec<usize>, Vec<usize>) = list_distinct_word_indexes(tokens).into_iter().partition(is_kept);
       let neighbors = list_neighbors(tokens, &indexes, request.phrase.max_empty_between);
 
       if is_pairing_nearby(indexes.len()) {
@@ -297,14 +294,84 @@ pub async fn plan_match_details(
    Ok(plan)
 }
 
-/// The request indexes the word limit keeps: the words of the ranking variant with the
-/// largest weights in the ranking field variant, ties to the lower index.
-fn list_kept_indexes(plan: &MatchPlan, tokens: &[TokenPosition], field_variant: &str, unit: Unit, max_words: usize) -> HashSet<usize> {
+/// A word of the ranking variant that the word limit keeps.
+struct KeptWord {
+   index: usize,
+
+   /// The span of each position that holds the word.
+   spans: Vec<[u32; 2]>,
+}
+
+/// The words of the ranking variant that the word limit keeps: those with the largest
+/// weights in the ranking field variant, ties to the lower index, the heaviest first.
+fn list_kept_words(plan: &MatchPlan, tokens: &[TokenPosition], limit: &WordLimit, unit: Unit) -> Vec<KeptWord> {
+   let field_variant = format!("{}.{}", limit.field, limit.variant);
+   let word_spans = group_word_spans(tokens, &limit.spans[&limit.variant]);
    let mut ranked: Vec<(usize, f64)> =
-      list_distinct_word_indexes(tokens).into_iter().map(|index| (index, plan.get_weight(field_variant, &tokens[index], unit))).collect();
+      list_distinct_word_indexes(tokens).into_iter().map(|index| (index, plan.get_weight(&field_variant, &tokens[index], unit))).collect();
 
    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-   ranked.into_iter().take(max_words).map(|(index, _)| index).collect()
+   ranked
+      .into_iter()
+      .take(limit.max_words)
+      .map(|(index, _)| KeptWord { index, spans: word_spans[&tokens[index].get_word_key()].clone() })
+      .collect()
+}
+
+/// The span of each position that holds a word, in position order, by the word's key.
+fn group_word_spans<'a>(tokens: &'a [TokenPosition], spans: &[Span]) -> HashMap<Vec<&'a str>, Vec<[u32; 2]>> {
+   let mut groups: HashMap<Vec<&str>, Vec<[u32; 2]>> = HashMap::new();
+
+   for (token, span) in tokens.iter().zip(spans) {
+      if let Some(span) = span {
+         groups.entry(token.get_word_key()).or_default().push(*span);
+      }
+   }
+
+   groups
+}
+
+fn is_overlap(first: &[u32; 2], second: &[u32; 2]) -> bool {
+   first[0] < second[1] && second[0] < first[1]
+}
+
+/// Split a variant's words, as indexes, into those that the limit keeps and those that it
+/// leaves out. Variants can cut the same text into words at different places, so a variant
+/// over the limit keeps the words that share text with a kept word of the ranking variant,
+/// and a variant within the limit keeps every word.
+fn limit_words(
+   tokens: &[TokenPosition],
+   words: Vec<usize>,
+   variant: &str,
+   limit: &WordLimit,
+   kept: &[KeptWord],
+) -> (Vec<usize>, Vec<usize>) {
+   if words.len() <= limit.max_words {
+      return (words, Vec::new());
+   }
+
+   if variant == limit.variant {
+      return words.into_iter().partition(|index| kept.iter().any(|word| word.index == *index));
+   }
+
+   let word_spans = group_word_spans(tokens, &limit.spans[variant]);
+   // A kept word can be at more than one place of the text. The words at its first place
+   // come before those at a later one, so that variants with the same word at each index
+   // keep the same indexes.
+   let get_rank = |index: usize| {
+      let own = &word_spans[&tokens[index].get_word_key()];
+      let is_shared = |span: &[u32; 2]| own.iter().any(|other| is_overlap(span, other));
+      let first = kept.iter().position(|word| word.spans.first().is_some_and(is_shared));
+      let later = || kept.iter().position(|word| word.spans.iter().any(is_shared));
+
+      first.map(|rank| (false, rank)).or_else(|| later().map(|rank| (true, rank)))
+   };
+   let mut sharing: Vec<((bool, usize), usize)> = words.iter().filter_map(|&index| Some((get_rank(index)?, index))).collect();
+
+   sharing.sort_unstable();
+   sharing.truncate(limit.max_words);
+
+   words.into_iter().partition(|index| sharing.iter().any(|(_, other)| other == index))
 }
 
 /// Look up, in every segment, each token that can hold a word of each field variant.

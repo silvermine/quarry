@@ -233,6 +233,16 @@ fn repair_words(vocabulary: &Vocabulary, rewritten: &mut Rewritten, scope: &Face
 
       match rewrite.reason {
          RewriteReason::Missing => {
+            let limit = request.match_details.as_mut().and_then(|details| details.word_limit.as_mut());
+
+            // Each part of a split has the span of the typed word: the unit of a span is the
+            // caller's, and a token can differ from its text, so there is no safe place to cut.
+            if let Some(spans) = limit.and_then(|limit| limit.spans.get_mut(&repair.variant)) {
+               let span = spans[rewrite.position];
+
+               spans.splice(rewrite.position..=rewrite.position, vec![span; words.len()]);
+            }
+
             tokens.splice(rewrite.position..=rewrite.position, words);
          }
          _ => {
