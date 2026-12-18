@@ -663,7 +663,7 @@ into a vector.
 | `searchAfter` | A sorted page's cursor: the `sort` of the last hit of the previous page ([Sort](#sort)) | None |
 | `collapse` | `{ "field": ... }`, a fast keyword field: return one result per value of it ([Collapse](#collapse)) | None |
 | `highlight` | `{}`, or `{ "fields": [...] }` naming text fields: report where each returned hit holds the query's words ([Highlights](#highlights)) | No highlights; with `{}`, the searched `fields` |
-| `matchDetails` | `{}`, or an object with `fields` (text fields), and `maxWords` (1 to 64) with `rankBy` (a `field.variant`): measure how each returned hit matches the query's words ([Match details](#match-details)) | No details; with `{}`, the searched `fields` then the fields of each `wordLists` entry, and every word |
+| `matchDetails` | `{}`, or an object with `fields` (text fields), and `maxWords` (1 to 64) with `rankBy` (a `field.variant`) and, optionally, `spans`: measure how each returned hit matches the query's words ([Match details](#match-details)) | No details; with `{}`, the searched `fields` then the fields of each `wordLists` entry, and every word |
 | `claims` | The caller's permission claims ([Permissions](formats/permissions.md)) | None |
 | `phrase.enabled` | Whether to run the phrase rescore | `queryDefaults.phraseEnabled`, `true` by default |
 | `phrase.window` | How many top fused candidates the phrase rescore examines | `queryDefaults.rescoreWindow` |
@@ -1059,12 +1059,50 @@ child has `coverage` 0 for that field and no other measure.
 **The words.** The words of a variant are the distinct words of its tokens, in order of
 first occurrence, as the [phrase rescore](ranking.md#proximity-mode) and
 [field matching](ranking.md#field-matching) count them. A field holds a word when it holds
-any of its alternatives, or a one-word [synonym](synonyms.md) of it. With `maxWords`, the
-measures use only the `maxWords` words with the largest weights in the `rankBy` field
-variant, ties to the lower index. Each variant keeps a word when the limit keeps any index
-that the word holds: a variant that joins two words of the `rankBy` variant keeps the
-joined word when either is kept. A word that is left out also breaks the neighbor pairs
-that it is in.
+any of its alternatives, or a one-word [synonym](synonyms.md) of it.
+
+**The word limit.** With `maxWords`, the measures use at most `maxWords` words of each
+variant:
+
+   * A variant with at most `maxWords` words keeps all of them.
+   * The `rankBy` variant keeps its words with the largest weights in the `rankBy` field
+     variant, ties to the lower index.
+   * Each other variant over the limit keeps the words that share text with a word that
+     the `rankBy` variant keeps, at most `maxWords` of them. The words at the first place
+     of a kept word come before the words at a later place of any kept word. In each of
+     the two groups, the words of the heaviest kept word come first, then the lower index.
+
+Thus a variant over the limit keeps words only from the parts of the query that the
+`rankBy` variant keeps, also when one variant joins the words that another keeps apart. It
+does not always keep words from all of those parts: in a variant with many small words,
+such as characters, the words in one heavy word can fill the limit. A word that is left
+out also breaks the neighbor pairs that it is in.
+
+Without `spans`, two words share text when they have an index in common. This rule is
+right when each variant has the same word at the same index. Variants that cut the text
+into different words, such as characters and dictionary words, do not line up by index.
+For these variants, send `matchDetails.spans`: for each variant of `tokens`, the
+`[start, end]` of each position in the text of the query, and `null` at an empty position.
+For the query `blue bird ferry`, where one variant joins the first two words:
+
+```json
+"tokens": { "exact": [ "blue", "bird", "ferry" ], "joined": [ "bluebird", "ferry" ] },
+"matchDetails": {
+   "maxWords": 1,
+   "rankBy": "body.exact",
+   "spans": { "exact": [ [ 0, 4 ], [ 5, 9 ], [ 10, 15 ] ], "joined": [ [ 0, 9 ], [ 10, 15 ] ] }
+}
+```
+
+When `bird` is the heaviest word of `exact`, `joined` keeps `bluebird`. Without the spans,
+`joined` would keep `ferry`, the word at the index of `bird`.
+
+The rules of the lists are those of the [spans of a document](producers.md#spans), except
+that `start` must be less than `end`. The caller chooses the unit of the offsets, and all
+the variants must use the same unit and the same text. After a
+[repair](#wildcards-and-repair) splits a word, each part has the span of the whole word
+that it replaced. An engine that does not know the option refuses a request that sends it,
+so upgrade the engines before the clients send it.
 
 **The weights.** The weight of a word in a field variant is its IDF over the whole index,
 as stored: ln(1 + (N − df + 0.5) / (df + 0.5)), where df is the sum over the segments of

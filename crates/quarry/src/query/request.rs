@@ -11,6 +11,7 @@ use crate::formats::document_store::Tokens;
 use crate::formats::fast_values::FastValueKind;
 pub use crate::formats::permissions::Claim;
 use crate::formats::permissions::MAX_ATTRIBUTES;
+use crate::formats::spans::{find_span_problem, SpanList};
 use crate::formats::token_position::{has_no_tokens, TokenPosition};
 use crate::producer::format::decode_lenient_base64;
 use crate::query::sort::SortScalar;
@@ -123,6 +124,8 @@ pub struct MatchDetailsInput {
    pub max_words: Option<f64>,
    #[serde(default)]
    pub rank_by: Option<String>,
+   #[serde(default)]
+   pub spans: Option<IndexMap<String, SpanList>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -811,6 +814,10 @@ pub struct WordLimit {
    pub max_words: usize,
    pub field: String,
    pub variant: String,
+
+   /// Where each position of each variant's tokens is in the text of the query: the
+   /// caller's spans, or else the index of the position, as the variants line up then.
+   pub spans: IndexMap<String, SpanList>,
 }
 
 /// The most words match details can be limited to.
@@ -844,14 +851,68 @@ fn resolve_match_details(
 
    let word_limit = match (input.max_words, &input.rank_by) {
       (None, None) => None,
-      (Some(max_words), Some(rank_by)) => Some(resolve_word_limit(max_words, rank_by, schema, tokens)?),
+      (Some(max_words), Some(rank_by)) => {
+         let spans = resolve_token_spans(input.spans.as_ref(), tokens)?;
+
+         Some(resolve_word_limit(max_words, rank_by, spans, schema, tokens)?)
+      }
       _ => return Err(invalid("matchDetails needs maxWords and rankBy together")),
    };
+
+   if word_limit.is_none() && input.spans.is_some() {
+      return Err(invalid("matchDetails.spans needs maxWords"));
+   }
 
    Ok(Some(MatchDetails { fields: measured, word_limit }))
 }
 
-fn resolve_word_limit(max_words: f64, rank_by: &str, schema: &IndexSchema, tokens: &Tokens) -> Result<WordLimit> {
+/// Resolve `matchDetails.spans`: the spans of each variant that has tokens, checked, or the
+/// index of each position when the request sends none.
+fn resolve_token_spans(spans: Option<&IndexMap<String, SpanList>>, tokens: &Tokens) -> Result<IndexMap<String, SpanList>> {
+   let Some(spans) = spans else {
+      let get_index_span = |(index, token): (usize, &TokenPosition)| (!token.is_empty()).then_some([index as u32, index as u32 + 1]);
+
+      return Ok(tokens
+         .iter()
+         .map(|(variant, positions)| (variant.clone(), positions.iter().enumerate().map(get_index_span).collect()))
+         .collect());
+   };
+
+   if let Some(variant) = spans.keys().find(|variant| !tokens.contains_key(*variant)) {
+      return Err(invalid(format!("matchDetails.spans names a variant the request sends no tokens for: {variant}")));
+   }
+
+   let mut resolved = IndexMap::new();
+
+   for (variant, positions) in tokens.iter().filter(|(_, positions)| !positions.is_empty()) {
+      let Some(list) = spans.get(variant) else {
+         return Err(invalid(format!("matchDetails.spans needs the spans of each variant of tokens: {variant}")));
+      };
+
+      let name = format!("matchDetails.spans.{variant}");
+
+      if let Some(problem) = find_span_problem(&name, positions, list) {
+         return Err(invalid(problem));
+      }
+
+      // A span with no text cannot share text with another.
+      if let Some(index) = list.iter().position(|span| span.is_some_and(|[start, end]| start == end)) {
+         return Err(invalid(format!("{name}[{index}] must have start < end")));
+      }
+
+      resolved.insert(variant.clone(), list.clone());
+   }
+
+   Ok(resolved)
+}
+
+fn resolve_word_limit(
+   max_words: f64,
+   rank_by: &str,
+   spans: IndexMap<String, SpanList>,
+   schema: &IndexSchema,
+   tokens: &Tokens,
+) -> Result<WordLimit> {
    let is_known = |field: &str, variant: &str| schema.as_text(field).is_some_and(|text| text.variants.contains_key(variant));
    let Some((field, variant)) = rank_by.rsplit_once('.').filter(|(field, variant)| is_known(field, variant)) else {
       return Err(invalid(format!("matchDetails.rankBy must name a text field's variant as field.variant: {rank_by}")));
@@ -865,7 +926,7 @@ fn resolve_word_limit(max_words: f64, rank_by: &str, schema: &IndexSchema, token
       return Err(invalid(format!("matchDetails.rankBy names a variant the request sends no tokens for: {variant}")));
    }
 
-   Ok(WordLimit { max_words: max_words as usize, field: field.to_string(), variant: variant.to_string() })
+   Ok(WordLimit { max_words: max_words as usize, field: field.to_string(), variant: variant.to_string(), spans })
 }
 
 fn invalid(message: impl Into<String>) -> QuarryError {

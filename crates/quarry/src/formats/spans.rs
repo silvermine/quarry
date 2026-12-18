@@ -10,6 +10,7 @@ use crate::errors::{QuarryError, Result};
 use crate::formats::byte_reader::ByteReader;
 use crate::formats::byte_writer::ByteWriter;
 use crate::formats::header::{read_header, write_header, Magic, HEADER_SIZE};
+use crate::formats::token_position::TokenPosition;
 use crate::schema::canonical_json::JsJson;
 
 /// The span of one token position, or `None` for an empty position.
@@ -27,6 +28,24 @@ pub const UNITS_PER_GROUP: usize = 128;
 /// The largest start or end a span can have, so a delta between two starts fits a
 /// zigzag-encoded u32.
 pub const MAX_SPAN_OFFSET: u32 = i32::MAX as u32;
+
+/// Say what is wrong with the spans of a list of tokens; `None` when the spans are right.
+/// The tokens need one span for each position, `None` exactly where the position is empty.
+/// `name` is what the sender calls the list.
+pub fn find_span_problem(name: &str, tokens: &[TokenPosition], spans: &[Span]) -> Option<String> {
+   if spans.len() != tokens.len() {
+      return Some(format!("{name} has {} spans for {} token positions", spans.len(), tokens.len()));
+   }
+
+   tokens.iter().zip(spans).enumerate().find_map(|(index, (token, span))| match (token.is_empty(), span) {
+      (true, Some(_)) => Some(format!("{name}[{index}] must be null, because its position is empty")),
+      (false, None) => Some(format!("{name}[{index}] must be a span, because its position holds a token")),
+      (false, Some([start, end])) if start > end || *end > MAX_SPAN_OFFSET => {
+         Some(format!("{name}[{index}] must have start <= end, and end at most {MAX_SPAN_OFFSET}"))
+      }
+      _ => None,
+   })
+}
 
 /// The name a span store lists a field variant under.
 pub fn get_span_field_name(field: &str, variant: &str) -> String {

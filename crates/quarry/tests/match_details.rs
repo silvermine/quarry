@@ -212,6 +212,13 @@ async fn match_details_need_text_fields_and_a_whole_word_limit() {
       json!({ "maxWords": 2 }),
       json!({ "maxWords": 0, "rankBy": "title.exact" }),
       json!({ "maxWords": 2, "rankBy": "title.loose" }),
+      json!({ "spans": { "exact": [ [ 0, 5 ] ] } }),
+      json!({ "maxWords": 2, "rankBy": "title.exact", "spans": {} }),
+      json!({ "maxWords": 2, "rankBy": "title.exact", "spans": { "exact": [] } }),
+      json!({ "maxWords": 2, "rankBy": "title.exact", "spans": { "exact": [ null ] } }),
+      json!({ "maxWords": 2, "rankBy": "title.exact", "spans": { "exact": [ [ 5, 0 ] ] } }),
+      json!({ "maxWords": 2, "rankBy": "title.exact", "spans": { "exact": [ [ 5, 5 ] ] } }),
+      json!({ "maxWords": 2, "rankBy": "title.exact", "spans": { "exact": [ [ 0, 5 ] ], "loose": [ [ 0, 5 ] ] } }),
    ] {
       let request = json!({ "index": "test", "tokens": tokens, "matchDetails": details });
 
@@ -342,4 +349,150 @@ async fn alternatives_long_requests_and_child_fields_follow_their_own_rules() {
    // A child-unit field counts children: one of one holds "fast".
    assert_near(&summary["words"][0]["weights"]["body.exact"], get_idf(1.0, 1.0), 1e-12);
    assert_eq!(get_field(&get_fields(&response, "base"), "body")["coverage"], json!(1.0));
+}
+
+/// The indexes of a variant's words in a list of the summary.
+fn list_indexes(summary: &Value, list: &str, variant: &str) -> Vec<u64> {
+   let words = summary[list].as_array().into_iter().flatten();
+
+   words.filter(|word| word["variant"] == variant).map(|word| word["index"].as_u64().unwrap()).collect()
+}
+
+async fn summarize_words(engine: &Engine, tokens: Value, details: Value) -> Value {
+   let request = json!({ "tokens": tokens, "fields": [ "title" ], "matchDetails": details });
+
+   serde_json::to_value(&search(engine, request).await.match_details).unwrap()
+}
+
+#[tokio::test]
+async fn a_variant_within_the_word_limit_keeps_every_word() {
+   let engine = build_two_segments().await;
+   // "stem" joins the words that "exact" keeps apart, so its second word has an index
+   // that "exact" has no word at.
+   let tokens = json!({ "exact": [ "fa", "st", null, "fer", "ry" ], "stem": [ "fast", null, "ferry" ] });
+   let summary = summarize_words(&engine, tokens, json!({ "maxWords": 4, "rankBy": "title.exact" })).await;
+
+   assert_eq!(list_indexes(&summary, "words", "exact"), vec![0, 1, 3, 4]);
+   assert_eq!(list_indexes(&summary, "words", "stem"), vec![0, 2]);
+   assert!(summary.get("omitted").is_none());
+
+   // Two words that "stem" joins are two words of "exact", and it is within the limit.
+   let tokens = json!({ "exact": [ "running", "runs" ], "stem": [ "run", "run" ] });
+   let summary = summarize_words(&engine, tokens, json!({ "maxWords": 2, "rankBy": "title.stem" })).await;
+
+   assert_eq!(list_indexes(&summary, "words", "exact"), vec![0, 1]);
+   assert!(summary.get("omitted").is_none());
+}
+
+#[tokio::test]
+async fn variants_over_the_word_limit_keep_the_same_parts_of_the_query() {
+   let engine = build_two_segments().await;
+   // "exact" cuts the text into "runs", "slow", "fast", "ferry", of which the last two are
+   // the rarest, and "stem" into "r", "unss", "low", "fastfer", "ry".
+   let tokens = json!({ "exact": [ "runs", "slow", "fast", "ferry" ], "stem": [ "r", "unss", "low", "fastfer", "ry" ] });
+   let spans = json!({
+      "exact": [ [ 0, 4 ], [ 4, 8 ], [ 8, 12 ], [ 12, 17 ] ],
+      "stem": [ [ 0, 1 ], [ 1, 5 ], [ 5, 8 ], [ 8, 15 ], [ 15, 17 ] ],
+   });
+   let details = json!({ "maxWords": 2, "rankBy": "title.exact", "spans": spans });
+   let summary = summarize_words(&engine, tokens.clone(), details).await;
+
+   assert_eq!(list_indexes(&summary, "words", "exact"), vec![2, 3]);
+   assert_eq!(list_indexes(&summary, "words", "stem"), vec![3, 4]);
+   assert_eq!(list_indexes(&summary, "omitted", "stem"), vec![0, 1, 2]);
+
+   // Without spans, the variants line up by index.
+   let summary = summarize_words(&engine, tokens, json!({ "maxWords": 2, "rankBy": "title.exact" })).await;
+
+   assert_eq!(list_indexes(&summary, "words", "stem"), vec![2, 3]);
+}
+
+#[tokio::test]
+async fn no_variant_keeps_more_words_than_the_limit() {
+   let engine = build_two_segments().await;
+   // Each "stem" word shares text with the one word that "exact" keeps, or the next.
+   let tokens = json!({ "exact": [ "ferry", "runs" ], "stem": [ "ru", "ns", "fe", "rr", "y" ] });
+   let spans = json!({ "exact": [ [ 4, 9 ], [ 0, 4 ] ], "stem": [ [ 0, 2 ], [ 2, 4 ], [ 4, 6 ], [ 6, 8 ], [ 8, 9 ] ] });
+   let summary = summarize_words(&engine, tokens, json!({ "maxWords": 4, "rankBy": "title.exact", "spans": spans })).await;
+
+   // The words of "ferry", the rarer word, come first; "runs" fills what is left.
+   assert_eq!(list_indexes(&summary, "words", "exact"), vec![0, 1]);
+   assert_eq!(list_indexes(&summary, "words", "stem"), vec![0, 2, 3, 4]);
+   assert_eq!(list_indexes(&summary, "omitted", "stem"), vec![1]);
+}
+
+#[tokio::test]
+async fn variants_that_line_up_keep_the_first_word_of_each_kept_form() {
+   let engine = build_two_segments().await;
+   // "stem" gives one form to two words of "exact", and keeps that form and "fast". The
+   // second of the two words does not push out "fast".
+   let tokens = json!({ "exact": [ "ferry", "ferries", "fast" ], "stem": [ "ferry", "ferry", "fast" ] });
+   let summary = summarize_words(&engine, tokens, json!({ "maxWords": 2, "rankBy": "title.stem" })).await;
+
+   assert_eq!(list_indexes(&summary, "words", "stem"), vec![0, 2]);
+   assert_eq!(list_indexes(&summary, "words", "exact"), vec![0, 2]);
+   assert_eq!(list_indexes(&summary, "omitted", "exact"), vec![1]);
+}
+
+#[tokio::test]
+async fn spans_go_with_empty_positions_and_alternatives() {
+   let engine = build_two_segments().await;
+   // "ferry" is the rarest word, and has an alternative in "stem".
+   let tokens = json!({
+      "exact": [ "runs", null, "ferry" ],
+      "stem": [ "ru", "ns", null, [ "fer", "ferries" ], [ "ferries", "fer" ], "ry" ],
+   });
+   let spans = json!({
+      "exact": [ [ 0, 4 ], null, [ 5, 10 ] ],
+      "stem": [ [ 0, 2 ], [ 2, 4 ], null, [ 5, 8 ], [ 11, 14 ], [ 8, 10 ] ],
+   });
+   let summary = summarize_words(&engine, tokens, json!({ "maxWords": 1, "rankBy": "title.exact", "spans": spans })).await;
+
+   assert_eq!(list_indexes(&summary, "words", "exact"), vec![2]);
+   assert_eq!(list_indexes(&summary, "words", "stem"), vec![3]);
+   assert_eq!(list_indexes(&summary, "omitted", "stem"), vec![0, 1, 5]);
+}
+
+#[tokio::test]
+async fn words_at_the_first_place_of_a_kept_word_come_before_those_at_a_later_place() {
+   let engine = build_two_segments().await;
+   // "exact" keeps "ferry", the rarest word, at two places, and "fast".
+   let tokens = json!({ "exact": [ "ferry", "ferry", "fast", "runs" ], "stem": [ "a", "b", "c", "d" ] });
+   let spans = json!({
+      "exact": [ [ 0, 5 ], [ 6, 11 ], [ 12, 16 ], [ 17, 21 ] ],
+      "stem": [ [ 6, 11 ], [ 12, 16 ], [ 0, 5 ], [ 17, 21 ] ],
+   });
+   let details = |max_words: usize| json!({ "maxWords": max_words, "rankBy": "title.exact", "spans": spans });
+   let summary = summarize_words(&engine, tokens.clone(), details(2)).await;
+
+   assert_eq!(list_indexes(&summary, "words", "exact"), vec![0, 2]);
+   assert_eq!(list_indexes(&summary, "words", "stem"), vec![1, 2]);
+
+   // A word at a later place fills the room that is left.
+   let tokens = json!({ "exact": [ "ferry", "ferry", "fast", "runs" ], "stem": [ "a", "b", "d", "e" ] });
+   let spans = json!({
+      "exact": [ [ 0, 5 ], [ 6, 11 ], [ 12, 16 ], [ 17, 21 ] ],
+      "stem": [ [ 6, 11 ], [ 12, 16 ], [ 17, 19 ], [ 19, 21 ] ],
+   });
+   let summary = summarize_words(&engine, tokens, json!({ "maxWords": 2, "rankBy": "title.exact", "spans": spans })).await;
+
+   assert_eq!(list_indexes(&summary, "words", "stem"), vec![0, 1]);
+}
+
+#[tokio::test]
+async fn a_variant_with_only_empty_positions_is_not_measured_and_needs_no_spans() {
+   let engine = build_two_segments().await;
+   let tokens = json!({ "exact": [ "ferry" ], "stem": [ null ] });
+   let response = search(&engine, json!({ "tokens": tokens, "fields": [ "title" ], "matchDetails": {} })).await;
+   let fields = get_fields(&response, "base");
+
+   assert_eq!(fields.as_array().unwrap().iter().map(|details| &details["variant"]).collect::<Vec<_>>(), vec![&json!("exact")]);
+
+   for spans in [json!({ "exact": [ [ 0, 5 ] ] }), json!({ "exact": [ [ 0, 5 ] ], "stem": [ null ] })] {
+      let details = json!({ "maxWords": 1, "rankBy": "title.exact", "spans": spans });
+      let summary = summarize_words(&engine, tokens.clone(), details).await;
+
+      assert_eq!(list_indexes(&summary, "words", "exact"), vec![0]);
+      assert_eq!(list_indexes(&summary, "words", "stem"), Vec::<u64>::new());
+   }
 }
