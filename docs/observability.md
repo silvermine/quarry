@@ -150,6 +150,36 @@ against a local index would produce this record (the values are only examples):
 }
 ```
 
+## Failure lines
+
+Lambda reports the error of a failed invocation only to its caller, and an asynchronous
+invocation has no caller that waits. Thus, before an error of the build, task, gc, or
+mirror host fails an invocation, the host writes one JSON line to its log:
+
+```json
+{ "failed": "build", "indexId": "articles", "error": "corrupt data: not a manifest" }
+```
+
+| Field | Meaning |
+| --- | --- |
+| `failed` | The work that failed: `build`, `rollback`, `sweep` (finding the indexes to build, or sending their messages), `task`, `gc`, or `mirror` |
+| `indexId` | The index; omitted when the failure is not that of one index |
+| `error` | The text of the error |
+
+When an invocation works on many indexes, each index that fails has its own line. Thus one
+filter on the field `failed` finds every error that these hosts return. Two results have
+no failure line, because they are not such errors:
+
+   * A `QuarryYield`, which is [not a failure](run-modes.md#the-build-host).
+   * A build record with the outcome `failed`, from a rollback or from a build without a
+     queue. The invocation succeeds and returns the record.
+
+The mirror host also logs its [record and metrics](mirror.md#the-lambda-host) when the
+mirror of an index fails.
+
+The query host answers a caller that waits, so it writes no failure line. It writes the
+text of a storage or network error to its log, because it keeps that text from the caller.
+
 ## Sinks
 
 **Planned, not built:** every sink in this section. Today, the `quarry` command prints

@@ -35,7 +35,7 @@ use tokio::time::Instant;
 use crate::build_queue::{list_bodies, plan_next, plan_yield, BuildQueue, BuildRequest, Message, SqsQueue};
 use crate::invocation::{Invocation, LambdaInvoker, TaskInvoker};
 use crate::walk::{list_notified_indexes, YIELD_ERROR};
-use crate::{diagnostic, failure, Settings};
+use crate::{diagnostic, failure, log_and_fail, log_failure, Settings};
 
 const CHANGES_PREFIX: &str = "changes/";
 
@@ -133,18 +133,22 @@ impl BuildHost {
       let invocation = Invocation::new(self.invoker.clone(), self.max_tasks, Instant::now() + time);
 
       if let Some(rollback) = payload.get("rollback") {
-         let request: RollbackEvent =
-            serde_json::from_value(rollback.clone()).map_err(|err| failure(format!("not a rollback request: {err}")))?;
-         let record = self.make_engine(Arc::new(invocation)).rollback(&request.index, request.epoch).await.map_err(failure)?;
+         let request: RollbackEvent = serde_json::from_value(rollback.clone()).map_err(|err| {
+            log_failure("rollback", None, &err);
+            failure(format!("not a rollback request: {err}"))
+         })?;
+         let index = Some(request.index.as_str());
+         let engine = self.make_engine(Arc::new(invocation));
+         let record = engine.rollback(&request.index, request.epoch).await.map_err(log_and_fail("rollback", index))?;
 
-         return serde_json::to_value(&record).map_err(failure);
+         return serde_json::to_value(&record).map_err(log_and_fail("rollback", index));
       }
 
       let bodies = list_bodies(&payload);
 
       match &self.queue {
          Some(queue) => self.handle_with_queue(queue.as_ref(), bodies.unwrap_or_else(|| vec![payload]), invocation.without_waits()).await,
-         None if bodies.is_some() => Err(failure("the event is from a queue, and BUILD_QUEUE_URL is not set")),
+         None if bodies.is_some() => Err(log_and_fail("build", None)("the event is from a queue, and BUILD_QUEUE_URL is not set")),
          None => self.build_all(&payload, invocation).await,
       }
    }
@@ -191,26 +195,30 @@ impl BuildHost {
       let mut requests = requests.into_iter();
 
       while let Some(request) = requests.next() {
+         let index = Some(request.index.as_str());
          let mut built = Vec::new();
          let ended = engine.build_into(&request.index, &mut built).await;
 
          records.extend(built.iter().map(|record| serde_json::to_value(record).unwrap_or_default()));
 
          let next = match ended {
-            Ok(()) => plan_next(&request, &built).map_err(failure)?,
+            Ok(()) => plan_next(&request, &built).map_err(log_and_fail("build", index))?,
             Err(err) if invocation.has_yielded() => {
                println!("{}", json!({ "yielded": request.index, "round": request.round, "reason": err.to_string() }));
 
-               let next = plan_yield(&request, invocation.has_progress()).map_err(failure)?;
+               let next = plan_yield(&request, invocation.has_progress()).map_err(log_and_fail("build", index))?;
                let rest = requests.map(|request| Message { request, delay_seconds: 0 });
 
-               return queue.send(std::iter::once(next).chain(rest).collect()).await.map_err(failure);
+               return queue.send(std::iter::once(next).chain(rest).collect()).await.map_err(log_and_fail("build", index));
             }
-            Err(err) => return Err(failure(format!("build of {} failed: {err}", request.index))),
+            Err(err) => {
+               log_failure("build", index, &err);
+               return Err(failure(format!("build of {} failed: {err}", request.index)));
+            }
          };
 
          if let Some(next) = next {
-            queue.send(vec![next]).await.map_err(failure)?;
+            queue.send(vec![next]).await.map_err(log_and_fail("build", index))?;
          }
       }
 
@@ -220,7 +228,7 @@ impl BuildHost {
    /// Send a message for each index that has work, or that cannot be looked at, so that its
    /// own message shows why.
    async fn send_sweep(&self, queue: &dyn BuildQueue, engine: &Engine) -> std::result::Result<Value, Diagnostic> {
-      let indexes = list_index_ids(&*self.durable, CHANGES_PREFIX).await.map_err(failure)?;
+      let indexes = list_index_ids(&*self.durable, CHANGES_PREFIX).await.map_err(log_and_fail("sweep", None))?;
       let messages: Vec<Message> = futures::stream::iter(indexes)
          .map(|index| async move {
             let has_work = engine.has_build_work(&index).await.unwrap_or(true);
@@ -233,7 +241,7 @@ impl BuildHost {
          .await;
       let sent = json!({ "sent": messages.len() });
 
-      queue.send(messages).await.map_err(failure)?;
+      queue.send(messages).await.map_err(log_and_fail("sweep", None))?;
       println!("{sent}");
       Ok(sent)
    }
@@ -241,7 +249,7 @@ impl BuildHost {
    async fn build_all(&self, payload: &Value, invocation: Invocation) -> std::result::Result<Value, Diagnostic> {
       let invocation = Arc::new(invocation);
       let engine = self.make_engine(invocation.clone());
-      let indexes = self.list_indexes(payload).await.map_err(failure)?;
+      let indexes = self.list_indexes(payload).await.map_err(log_and_fail("sweep", None))?;
       let mut records = Vec::new();
       let mut errors = Vec::new();
 
@@ -260,7 +268,10 @@ impl BuildHost {
                println!("{}", Value::Array(records));
                return Err(diagnostic(YIELD_ERROR, err));
             }
-            Err(err) => errors.push(format!("build of {index} failed: {err}")),
+            Err(err) => {
+               log_failure("build", Some(&index), &err);
+               errors.push(format!("build of {index} failed: {err}"));
+            }
          }
       }
 
@@ -301,6 +312,7 @@ mod tests {
 
       use async_trait::async_trait;
       use quarry::build::rebuild_job::RebuildTask;
+      use quarry::errors::QuarryError;
       use quarry::producer::producer::{IndexState, Producer};
       use quarry::schema::index_schema::parse_index_schema;
       use quarry::storage::create_with_confirmation::create_with_confirmation;
@@ -309,6 +321,7 @@ mod tests {
 
       use super::*;
       use crate::invocation::Invoked;
+      use crate::testing::{take_lines, BrokenStore, ForgetfulStore};
 
       const MINUTE: Duration = Duration::from_secs(60);
 
@@ -396,6 +409,22 @@ mod tests {
             replace.commit().await.unwrap();
          }
 
+         /// Build the index, then give it a transaction whose epoch another builder claims.
+         async fn load_claimed(&self, index: &str) {
+            self.load(index, 1).await;
+            self.handle(json!({ "index": index }), 15 * MINUTE).await;
+
+            let mut change = Producer::new(self.store.clone()).begin(index).await.unwrap();
+
+            change.upsert_value(&json!({ "id": "new", "fields": { "title": { "exact": [ "ferry" ] } } }), None).unwrap();
+            change.commit().await.unwrap();
+
+            let key = format!("indexes/{index}/claims/000000000002-000.json");
+            let claim = br#"{ "builder": "other", "nonce": "00", "kind": "delta" }"#;
+
+            create_with_confirmation(&*self.store, &key, claim.to_vec().into()).await.unwrap();
+         }
+
          async fn get_state(&self, index: &str) -> IndexState {
             Producer::new(self.store.clone()).index_status(index, None).await.unwrap().state
          }
@@ -475,17 +504,7 @@ mod tests {
       async fn comes_back_when_the_lease_of_another_builder_ends() {
          let harness = Harness::new();
 
-         harness.load("news", 1).await;
-         harness.handle(json!({ "index": "news" }), 15 * MINUTE).await;
-
-         let mut change = Producer::new(harness.store.clone()).begin("news").await.unwrap();
-
-         change.upsert_value(&json!({ "id": "new", "fields": { "title": { "exact": [ "ferry" ] } } }), None).unwrap();
-         change.commit().await.unwrap();
-
-         let claim = br#"{ "builder": "other", "nonce": "00", "kind": "delta" }"#;
-
-         create_with_confirmation(&*harness.store, "indexes/news/claims/000000000002-000.json", claim.to_vec().into()).await.unwrap();
+         harness.load_claimed("news").await;
 
          // The lease of a delta is 600 and 300 seconds, which is also the longest delay.
          let sent = harness.handle(json!({ "index": "news" }), 15 * MINUTE).await;
@@ -534,6 +553,114 @@ mod tests {
 
          assert_eq!(counting.calls().len(), 0, "no request to storage");
          assert_eq!(harness.queue.take(), []);
+      }
+
+      struct BrokenQueue;
+
+      #[async_trait]
+      impl BuildQueue for BrokenQueue {
+         async fn send(&self, _: Vec<Message>) -> Result<()> {
+            Err(QuarryError::Other("no queue".to_string()))
+         }
+      }
+
+      #[tokio::test]
+      async fn a_failed_build_logs_its_index_and_its_error() {
+         let harness = Harness::new();
+         let direct = json!({ "index": "a/b" });
+         let queued = json!({ "Records": [ { "eventSource": "aws:sqs", "body": direct.to_string() } ] });
+         let from_queue = harness.host.handle_for(queued, MINUTE).await.unwrap_err();
+         let without = BuildHost { queue: None, ..harness.host };
+         let from_event = without.handle_for(direct, MINUTE).await.unwrap_err();
+
+         let lines = [from_queue, from_event].map(|failed| {
+            let error = failed.error_message.strip_prefix("build of a/b failed: ").unwrap();
+
+            json!({ "failed": "build", "indexId": "a/b", "error": error })
+         });
+
+         assert_eq!(take_lines(), lines);
+      }
+
+      #[tokio::test]
+      async fn a_build_whose_record_says_failed_is_logged() {
+         let harness = Harness::new();
+
+         harness.load("news", 1).await;
+
+         let host = BuildHost { serving: Arc::new(ForgetfulStore), has_one_bucket: false, ..harness.host };
+         let event = json!({ "Records": [ { "eventSource": "aws:sqs", "body": json!({ "index": "news" }).to_string() } ] });
+         let failed = host.handle_for(event, 15 * MINUTE).await.unwrap_err();
+
+         assert!(failed.error_message.contains("does not match the durable original"), "{}", failed.error_message);
+         assert_eq!(take_lines(), [json!({ "failed": "build", "indexId": "news", "error": failed.error_message })]);
+      }
+
+      #[tokio::test]
+      async fn a_build_with_too_many_rounds_is_logged() {
+         let harness = Harness::new();
+
+         harness.load("news", 22).await;
+
+         let body = json!({ "index": "news", "round": 99 });
+         let event = json!({ "Records": [ { "eventSource": "aws:sqs", "body": body.to_string() } ] });
+
+         harness.host.handle_for(event, MINUTE).await.unwrap_err();
+         assert_eq!(
+            take_lines(),
+            [json!({ "failed": "build", "indexId": "news", "error": "the build of news is not done after 100 rounds" })]
+         );
+      }
+
+      #[tokio::test]
+      async fn a_next_round_that_cannot_be_sent_is_logged() {
+         let harness = Harness::new();
+
+         harness.load_claimed("news").await;
+
+         let host = BuildHost { queue: Some(Arc::new(BrokenQueue)), ..harness.host };
+         let event = json!({ "Records": [ { "eventSource": "aws:sqs", "body": json!({ "index": "news" }).to_string() } ] });
+
+         host.handle_for(event, 15 * MINUTE).await.unwrap_err();
+         assert_eq!(take_lines(), [json!({ "failed": "build", "indexId": "news", "error": "no queue" })]);
+      }
+
+      #[tokio::test]
+      async fn every_other_fault_of_the_build_host_is_logged_too() {
+         let harness = Harness::new();
+
+         harness.load("news", 22).await;
+
+         let queued = |body: Value| json!({ "Records": [ { "eventSource": "aws:sqs", "body": body.to_string() } ] });
+         let host = BuildHost { queue: Some(Arc::new(BrokenQueue)), ..harness.host };
+
+         // The build yields, and cannot send what is left.
+         host.handle_for(queued(json!({ "index": "news" })), MINUTE).await.unwrap_err();
+         assert_eq!(take_lines(), [json!({ "failed": "build", "indexId": "news", "error": "no queue" })]);
+
+         host.handle_for(json!({ "detail-type": "Scheduled Event" }), MINUTE).await.unwrap_err();
+         assert_eq!(take_lines(), [json!({ "failed": "sweep", "error": "no queue" })]);
+
+         host.handle_for(json!({ "rollback": { "index": "a/b", "epoch": 1 } }), MINUTE).await.unwrap_err();
+         host.handle_for(json!({ "rollback": {} }), MINUTE).await.unwrap_err();
+
+         let lines = take_lines();
+
+         assert_eq!(lines.len(), 2, "{lines:?}");
+         assert_eq!((&lines[0]["failed"], &lines[0]["indexId"]), (&json!("rollback"), &json!("a/b")));
+         assert_eq!((&lines[1]["failed"], lines[1].get("indexId")), (&json!("rollback"), None));
+
+         let without = BuildHost { queue: None, durable: Arc::new(BrokenStore), ..host };
+
+         without.handle_for(queued(json!({ "index": "news" })), MINUTE).await.unwrap_err();
+         without.handle_for(json!({}), MINUTE).await.unwrap_err();
+         assert_eq!(
+            take_lines(),
+            [
+               json!({ "failed": "build", "error": "the event is from a queue, and BUILD_QUEUE_URL is not set" }),
+               json!({ "failed": "sweep", "error": "no store" }),
+            ]
+         );
       }
 
       #[tokio::test]

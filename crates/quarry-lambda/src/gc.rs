@@ -20,7 +20,7 @@ use quarry::storage::s3_client::make_s3_client;
 use serde_json::Value;
 
 use crate::walk::{finish, parse_request, run_every, Cursor, Outcome, Request, Step};
-use crate::{failure, Settings};
+use crate::{failure, log_and_fail, log_failure, Settings};
 
 /// The least time left at which the host still starts another index. A collection run
 /// cannot be stopped partway by its host, and one that the function's timeout stops
@@ -60,8 +60,14 @@ impl GcHost {
 
    /// Collects every index after the cursor's until the time left falls below the reserve.
    async fn collect_every(&self, cursor: Cursor, remaining: impl Fn() -> Duration) -> Result<(Vec<Value>, Outcome)> {
-      run_every(&*self.durable, cursor, || remaining() < START_RESERVE, |index| async move { self.collect(&index).await.map(Step::Done) })
-         .await
+      run_every(
+         "gc",
+         &*self.durable,
+         cursor,
+         || remaining() < START_RESERVE,
+         |index| async move { self.collect(&index).await.map(Step::Done) },
+      )
+      .await
    }
 
    pub async fn handle(&self, event: LambdaEvent<Value>) -> std::result::Result<Value, Diagnostic> {
@@ -69,14 +75,17 @@ impl GcHost {
       let cursor = match parse_request(&event.payload) {
          Request::Every(cursor) => cursor,
          Request::One(index) => {
-            let record = self.collect(&index).await.map_err(|err| failure(format!("garbage collection of {index} failed: {err}")))?;
+            let record = self.collect(&index).await.map_err(|err| {
+               log_failure("gc", Some(&index), &err);
+               failure(format!("garbage collection of {index} failed: {err}"))
+            })?;
 
             println!("{record}");
             return Ok(record);
          }
       };
       let remaining = || deadline.duration_since(SystemTime::now()).unwrap_or(Duration::ZERO);
-      let (records, outcome) = self.collect_every(cursor, remaining).await.map_err(failure)?;
+      let (records, outcome) = self.collect_every(cursor, remaining).await.map_err(log_and_fail("gc", None))?;
       let records = Value::Array(records);
 
       println!("{records}");
@@ -87,10 +96,13 @@ impl GcHost {
 
 #[cfg(test)]
 mod tests {
+   use lambda_runtime::Context;
    use quarry::storage::create_with_confirmation::create_with_confirmation;
    use quarry::testing::memory_blob_store::MemoryBlobStore;
+   use serde_json::json;
 
    use super::*;
+   use crate::testing::{take_lines, BrokenStore};
 
    const AMPLE: Duration = Duration::from_secs(900);
 
@@ -150,6 +162,21 @@ mod tests {
       assert_eq!(list_collected(&records), ["articles", "books", "notes"]);
       assert!(records[1]["error"].is_string());
       assert_eq!(failed, ["books"]);
+      assert_eq!(take_lines(), [json!({ "failed": "gc", "indexId": "books", "error": records[1]["error"] })]);
+   }
+
+   #[tokio::test]
+   async fn logs_why_a_collection_failed() {
+      let one = LambdaEvent::new(json!({ "index": "books" }), Context::default());
+      let failed = make_host(&[], &["books"]).await.handle(one).await.unwrap_err();
+      let error = failed.error_message.strip_prefix("garbage collection of books failed: ").unwrap();
+
+      assert_eq!(take_lines(), [json!({ "failed": "gc", "indexId": "books", "error": error })]);
+
+      let broken = GcHost::over(Arc::new(BrokenStore), Arc::new(BrokenStore), false);
+
+      broken.handle(LambdaEvent::new(Value::Null, Context::default())).await.unwrap_err();
+      assert_eq!(take_lines(), [json!({ "failed": "gc", "error": "no store" })]);
    }
 
    #[tokio::test]

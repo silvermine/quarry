@@ -21,7 +21,7 @@ use quarry::storage::s3_client::make_s3_client;
 use serde_json::{json, Map, Value};
 
 use crate::walk::{finish, list_notified_indexes, parse_request, run_every, Outcome, Request, Step, YIELD_ERROR};
-use crate::{diagnostic, env_or, failure};
+use crate::{diagnostic, env_or, failure, log_and_fail, log_failure};
 
 /// The time kept back for the copies in flight to end, and for the log entry.
 const STOP_RESERVE: Duration = Duration::from_secs(60);
@@ -129,7 +129,10 @@ impl MirrorHost {
          match self.mirror(&index, deadline).await {
             Ok(Step::Done(record)) => records.push(record),
             Ok(Step::OutOfTime(_) | Step::Later(_)) => unfinished = unfinished.or(Some(index)),
-            Err(err) => errors.push(format!("mirror of {index} failed: {err}")),
+            Err(err) => {
+               log_failure("mirror", Some(&index), &err);
+               errors.push(format!("mirror of {index} failed: {err}"));
+            }
          }
       }
 
@@ -150,7 +153,8 @@ impl MirrorHost {
       };
       let is_short = || deadline.duration_since(SystemTime::now()).unwrap_or_default() < START_RESERVE;
       let work = |index: String| async move { self.mirror(&index, deadline).await };
-      let (records, outcome): (Vec<Value>, Outcome) = run_every(&*self.source, cursor, is_short, work).await.map_err(failure)?;
+      let (records, outcome): (Vec<Value>, Outcome) =
+         run_every("mirror", &*self.source, cursor, is_short, work).await.map_err(log_and_fail("mirror", None))?;
 
       finish(Value::Array(records), outcome, "the mirror")
    }
@@ -173,6 +177,7 @@ mod tests {
    use quarry::testing::memory_blob_store::MemoryBlobStore;
 
    use super::*;
+   use crate::testing::{take_lines, BrokenStore};
    use crate::walk::Cursor;
 
    /// A host whose source has one epoch of each index.
@@ -236,6 +241,25 @@ mod tests {
       let one = host.mirror_named(vec!["notes".to_string()], in_seconds(10)).await.unwrap_err();
 
       assert_eq!((one.error_type.as_str(), one.error_message.as_str()), (YIELD_ERROR, r#"{"index":"notes"}"#));
+   }
+
+   #[tokio::test]
+   async fn logs_one_failure_line_for_an_index_that_fails() {
+      let host = MirrorHost { target: Arc::new(BrokenStore), ..make_host(&["articles"]).await };
+      let line = json!({ "failed": "mirror", "indexId": "articles", "error": "no store" });
+
+      for request in [Request::One("articles".to_string()), Request::Every(Cursor::default())] {
+         host.mirror_every(request, in_seconds(900)).await.unwrap_err();
+         assert_eq!(take_lines(), std::slice::from_ref(&line));
+      }
+   }
+
+   #[tokio::test]
+   async fn logs_why_the_indexes_cannot_be_listed() {
+      let host = MirrorHost { source: Arc::new(BrokenStore), ..make_host(&[]).await };
+
+      host.mirror_every(Request::Every(Cursor::default()), in_seconds(900)).await.unwrap_err();
+      assert_eq!(take_lines(), [json!({ "failed": "mirror", "error": "no store" })]);
    }
 
    #[tokio::test]

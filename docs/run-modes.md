@@ -404,7 +404,8 @@ For every event except a rollback, the host also writes its build records to its
 
 **A failed index** does not stop the other indexes. After the host tries every index, it
 writes its build records to its log, and it fails the invocation with `QuarryError`. The
-message names every failed index.
+message names every failed index. The log has a
+[failure line](observability.md#failure-lines) for each.
 
 **`QuarryYield`.** Sometimes the time left is possibly too short for the host to finish
 the next stage or commit. Before that stage or commit, the host logs the records that it
