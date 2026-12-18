@@ -3,6 +3,14 @@
 All notable changes to this project will be documented in this file.
 See [our coding standards][commit-messages] for commit guidelines.
 
+## [0.8.0](https://github.com/silvermine/quarry/compare/v0.7.1...v0.8.0) (2026-12-18)
+
+
+### Features
+
+* keep the same parts of a query in each variant's match details ([46c043f](https://github.com/silvermine/quarry/commit/46c043f1455d96c9880082ef62c46f2cbc84ce7a))
+
+
 ### [0.7.1](https://github.com/silvermine/quarry/compare/v0.7.0...v0.7.1) (2026-12-18)
 
 
