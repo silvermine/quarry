@@ -20,7 +20,7 @@ use quarry::storage::blob_store::BlobStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{diagnostic, failure};
+use crate::{diagnostic, failure, log_failure};
 
 pub const YIELD_ERROR: &str = "QuarryYield";
 
@@ -76,15 +76,16 @@ pub fn parse_request(payload: &Value) -> Request {
    Request::Every(Cursor { after, failed: failed.filter_map(Value::as_str).map(str::to_string).collect() })
 }
 
-/// Do `work` for every index of the store after the cursor's, in name order, until none is
+/// Do `step` for every index of the store after the cursor's, in name order, until none is
 /// left or `is_short` says that the time left is too short to start another. A run always
 /// takes one index, so a function whose whole timeout is below its reserve still makes
-/// progress.
+/// progress. `work` is the name of the work in the log line of an index that fails.
 pub async fn run_every<F>(
+   work: &str,
    store: &dyn BlobStore,
    cursor: Cursor,
    is_short: impl Fn() -> bool,
-   work: impl Fn(String) -> F,
+   step: impl Fn(String) -> F,
 ) -> Result<(Vec<Value>, Outcome)>
 where
    F: Future<Output = Result<Step>>,
@@ -99,17 +100,15 @@ where
          return Ok((records, Outcome::Yielded(cursor)));
       }
 
-      match work(index.clone()).await {
+      match step(index.clone()).await {
          Ok(Step::Done(record) | Step::Later(record)) => records.push(record),
          Ok(Step::OutOfTime(record)) => {
             records.push(record);
             return Ok((records, Outcome::Yielded(cursor)));
          }
          Err(err) => {
-            let entry = json!({ "indexId": index, "error": err.to_string() });
-
-            println!("{entry}");
-            records.push(entry);
+            log_failure(work, Some(&index), &err);
+            records.push(json!({ "indexId": index, "error": err.to_string() }));
             cursor.failed.push(index.clone());
          }
       }
@@ -260,7 +259,7 @@ mod tests {
             _ => Step::Done(json!(index)),
          })
       };
-      let (records, outcome) = run_every(&store, Cursor::default(), || false, work).await.unwrap();
+      let (records, outcome) = run_every("test", &store, Cursor::default(), || false, work).await.unwrap();
 
       assert_eq!(records, ["articles", "books"]);
       assert!(matches!(outcome, Outcome::Yielded(cursor) if cursor.after.as_deref() == Some("articles")));

@@ -1990,6 +1990,7 @@ dependencies = [
  "aws-sdk-lambda",
  "aws-sdk-s3",
  "aws-sdk-sqs",
+ "bytes",
  "futures",
  "http-body-util",
  "lambda_runtime",

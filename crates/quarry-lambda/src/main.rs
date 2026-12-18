@@ -24,14 +24,17 @@ mod invocation;
 mod mirror;
 mod query;
 mod task;
+#[cfg(test)]
+mod testing;
 mod walk;
 
+use std::fmt::Display;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use lambda_runtime::{service_fn, Diagnostic, Error, LambdaEvent};
 use quarry_after_response as after_response;
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
 static LOADED_AT: OnceLock<Instant> = OnceLock::new();
 
@@ -105,13 +108,37 @@ pub fn loaded_at() -> Instant {
 
 /// A failure the runtime reports under its own error type, so a workflow can tell a
 /// yield from a failure.
-pub fn diagnostic(error_type: &str, message: impl std::fmt::Display) -> Diagnostic {
+pub fn diagnostic(error_type: &str, message: impl Display) -> Diagnostic {
    Diagnostic { error_type: error_type.to_string(), error_message: message.to_string() }
 }
 
 /// The failure every host reports for an error it does not name itself.
-pub fn failure(message: impl std::fmt::Display) -> Diagnostic {
+pub fn failure(message: impl Display) -> Diagnostic {
    diagnostic("QuarryError", message)
+}
+
+/// Write why `work` failed to the log (docs/observability.md#failure-lines). The runtime
+/// reports a failure only to the caller, and an asynchronous invocation has none.
+pub fn log_failure(work: &str, index: Option<&str>, err: &impl Display) {
+   let mut line = Map::from_iter([("failed".to_string(), json!(work))]);
+
+   line.extend(index.map(|index| ("indexId".to_string(), json!(index))));
+   line.insert("error".to_string(), json!(err.to_string()));
+
+   let line = Value::Object(line);
+
+   #[cfg(test)]
+   testing::record_line(&line);
+
+   println!("{line}");
+}
+
+/// For `map_err`: logs the error, and gives the failure that [`failure`] makes of it.
+pub fn log_and_fail<'a, E: Display>(work: &'a str, index: Option<&'a str>) -> impl FnOnce(E) -> Diagnostic + 'a {
+   move |err| {
+      log_failure(work, index, &err);
+      failure(err)
+   }
 }
 
 #[derive(Clone, Copy)]

@@ -12,7 +12,7 @@ use quarry::storage::s3_blob_store::S3BlobStore;
 use quarry::storage::s3_client::make_s3_client;
 use serde_json::{json, Value};
 
-use crate::{failure, millis_since, Settings};
+use crate::{failure, log_and_fail, log_failure, millis_since, Settings};
 
 pub struct TaskHost {
    engine: Engine,
@@ -36,9 +36,34 @@ impl TaskHost {
 
    pub async fn handle(&self, payload: Value) -> Result<Value, Diagnostic> {
       let started = Instant::now();
-      let task: RebuildTask = serde_json::from_value(payload).map_err(|err| failure(format!("not a rebuild task: {err}")))?;
+      let task: RebuildTask = serde_json::from_value(payload).map_err(|err| {
+         log_failure("task", None, &err);
+         failure(format!("not a rebuild task: {err}"))
+      })?;
+      let index = task.index_id.clone();
 
-      self.engine.run_rebuild_task(task).await.map_err(failure)?;
+      self.engine.run_rebuild_task(task).await.map_err(log_and_fail("task", Some(&index)))?;
       Ok(json!({ "ms": millis_since(started) }))
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+   use crate::testing::{take_lines, BrokenStore};
+
+   #[tokio::test]
+   async fn logs_why_a_task_failed() {
+      let host = TaskHost { engine: Engine::new(EngineOptions::with_one_tier(Arc::new(BrokenStore))) };
+      let task = json!({ "indexId": "news", "commit": "2Ia7Lk", "parentEpoch": 0, "stage": "scan", "index": 0 });
+
+      host.handle(task).await.unwrap_err();
+      host.handle(json!({})).await.unwrap_err();
+
+      let lines = take_lines();
+
+      assert_eq!(lines.len(), 2, "{lines:?}");
+      assert_eq!(lines[0], json!({ "failed": "task", "indexId": "news", "error": "no store" }));
+      assert_eq!((&lines[1]["failed"], lines[1].get("indexId")), (&json!("task"), None));
    }
 }
