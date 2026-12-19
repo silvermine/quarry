@@ -7,14 +7,16 @@ use std::sync::Arc;
 use futures::future::try_join_all;
 use serde::Serialize;
 
-use crate::errors::{QuarryError, Result};
+use crate::errors::Result;
 use crate::formats::document_store::Tokens;
 use crate::formats::spans::pick_spans;
 use crate::formats::token_position::list_distinct_word_indexes;
+use crate::formats::token_position::TokenPosition;
 use crate::manifest::segment_entry::SpansRef;
 use crate::query::phrase::{get_candidate_range, get_positioned_field, list_word_positions, OrdinalRange, PhraseCandidate};
 use crate::query::segment_state::SegmentState;
 use crate::schema::index_schema::{IndexSchema, Unit};
+use bytes::Bytes;
 
 /// The positions of the query's words in one field variant of a hit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -35,24 +37,91 @@ pub struct Highlight {
    /// found there; the lowest such index when several match.
    pub words: Vec<u32>,
 
+   /// For each position, the token found there, as searched: in a passage only
+   /// (docs/query.md#passages).
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub forms: Option<Vec<String>>,
+
    /// For each position, the `[start, end]` the producer sent, when the variant keeps spans
    /// and the unit has them.
    #[serde(skip_serializing_if = "Option::is_none")]
    pub spans: Option<Vec<[u32; 2]>>,
 }
 
-/// One highlight to read: a field variant and the units of the hit it covers.
-struct HighlightRead<'a> {
-   field: &'a str,
-   variant: &'a str,
+/// A field variant to highlight: one that keeps positions and that the tokens name.
+pub(crate) struct HighlightField<'a> {
+   pub field: &'a str,
+   pub variant: &'a str,
 
    /// `{field}.{variant}`, as positions are keyed.
-   field_variant: String,
-   child: Option<u32>,
-   range: OrdinalRange,
+   pub field_variant: String,
+   pub is_child: bool,
 
    /// Where the unit's spans are: the store and the field variant's index in it.
-   spans: Option<(&'a SpansRef, usize)>,
+   pub spans: Option<(&'a SpansRef, usize)>,
+}
+
+/// List the field variants of `fields` to highlight, in field then variant order.
+pub(crate) fn list_highlight_fields<'a>(
+   segment: &'a SegmentState,
+   fields: &'a [String],
+   tokens: &'a Tokens,
+   schema: &IndexSchema,
+) -> Vec<HighlightField<'a>> {
+   let mut variants: Vec<&String> = tokens.keys().collect();
+   let mut found = Vec::new();
+
+   variants.sort();
+
+   for field in fields {
+      for variant in &variants {
+         let Some(text) = get_positioned_field(schema, field, variant) else {
+            continue;
+         };
+
+         let is_child = text.unit == Unit::Child;
+         let entry = &segment.reader.entry;
+         let store = if is_child { entry.child_spans.as_ref() } else { entry.spans.as_ref() };
+         let spans = store.and_then(|store| store.get_field_index(field, variant).map(|index| (store, index)));
+
+         found.push(HighlightField { field, variant, field_variant: format!("{field}.{variant}"), is_child, spans });
+      }
+   }
+
+   found
+}
+
+/// Build a unit's highlight in a field variant from its matches: (position, index of the
+/// word in `request`, index of the form in the word's alternatives). A position that
+/// several words hold keeps the lowest word, then its first form. With `with_forms`, the
+/// highlight gives the form found at each position. `group` is the unit's span group, when
+/// the field variant keeps spans. `None` when the unit holds no word there.
+pub(crate) fn build_highlight(
+   field: &HighlightField<'_>,
+   child: Option<u32>,
+   mut matches: Vec<(u32, u32, usize)>,
+   request: &[TokenPosition],
+   with_forms: bool,
+   group: Option<(&Bytes, u32)>,
+) -> Result<Option<Highlight>> {
+   if matches.is_empty() {
+      return Ok(None);
+   }
+
+   matches.sort_unstable();
+   matches.dedup_by_key(|(position, _, _)| *position);
+
+   let positions: Vec<u32> = matches.iter().map(|(position, _, _)| *position).collect();
+   let words: Vec<u32> = matches.iter().map(|(_, word, _)| *word).collect();
+   let forms = with_forms.then(|| matches.iter().map(|&(_, word, form)| request[word as usize].tokens()[form].clone()).collect());
+   let spans = match (field.spans, group) {
+      (Some((store, index)), Some((group, unit))) => {
+         pick_spans(group, store.fields.len(), (unit % store.units_per_group) as usize, index, &positions)?
+      }
+      _ => None,
+   };
+
+   Ok(Some(Highlight { field: field.field.to_string(), variant: field.variant.to_string(), child, positions, words, forms, spans }))
 }
 
 /// List a hit's highlights in the given fields: for each field variant that keeps
@@ -67,79 +136,38 @@ pub async fn list_highlights(
    schema: &IndexSchema,
 ) -> Result<Vec<Highlight>> {
    let candidate = PhraseCandidate { segment: segment.clone(), ordinal, child_index: best_child };
-   let mut variants: Vec<&String> = tokens.keys().collect();
-   let mut reads = Vec::new();
+   let reads: Vec<(HighlightField<'_>, OrdinalRange)> = list_highlight_fields(segment, fields, tokens, schema)
+      .into_iter()
+      .filter(|field| !field.is_child || best_child.is_some())
+      .map(|field| {
+         let range = get_candidate_range(&candidate, field.is_child);
 
-   variants.sort();
+         (field, range)
+      })
+      .collect();
 
-   for field in fields {
-      for variant in &variants {
-         let Some(text) = get_positioned_field(schema, field, variant) else {
-            continue;
-         };
-
-         let is_child = text.unit == Unit::Child;
-
-         if is_child && best_child.is_none() {
-            continue;
-         }
-
-         let child = best_child.filter(|_| is_child);
-         let entry = &segment.reader.entry;
-         let store = if is_child { entry.child_spans.as_ref() } else { entry.spans.as_ref() };
-         let spans = store.and_then(|store| store.get_field_index(field, variant).map(|index| (store, index)));
-         let field_variant = format!("{field}.{variant}");
-
-         reads.push(HighlightRead { field, variant, field_variant, child, range: get_candidate_range(&candidate, is_child), spans });
-      }
-   }
-
-   let found = try_join_all(reads.iter().map(|read| async move {
-      let request = &tokens[read.variant];
+   let found = try_join_all(reads.iter().map(|(field, range)| async move {
+      let request = &tokens[field.variant];
       let words = list_distinct_word_indexes(request);
       let positions =
-         try_join_all(words.iter().map(|&word| list_word_positions(segment, &read.field_variant, request[word].tokens(), read.range)));
+         try_join_all(words.iter().map(|&word| list_word_positions(segment, &field.field_variant, request[word].tokens(), *range)));
       let group = async {
-         match read.spans {
-            Some((store, _)) => segment.reader.get_span_group(store, read.range.start()).await.map(Some),
+         match field.spans {
+            Some((store, _)) => segment.reader.get_span_group(store, range.start()).await.map(Some),
             None => Ok(None),
          }
       };
       let (lists, group) = futures::try_join!(positions, group)?;
-      let mut matches: Vec<(u32, u32)> = words
+      let matches: Vec<(u32, u32, usize)> = words
          .iter()
          .zip(lists)
-         .flat_map(|(&word, positions)| positions.into_iter().map(move |position| (position, word as u32)))
+         .flat_map(|(&word, positions)| positions.into_iter().map(move |position| (position, word as u32, 0)))
          .collect();
+      let child = best_child.filter(|_| field.is_child);
 
-      matches.sort_unstable();
-      matches.dedup_by_key(|(position, _)| *position);
-
-      let (positions, words): (Vec<u32>, Vec<u32>) = matches.into_iter().unzip();
-      let spans = match (read.spans, group) {
-         (Some((store, field)), Some(group)) if !positions.is_empty() => {
-            let unit = read.range.start() % store.units_per_group;
-
-            pick_spans(&group, store.fields.len(), unit as usize, field, &positions)?
-         }
-         _ => None,
-      };
-
-      Ok::<_, QuarryError>((positions, words, spans))
+      build_highlight(field, child, matches, request, false, group.as_deref().map(|group| (group, range.start())))
    }))
    .await?;
 
-   Ok(reads
-      .into_iter()
-      .zip(found)
-      .filter(|(_, (positions, _, _))| !positions.is_empty())
-      .map(|(read, (positions, words, spans))| Highlight {
-         field: read.field.to_string(),
-         variant: read.variant.to_string(),
-         child: read.child,
-         positions,
-         words,
-         spans,
-      })
-      .collect())
+   Ok(found.into_iter().flatten().collect())
 }

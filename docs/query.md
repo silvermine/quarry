@@ -664,6 +664,7 @@ into a vector.
 | `collapse` | `{ "field": ... }`, a fast keyword field: return one result per value of it ([Collapse](#collapse)) | None |
 | `highlight` | `{}`, or `{ "fields": [...] }` naming text fields: report where each returned hit holds the query's words ([Highlights](#highlights)) | No highlights; with `{}`, the searched `fields` |
 | `matchDetails` | `{}`, or an object with `fields` (text fields), and `maxWords` (1 to 64) with `rankBy` (a `field.variant`) and, optionally, `spans`: measure how each returned hit matches the query's words ([Match details](#match-details)) | No details; with `{}`, the searched `fields` then the fields of each `wordLists` entry, and every word |
+| `passages` | `{}`, or an object with `k` (1 to 20) and `prefer` (tokens by variant, each a token that `tokens` sends for that variant): give the best children of each returned hit, with their scores and highlights ([Passages](#passages)). Needs `tokens`, and a `k` of at most 200 | No passages; with `{}`, a `k` of 3 and no `prefer` |
 | `claims` | The caller's permission claims ([Permissions](formats/permissions.md)) | None |
 | `phrase.enabled` | Whether to run the phrase rescore | `queryDefaults.phraseEnabled`, `true` by default |
 | `phrase.window` | How many top fused candidates the phrase rescore examines | `queryDefaults.rescoreWindow` |
@@ -1024,6 +1025,7 @@ contains `highlights`, one entry per field variant that holds a query word:
    * **Child-unit fields** report only the best child of the hit, as `child`. `child` is
      the index of that child within the document, and it is the same child that
      `bestChild` names. A hit with no best child reports no child-unit field.
+     [Passages](#passages) give the highlights of more children.
    * **Cost.** Highlights read positions for the returned page only, and phrase rescoring
      has often read them already. A field with no positions has no entry. A hit that holds
      no query word in a field has no entry for that field. For each requested field
@@ -1160,6 +1162,146 @@ documents, six words, ten hits, one searched field), a page took 22 requests wit
 details, 23 with the searched field measured, and 61 with two more fields that retrieval
 did not read.
 
+### Passages
+
+A results page often shows one passage of each result: a child of the document, such as a
+paragraph. `bestChild` names one child, with no score. With `passages`, each returned hit
+contains `passages`: its best children, with their scores, and how many of its children
+matched:
+
+```json
+"passages": {
+   "children": 40,
+   "matched": 7,
+   "median": 0.41,
+   "best": [
+      {
+         "index": 3,
+         "child": { "key": "p4", "anchor": "#p4" },
+         "wholePhrase": true,
+         "score": 0.83,
+         "wordScore": 4.81,
+         "phraseShare": 1,
+         "preferred": 1,
+         "highlights": [
+            { "field": "body", "variant": "exact", "positions": [ 12, 13 ], "words": [ 0, 1 ], "forms": [ "ferryboat", "harbor" ] }
+         ]
+      }
+   ]
+}
+```
+
+   * **`wordScore`** is the child score that retrieval gives the child, c(*x*) of
+     [Document and child scores](ranking.md#document-and-child-scores), with no breadth
+     bonus. It uses the terms of the request's `tokens` in the searched child-unit fields:
+     weights, boosts, synonyms, pair terms, and alternatives that add only their best. The
+     extra word lists, the exact list, field matching, and recency do not count.
+   * **The words of the order.** The order uses the positions of the words in each
+     searched child-unit field variant that keeps positions: the first 64 positions of the
+     variant's `tokens` that hold a word, as [match details](#match-details) limit words.
+     Words after those 64 positions do not count, so a child that holds the first 64 as a
+     phrase holds the whole query. A word holds its alternatives and its one-word
+     [synonyms](synonyms.md), so a child that holds the phrase through a synonym holds it
+     as much as a child with the typed words. The IDF of a word is that of its most common
+     form in the hit's segment, as the [phrase rescore](ranking.md#proximity-mode) weighs
+     words.
+   * **A phrase** is a run of consecutive words of the query that the child holds in the
+     query's order, each word at most `phrase.maxEmptyBetween` + 1 positions after the one
+     before. Two words of the query are consecutive when at most `phrase.maxEmptyBetween`
+     empty positions, and nothing else, are between them. **`wholePhrase`** is `true` when
+     the child holds the whole query as a phrase, in some field variant with two or more
+     distinct words. A query word that no child holds is never in a phrase, so with such a
+     word no child holds the whole query.
+   * **The share of a field variant.** In each field variant, a child earns two parts. The
+     first part is, over the words that the child holds, IDF × (1 + 0.5 × sat), where sat
+     = (tf − 1) / (tf − 1 + k1) for the tf of the word in the child and the BM25 k1 of the
+     field variant. Repeats of a word thus add at most half of its IDF, and the length of
+     the child does not count. The second part is the IDF of the query positions of the
+     heaviest phrase that the child holds. The share is the sum of the two parts divided
+     by the most that the variant's query can earn: 1.5 times the IDF of its words, plus
+     the IDF of its positions.
+   * **`score`** is the best share of the child among the field variants, from 0 to 1.
+   * **`phraseShare`** is, in the field variant where it is highest, the IDF of the
+     heaviest phrase divided by the IDF of every query position of the variant. It is from
+     0 to 1, and the whole query as a phrase, in any variant, gives 1.
+   * **A query with no pair**, with fewer than two distinct words in every field variant,
+     has no phrase. Its `score` is `wordScore`, its `phraseShare` is 0, and the engine
+     reads no positions to order its passages.
+   * **Order.** The `best` children come in order of `preferred`, the most first, then
+     `wholePhrase`, `true` first, then `score`, the highest first, then, for a query with
+     a pair, the sum of the shares over the field variants, the highest first, then
+     `index`, the lowest first. Thus of two children with the same best share in a stemmed
+     variant, the child that also holds the typed forms in the exact variant comes first.
+     `index` is the place of the child in the document, as highlight `child` gives it, and
+     `child` is the child's reference in the document store, as `bestChild` gives it.
+     Tests check these rules, with the default BM25, queries of 2 to 6 words, children
+     much shorter and much longer than the average child, and a query word that no child
+     holds. Rules 1 and 4 hold whatever the field variants. Rules 2 and 3 hold in one
+     field variant. Between two variants or two fields, the weight of the words can decide
+     instead: a share counts the IDF of the words in its own variant, so a short phrase of
+     words that are rare in one variant can be a larger share than a longer phrase of
+     words that are common in another.
+      1. A child that holds the whole query as a phrase comes before every child that does
+         not, however often the others repeat the words.
+      2. Of children that hold the same words once each, a child that holds a longer part
+         of the query as a phrase comes before a child that holds a shorter part, when the
+         shorter part is inside the longer one. Both come before a child that holds the
+         words apart.
+      3. A child that holds only common words, as a phrase or repeated, comes after a
+         child that holds the rare words of the query once each, apart, when the rare
+         words weigh more than 2.5 times the common ones, by IDF: the common words earn at
+         most 1.5 times their IDF for repeats and once more for a phrase.
+      4. With one word, the order is that of `wordScore`.
+   * **`matched`** counts every child of the hit with a `wordScore` above 0, not only the
+     `k` returned. **`children`** counts every child of the document, matched or not.
+     **`median`** is the median `score` of the matched children, absent when none matched.
+     With these, a caller can tell whether the best child scores well above the others.
+   * **`prefer`** names words that put the children that hold them first. `preferred`
+     counts the distinct words of `prefer` that the child holds. Entries with the same
+     alternatives are one word, so a repeated word counts once. A child holds a word when
+     it holds one of the word's alternatives itself in a term of `wordScore`. Thus these
+     do not count: a synonym, a word that [repair](#wildcards-and-repair) replaced, and a
+     common word that the plan leaves to its pairs
+     ([Ranking](ranking.md#leaving-common-words-to-their-pairs)). `prefer` only orders
+     matched children, and it adds no score. Each of its tokens must be one that `tokens`
+     sends for the same variant, and not a [wildcard](#wildcards-and-repair) word. Thus a
+     request can send a narrow and a broad form of a word as alternatives, and prefer the
+     narrow form. Each document then shows a child with the narrow form when the document
+     has one, and else the best child with the broad form, in one request.
+   * **Highlights.** When the request asks for [highlights](#highlights), each passage has
+     the highlights of its child in the child-unit fields among the highlight fields. A
+     passage highlight has no `child`, and it has `forms`, parallel to `positions`: the
+     token found at each position, as searched. `forms` tells which alternative matched. A
+     match through a synonym or a repair gives the form that the index holds. When several
+     forms of the word are at one position, `forms` gives the first in the order of the
+     request's alternatives.
+   * **No matched child.** A hit that no child matched, such as a hit that a vector found,
+     or a hit that matched only in document-unit fields, has `matched` 0 and an empty
+     `best`. The vector similarity of children does not count.
+   * **`bestChild` and the first passage.** They can be different children. `bestChild`
+     comes from the retrieval list that ranks the document best, which can be the vector
+     list. The first passage comes from the order above. `bestChild` and the first passage
+     are the same child, with `wordScore` equal to the lexical child score, when the
+     lexical list gives `bestChild`, the request has no `prefer`, and its query has one
+     word.
+   * **No change to the results.** Passages change no score and no order of documents.
+     Without `passages`, a response has no passage, and a search reads nothing more.
+   * **Limits.** A request with `passages` returns at most 200 hits (`k`). The engine
+     scores the hits one at a time, and lets other work run between two hits and after
+     each 65,536 positions that it measures.
+
+**Cost.** Passages read only for the returned page, in round 4, beside the document store
+rows. They add no round, except one read of a list head when the head of a blocked list is
+not in the cache. For each hit and each child-unit term of `wordScore`, they read every
+posting block that the child range of the hit overlaps. For the words of the order and of
+the highlights, they read the position groups of those blocks in parallel. With spans,
+they read every span group that the child range overlaps, in one ranged read. The engine
+knows the best `k` only after these reads, so the reads cover every child. Thus the cost
+grows with the number of children of a hit: a term that is in many of the children of a
+long document costs one block for each 128 children of the document. The processor time
+grows with the positions of the query's words in the children of the page. Spans of long
+documents cost the most bytes: about 1 MB a page for ten hits of 3,000 children each.
+
 ### Depth
 
 The **depth** of a query is how many documents each retrieval list keeps. Depth controls
@@ -1222,7 +1364,7 @@ The values above are examples.
 | `hits[].score` | The final score: fused, plus any phrase bonus, times any recency factor |
 | `hits[].lexical`, `hits[].vector` | The document's rank and score in each retrieval list; omitted for a list the document is not in |
 | `hits[].wordLists` | Present when the request has `wordLists`: the document's rank and score in each extra word list, in request order, with `null` for a list that does not hold it |
-| `hits[].bestChild` | The child that best matched (`key` and `anchor` from the document store), for deep-linking; omitted when the match was on the document itself |
+| `hits[].bestChild` | The child that best matched (`key` and `anchor` from the document store), for deep-linking; omitted when the match was on the document itself. [Passages](#passages) give more children, with scores |
 | `hits[].stored` | The schema's `stored` fields from the document store |
 | `hits[].collapsed` | Present when the request [collapses](#collapse): how many other candidates share the hit's value |
 | `hits[].matchedEntries` | Present when the index has [access entries](formats/permissions.md#access-entries): the entries through which the caller reaches the hit, each by its place in the document's `entries` list, from 0. An entry is listed when the claims can see it and it passes each entry filter. A document that was written with no entries reports `[ 0 ]` |
@@ -1231,6 +1373,7 @@ The values above are examples.
 | `candidates` | Distinct eligible documents across the retrieval lists before paging |
 | `belowFloor` | Present and `true` when `fusion.belowFloor` is `nearest` and the hits came from below the similarity floors |
 | `hits[].matchDetails` | Present when the request asks for [match details](#match-details): `fields`, each field variant's measures, and `vectors`, each similarity vector's measure |
+| `hits[].passages` | Present when the request asks for [passages](#passages): `children`, `matched`, `median`, and `best`, the best children of the hit, each with `index`, `child`, `wholePhrase`, `score`, `wordScore`, `phraseShare`, `preferred`, and `highlights` |
 | `matchDetails` | Present when the request asks for [match details](#match-details): the `words`, `omitted` words, field `fields` constants, and `settings` that the measures used |
 | `rewrites` | Present when wildcards or repair changed a word or would have: one entry per word with `variant`, `position` (its index in that variant's tokens), `typed`, `replacement`, `reason`, and `applied` ([wildcards and repair](#wildcards-and-repair)) |
 | `facets` | Present when the request names facets: one entry per facet, in request order, with its `field`, `values` (`value` and `count`) for a keyword or `ranges` (`key` and `count`), `min`, and `max` for a date or number, and `missing` ([Facets](#facets)) |
@@ -1345,7 +1488,7 @@ nothing to read costs nothing.
 | 2B | Child-unit blocks still unread for candidates that can reach θ | The breadth-bonus cap is greater than 0 and round 2 pruned such blocks |
 | E | Posting blocks of each exact token that can hold a candidate's units, when not already fetched | `match` is `exactFirst`, `exactWordsFirst`, or `exact` |
 | 3 | Position groups (and their posting blocks, when not already fetched) for candidates in the phrase window; for a child-unit field, the group holding the best child, or every group whose block intersects the child range of a document with no best child | Phrase rescore is on and some positions-enabled variant has two or more query tokens (two or more distinct ones in `proximity` mode) |
-| 4 | Document store row groups for the returned page, one ranged read of `doc/rows.bin` each; with highlights, the span group of each hit's document or best child, one ranged read of `doc/spans.bin` or `doc/child-spans.bin` each, in parallel with its positions; with match details, the posting blocks and position groups of each measured word in each segment of the page, once for all its hits, and the word count and value span columns | Not cached |
+| 4 | Document store row groups for the returned page, one ranged read of `doc/rows.bin` each; with highlights, the span group of each hit's document or best child, one ranged read of `doc/spans.bin` or `doc/child-spans.bin` each, in parallel with its positions; with match details, the posting blocks and position groups of each measured word in each segment of the page, once for all its hits, and the word count and value span columns; with passages, the posting blocks, position groups, and span groups of the child range of each hit | Not cached |
 
 The depth of the request sets how much rounds 1 and 2 read:
 

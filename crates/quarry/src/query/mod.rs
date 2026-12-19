@@ -10,6 +10,7 @@ pub mod keyword_match;
 pub mod lexical;
 pub mod match_details;
 pub mod maxscore;
+pub mod passages;
 pub mod phrase;
 pub mod posting_ranges;
 pub mod request;

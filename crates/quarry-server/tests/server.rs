@@ -249,6 +249,15 @@ async fn searches_suggests_and_gets() {
    let found = harness.post("/v1/indexes/test/get", json!({ "ids": [ "d1", "none" ] })).await;
 
    assert_eq!((found.status, found.body["documents"].as_array().unwrap().len()), (StatusCode::OK, 1));
+
+   let passages = harness.post("/v1/indexes/test/search", json!({ "tokens": { "exact": [ "harbor" ] }, "passages": { "k": 2 } })).await;
+
+   assert_eq!(passages.status, StatusCode::OK, "{}", passages.body);
+   assert_eq!(passages.body["hits"][0]["passages"], json!({ "children": 0, "matched": 0, "best": [] }));
+
+   let refused = harness.post("/v1/indexes/test/search", json!({ "tokens": { "exact": [ "harbor" ] }, "passages": { "k": 0 } })).await;
+
+   assert_eq!((refused.status, &refused.body["error"]["kind"]), (StatusCode::BAD_REQUEST, &json!("invalid")));
 }
 
 #[tokio::test]

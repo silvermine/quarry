@@ -184,6 +184,7 @@ survives with unread child blocks, the engine reads those blocks before the fina
 The **lexical best child** of a document is the child *x* with the largest c(*x*), when
 any of its children has c(*x*) > 0. A tie goes to the lower child ordinal. A document that
 has no matched child has no lexical best child.
+[Passages](query.md#passages) give c(*x*) of the best children of each returned hit.
 
 ## Lexical retrieval
 

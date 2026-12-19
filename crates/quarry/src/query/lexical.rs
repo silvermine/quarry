@@ -2,6 +2,7 @@
 //! the accumulation of posting contributions into document and child scores
 //! (docs/ranking.md#the-plan, docs/ranking.md#document-and-child-scores).
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -694,32 +695,20 @@ struct GroupBest<'a> {
    best: Accumulator,
 }
 
-/// Score documents from postings: every contribution, (weight x impact) / impactScale, is
-/// added to its unit in plan order, then children collapse into their documents with the
-/// breadth bonus (docs/ranking.md#document-and-child-scores). Alternatives of one word add
-/// only the unit's best, after the other terms.
-///
-/// Returns every matched document's score, unfiltered by eligibility.
-pub fn score_documents(
-   terms: &[PlannedTerm],
-   postings: &[PostingSlices<'_>],
-   segments: &[Arc<SegmentState>],
-   schema: &IndexSchema,
-) -> Vec<LexicalScore> {
-   let cap = schema.collapse.breadth_bonus.cap;
-   let per_extra_child = schema.collapse.breadth_bonus.per_extra_child;
-
+/// Sum every posting's contribution, (weight x impact) / impactScale, into its unit, in plan
+/// order, with each word's alternatives adding only the unit's best, after the other terms.
+/// Each segment gets its document and child sums.
+fn sum_units<T: Borrow<PlannedTerm>>(terms: &[T], postings: &[PostingSlices<'_>], segments: &[Arc<SegmentState>]) -> Vec<SegmentSums> {
    let mut sums: Vec<SegmentSums> = segments.iter().map(|_| SegmentSums::default()).collect();
-   let mut scores: Vec<LexicalScore> = Vec::new();
    let mut expected: HashMap<(usize, Unit), usize> = HashMap::new();
 
-   for (index, term) in terms.iter().enumerate() {
+   for (index, term) in terms.iter().map(Borrow::borrow).enumerate() {
       *expected.entry((term.segment_index, term.unit)).or_default() += postings[index].ordinals.len();
    }
 
    let mut groups: IndexMap<(usize, &str, &str, u32), GroupBest<'_>> = IndexMap::new();
 
-   for (index, term) in terms.iter().enumerate() {
+   for (index, term) in terms.iter().map(Borrow::borrow).enumerate() {
       let PostingSlices { ordinals, impacts } = postings[index];
       let weight = term.weight;
       let scale = term.segment.reader.entry.impact_scale;
@@ -758,6 +747,44 @@ pub fn score_documents(
       }
       group.best.release();
    }
+
+   sums
+}
+
+/// Score each child that the given postings hold, as `score_documents` scores it before
+/// children fold into their documents: the same sums, in the same order, so a child scores
+/// the same bits here as in retrieval (docs/query.md#passages). The terms are one
+/// segment's child-unit terms, in plan order. Returns the child ordinals and their scores.
+pub(crate) fn score_children(terms: &[&PlannedTerm], postings: &[PostingSlices<'_>], segments: &[Arc<SegmentState>]) -> Vec<(u32, f64)> {
+   let mut scores = Vec::new();
+
+   for segment_sums in sum_units(terms, postings, segments) {
+      if let Some(children) = &segment_sums.children {
+         scores.extend(children.iter());
+      }
+      segment_sums.documents.into_iter().chain(segment_sums.children).for_each(Accumulator::release);
+   }
+
+   scores
+}
+
+/// Score documents from postings: every contribution, (weight x impact) / impactScale, is
+/// added to its unit in plan order, then children collapse into their documents with the
+/// breadth bonus (docs/ranking.md#document-and-child-scores). Alternatives of one word add
+/// only the unit's best, after the other terms.
+///
+/// Returns every matched document's score, unfiltered by eligibility.
+pub fn score_documents(
+   terms: &[PlannedTerm],
+   postings: &[PostingSlices<'_>],
+   segments: &[Arc<SegmentState>],
+   schema: &IndexSchema,
+) -> Vec<LexicalScore> {
+   let cap = schema.collapse.breadth_bonus.cap;
+   let per_extra_child = schema.collapse.breadth_bonus.per_extra_child;
+
+   let sums = sum_units(terms, postings, segments);
+   let mut scores: Vec<LexicalScore> = Vec::new();
 
    for (segment_index, segment_sums) in sums.iter().enumerate() {
       let segment = &segments[segment_index];

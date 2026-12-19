@@ -512,44 +512,57 @@ async fn read_term_units(segment: &SegmentState, entry: &DictionaryEntry, ranges
    Ok(units)
 }
 
-/// A term's impact, and its positions when the variant keeps them, in each of some units
-/// that hold it, by unit. `units` ascend. Like `read_term_units`, it reads each posting
-/// block and position group the units need once, with close ones sharing a read.
-pub(crate) async fn read_unit_postings(
+/// A term's postings in some units: ordinals ascending, each with its impact and, when
+/// positions were read, its entry of a cached position group.
+#[derive(Default)]
+pub(crate) struct SelectedPostings {
+   pub ordinals: Vec<u32>,
+   pub impacts: Vec<u8>,
+   positions: Vec<UnitPositions>,
+}
+
+impl SelectedPostings {
+   /// The positions of the posting at `index`, empty when positions were not read.
+   pub fn get_positions(&self, index: usize) -> &[u32] {
+      self.positions.get(index).map_or(&[], UnitPositions::as_slice)
+   }
+}
+
+/// Read a term's postings in the blocks that `blocks` picks from the list head, keeping
+/// the postings at the indexes that `select` picks from each block's ordinals. Each posting
+/// block and its position group are read in parallel, close ones sharing a read, so this
+/// takes one round. A short list's group is read only when it holds a selected posting.
+async fn read_selected_postings(
    segment: &SegmentState,
    entry: &DictionaryEntry,
-   units: &[u32],
    has_positions: bool,
-) -> Result<HashMap<u32, (u8, Vec<u32>)>> {
+   blocks: impl FnOnce(&BlockedListHead) -> Vec<usize>,
+   select: impl Fn(&[u32]) -> Vec<usize>,
+) -> Result<SelectedPostings> {
    let reader = &segment.reader;
-   let mut found = HashMap::new();
-   let mut pick = |postings: &PostingArrays, group: Option<&Vec<Vec<u32>>>| {
-      for &unit in units {
-         if let Ok(index) = postings.ordinals().binary_search(&unit) {
-            let positions = group.and_then(|group| group.get(index)).cloned().unwrap_or_default();
-
-            found.insert(unit, (postings.impacts()[index], positions));
-         }
+   let mut found = SelectedPostings::default();
+   let mut pick = |postings: &PostingArrays, indexes: Vec<usize>, group: Option<&Arc<Vec<Vec<u32>>>>| {
+      for index in indexes {
+         found.ordinals.push(postings.ordinals()[index]);
+         found.impacts.push(postings.impacts()[index]);
+         found.positions.extend(group.map(|group| UnitPositions { group: group.clone(), index }));
       }
    };
 
    if entry.document_frequency as usize <= POSTINGS_PER_BLOCK {
       let postings = reader.read_posting_list(entry).await?;
-      let is_held = units.iter().any(|unit| postings.ordinals().binary_search(unit).is_ok());
-      let group = match has_positions && is_held {
+      let indexes = select(postings.ordinals());
+      let group = match has_positions && !indexes.is_empty() {
          true => Some(reader.read_position_group(entry, 0, entry.position_length as u64, postings.len()).await?),
          false => None,
       };
 
-      pick(&postings, group.as_deref());
+      pick(&postings, indexes, group.as_ref());
       return Ok(found);
    }
 
    let head = reader.read_list_head(entry).await?;
-   let mut blocks: Vec<usize> = units.iter().flat_map(|&unit| list_blocks_in_range(&head, unit, unit + 1)).collect();
-
-   blocks.dedup();
-
+   let blocks = blocks(&head);
    let groups = async {
       if has_positions {
          reader.read_position_groups(entry, &head, &blocks, PREFETCH_GAP_BYTES).await.map(Some)
@@ -560,10 +573,51 @@ pub(crate) async fn read_unit_postings(
    let (postings, groups) = try_join(reader.read_blocks(entry, &head, &blocks, PREFETCH_GAP_BYTES), groups).await?;
 
    for block in &blocks {
-      pick(&postings[block], groups.as_ref().and_then(|groups| groups.get(block)).map(|group| group.as_ref()));
+      let indexes = select(postings[block].ordinals());
+
+      pick(&postings[block], indexes, groups.as_ref().and_then(|groups| groups.get(block)));
    }
 
    Ok(found)
+}
+
+/// A term's impact, and its positions when the variant keeps them, in each of some units
+/// that hold it, by unit. `units` ascend.
+pub(crate) async fn read_unit_postings(
+   segment: &SegmentState,
+   entry: &DictionaryEntry,
+   units: &[u32],
+   has_positions: bool,
+) -> Result<HashMap<u32, (u8, Vec<u32>)>> {
+   let blocks = |head: &BlockedListHead| {
+      let mut blocks: Vec<usize> = units.iter().flat_map(|&unit| list_blocks_in_range(head, unit, unit + 1)).collect();
+
+      blocks.dedup();
+      blocks
+   };
+   let select = |ordinals: &[u32]| units.iter().filter_map(|unit| ordinals.binary_search(unit).ok()).collect();
+   let found = read_selected_postings(segment, entry, has_positions, blocks, select).await?;
+
+   Ok((0..found.ordinals.len()).map(|index| (found.ordinals[index], (found.impacts[index], found.get_positions(index).to_vec()))).collect())
+}
+
+/// A term's postings in the units from `start` to before `end`.
+pub(crate) async fn read_range_postings(
+   segment: &SegmentState,
+   entry: &DictionaryEntry,
+   start: u32,
+   end: u32,
+   has_positions: bool,
+) -> Result<SelectedPostings> {
+   if start >= end {
+      return Ok(SelectedPostings::default());
+   }
+
+   let select = |ordinals: &[u32]| {
+      (ordinals.partition_point(|&ordinal| ordinal < start)..ordinals.partition_point(|&ordinal| ordinal < end)).collect()
+   };
+
+   read_selected_postings(segment, entry, has_positions, |head| list_blocks_in_range(head, start, end), select).await
 }
 
 /// Merge the unit lists of a word's alternatives: sorted, and with a position that holds

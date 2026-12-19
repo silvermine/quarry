@@ -1,0 +1,380 @@
+//! Property checks of the order of passages (docs/query.md#passages), over many generated
+//! cases in one index with the default BM25: queries of 2 to 6 words, children much
+//! shorter and much longer than the average child, query words that no child holds, and
+//! three layouts: one field variant, two variants of one field with different IDF, and two
+//! fields.
+
+use std::sync::Arc;
+
+use serde_json::{json, Map, Value};
+
+use quarry::engine::{Engine, EngineOptions};
+use quarry::producer::producer::Producer;
+use quarry::query::request::SearchRequest;
+use quarry::schema::index_schema::parse_index_schema;
+use quarry::storage::blob_store::BlobStore;
+use quarry::testing::memory_blob_store::MemoryBlobStore;
+
+const COMMON: [&str; 3] = ["the", "of", "and"];
+const CASES: usize = 30;
+
+/// A small deterministic generator, so that every run checks the same cases.
+struct Random(u64);
+
+impl Random {
+   fn next(&mut self) -> u64 {
+      self.0 ^= self.0 << 13;
+      self.0 ^= self.0 >> 7;
+      self.0 ^= self.0 << 17;
+      self.0
+   }
+
+   fn below(&mut self, count: usize) -> usize {
+      (self.next() % count as u64) as usize
+   }
+
+   fn between(&mut self, low: usize, high: usize) -> usize {
+      low + self.below(high - low + 1)
+   }
+
+   fn is_one_in(&mut self, count: usize) -> bool {
+      self.below(count) == 0
+   }
+}
+
+/// Where a case's query words are: `body.exact` only; `body.exact` and `body.stem`, whose
+/// IDF differ; or `body.exact` and `side.exact`.
+#[derive(Clone, Copy, Debug)]
+enum Layout {
+   One,
+   Variants,
+   Fields,
+}
+
+const LAYOUTS: [Layout; 3] = [Layout::One, Layout::Variants, Layout::Fields];
+
+/// A query word is `c{case}w{index}`. Its `exact` form ends with `x`, another form of it with
+/// `y`, and its `stem` is the word itself. Filler and common words have one form.
+fn is_query_word(word: &str) -> bool {
+   word.starts_with('c')
+}
+
+fn to_exact(word: &str, is_other_form: bool) -> String {
+   match (is_query_word(word), is_other_form) {
+      (true, false) => format!("{word}x"),
+      (true, true) => format!("{word}y"),
+      (false, _) => word.to_string(),
+   }
+}
+
+/// Filler: words that no query has, with the common words in most of it.
+fn add_filler(random: &mut Random, words: &mut Vec<String>, count: usize) {
+   for _ in 0..count {
+      match random.is_one_in(4) {
+         true => words.push(COMMON[random.below(COMMON.len())].to_string()),
+         false => words.push(format!("fill{}", random.below(400))),
+      }
+   }
+}
+
+/// The words of the given parts, each part a run of words kept together, with filler
+/// before, between, and after the parts, so that no two parts are neighbors. Half are
+/// long, with about 80 more words of filler; the average child of the index has about 15.
+fn lay_out(random: &mut Random, parts: &[Vec<String>]) -> Vec<String> {
+   let pad = if random.is_one_in(2) { 80 / (parts.len() + 1) } else { 1 };
+   let mut words = Vec::new();
+
+   add_filler(random, &mut words, pad);
+
+   for part in parts {
+      words.extend(part.iter().cloned());
+      add_filler(random, &mut words, pad.max(2));
+   }
+
+   words
+}
+
+/// What one child holds: its parts in `body`, whether `body.exact` holds the other form of
+/// each query word, and its parts in `side`, with the `Fields` layout.
+struct Child {
+   key: &'static str,
+   body: Vec<Vec<String>>,
+   is_other_form: bool,
+   side: Vec<Vec<String>>,
+}
+
+impl Child {
+   fn new(key: &'static str, body: Vec<Vec<String>>) -> Child {
+      Child { key, body, is_other_form: false, side: Vec::new() }
+   }
+
+   fn with_side(self, side: Vec<Vec<String>>) -> Child {
+      Child { side, ..self }
+   }
+
+   fn to_json(&self, random: &mut Random, layout: Layout) -> Value {
+      let body = lay_out(random, &self.body);
+      let exact: Vec<String> = body.iter().map(|word| to_exact(word, self.is_other_form)).collect();
+      let mut fields = Map::new();
+
+      fields.insert("body".to_string(), json!({ "exact": exact }));
+
+      match layout {
+         Layout::One => {}
+         Layout::Variants => fields["body"]["stem"] = json!(body),
+         Layout::Fields => {
+            let side: Vec<String> = lay_out(random, &self.side).iter().map(|word| to_exact(word, false)).collect();
+
+            fields.insert("side".to_string(), json!({ "exact": side }));
+         }
+      }
+
+      json!({ "key": self.key, "fields": fields })
+   }
+}
+
+/// Each word as a part of its own, `count` times, in reverse query order, so that no two
+/// of them are in-order neighbors.
+fn scatter(words: &[String], count: usize) -> Vec<Vec<String>> {
+   (0..count).flat_map(|_| words.iter().rev().map(|word| vec![word.clone()])).collect()
+}
+
+/// Background documents set the IDF: common words in most children, and in `body.stem`
+/// one query word of a random case in each child, so that the stems of the query words are
+/// more common than their exact forms.
+fn make_background(random: &mut Random) -> Vec<Value> {
+   (0..300)
+      .map(|index| {
+         let children: Vec<Value> = (0..4)
+            .map(|child| {
+               let mut words = Vec::new();
+
+               add_filler(random, &mut words, 12);
+               words.extend(COMMON.iter().filter(|_| !random.is_one_in(10)).map(|word| word.to_string()));
+
+               let mut stem = words.clone();
+               let mut side = Vec::new();
+
+               stem.push(format!("c{}w{}", random.below(4 * CASES * LAYOUTS.len()), random.below(6)));
+               add_filler(random, &mut side, 12);
+               side.extend(COMMON.iter().map(|word| word.to_string()));
+               json!({ "key": format!("b{child}"), "fields": { "body": { "exact": words, "stem": stem }, "side": { "exact": side } } })
+            })
+            .collect();
+
+         json!({ "id": format!("background{index}"), "fields": { "case": [ "background" ] }, "children": children })
+      })
+      .collect()
+}
+
+/// One generated case: its query words as base words, and what the order must show.
+struct Case {
+   id: String,
+   layout: Layout,
+   words: Vec<String>,
+   check: Check,
+}
+
+enum Check {
+   /// This child comes first, and is the only one that holds the whole phrase.
+   WholeFirst(&'static str),
+
+   /// The children come in this order, each before the next.
+   Before(Vec<&'static str>),
+
+   /// The order is that of `wordScore`, and `score` is `wordScore`.
+   Lexical,
+}
+
+/// Makes one case of a rule: its children, its query, and its check.
+type MakeCase = fn(&mut Random, usize, Layout) -> (Vec<Child>, Vec<String>, Check);
+
+fn make_words(case: usize, count: usize) -> Vec<String> {
+   (0..count).map(|word| format!("c{case}w{word}")).collect()
+}
+
+/// Rule 1: the whole query as an in-order phrase comes before every child without it,
+/// whatever the repeats, also before a child that holds all but one word as a phrase.
+fn make_whole_case(random: &mut Random, case: usize, _layout: Layout) -> (Vec<Child>, Vec<String>, Check) {
+   let words = make_words(case, random.between(2, 6));
+   let mut children = vec![Child::new("whole", vec![words.clone()])];
+
+   for rival in ["repeats0", "repeats1", "repeats2"] {
+      let parts = scatter(&words, random.between(1, 8));
+
+      children.push(Child::new(rival, parts.clone()).with_side(parts));
+   }
+
+   let mut parts = vec![words[..words.len() - 1].to_vec()];
+
+   parts.extend(scatter(&words, random.between(1, 8)));
+   children.push(Child::new("almost", parts.clone()).with_side(parts));
+
+   (children, words, Check::WholeFirst("whole"))
+}
+
+/// Rule 2: of children that hold the same words once each, a longer part of the query as
+/// a phrase comes before a shorter part inside it, and both come before the words apart.
+/// With two variants, the longer part is at times in the stem only, the exact variant
+/// holding other forms. With two fields, the longer part is in `body` only, and the
+/// shorter part in both fields.
+fn make_part_case(random: &mut Random, case: usize, layout: Layout) -> (Vec<Child>, Vec<String>, Check) {
+   let words = make_words(case, random.between(3, 6));
+   let shorter = random.between(2, words.len() - 1);
+   let parts_of = |length: usize| {
+      let mut parts = vec![words[..length].to_vec()];
+
+      parts.extend(scatter(&words[length..], 1));
+      parts
+   };
+   let mut longer = Child::new("longer", parts_of(shorter + 1));
+
+   longer.is_other_form = matches!(layout, Layout::Variants) && random.is_one_in(2);
+
+   let children = vec![
+      longer,
+      Child::new("shorter", parts_of(shorter)).with_side(parts_of(shorter)),
+      Child::new("apart", scatter(&words, 1)).with_side(scatter(&words, 1)),
+   ];
+   let mut query = words.clone();
+
+   if random.is_one_in(2) {
+      query.push(format!("c{case}unheld"));
+   }
+
+   (children, query, Check::Before(vec!["longer", "shorter", "apart"]))
+}
+
+/// Rule 3: a child of only very common words, as a run and repeated, never comes before a
+/// child that holds the rare words once each, apart.
+fn make_common_case(random: &mut Random, case: usize, _layout: Layout) -> (Vec<Child>, Vec<String>, Check) {
+   let rare = make_words(case, random.between(1, 3));
+   let common: Vec<String> = COMMON[..random.between(1, 3)].iter().map(|word| word.to_string()).collect();
+   let mut query = Vec::new();
+
+   for index in 0..rare.len().max(common.len()) {
+      query.extend(common.get(index).cloned());
+      query.extend(rare.get(index).cloned());
+   }
+
+   if random.is_one_in(2) {
+      query.push(format!("c{case}unheld"));
+   }
+
+   let held_common: Vec<String> = query.iter().filter(|word| common.contains(word)).cloned().collect();
+   let repeats: Vec<Vec<String>> = (0..random.between(1, 8)).map(|_| held_common.clone()).collect();
+   let children = vec![Child::new("common", repeats.clone()).with_side(repeats), Child::new("rare", scatter(&rare, 1))];
+
+   (children, query, Check::Before(vec!["rare", "common"]))
+}
+
+/// Rule 4: with one word, the order is that of the lexical score.
+fn make_one_word_case(random: &mut Random, case: usize, _layout: Layout) -> (Vec<Child>, Vec<String>, Check) {
+   const KEYS: [&str; 5] = ["one0", "one1", "one2", "one3", "one4"];
+
+   let word = make_words(case, 1);
+   let children = KEYS.iter().map(|key| Child::new(key, scatter(&word, random.between(1, 8)))).collect();
+
+   (children, word, Check::Lexical)
+}
+
+async fn build(documents: &[Value]) -> Engine {
+   let durable: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+   let serving: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+   let variant = json!({ "weight": 1.0, "positions": true });
+   let schema = json!({
+      "fields": {
+         "body": { "kind": "text", "unit": "child", "variants": { "exact": variant, "stem": variant } },
+         "side": { "kind": "text", "unit": "child", "variants": { "exact": variant } },
+         "case": { "kind": "keyword", "fast": true, "indexed": true },
+      },
+   });
+   let producer = Producer::new(durable.clone());
+   let mut transaction = producer.begin_replace("test", Some(parse_index_schema(schema).unwrap()), Some(1)).await.unwrap();
+
+   for document in documents {
+      transaction.upsert_value(document, Some(1)).unwrap();
+   }
+   transaction.commit().await.unwrap();
+
+   let engine = Engine::new(EngineOptions::new(durable, serving));
+
+   engine.build("test").await.unwrap();
+   engine
+}
+
+fn to_request(case: &Case) -> Value {
+   let exact: Vec<String> = case.words.iter().map(|word| to_exact(word, false)).collect();
+   let (tokens, fields) = match case.layout {
+      Layout::One => (json!({ "exact": exact }), json!(["body"])),
+      Layout::Variants => (json!({ "exact": exact, "stem": case.words }), json!(["body"])),
+      Layout::Fields => (json!({ "exact": exact }), json!(["body", "side"])),
+   };
+
+   json!({
+      "index": "test",
+      "tokens": tokens,
+      "fields": fields,
+      "filters": [ { "field": "case", "anyOf": [ case.id ] } ],
+      "passages": { "k": 20 },
+   })
+}
+
+fn check(case: &Case, passages: &Value) {
+   let best = passages["best"].as_array().unwrap();
+   let keys: Vec<&str> = best.iter().map(|passage| passage["child"]["key"].as_str().unwrap()).collect();
+   let place = |key: &str| keys.iter().position(|listed| *listed == key).unwrap_or_else(|| panic!("{}: no {key} in {keys:?}", case.id));
+   let context = format!("{} ({:?}): {passages}", case.id, case.layout);
+
+   match &case.check {
+      Check::WholeFirst(key) => {
+         assert_eq!(keys[0], *key, "{context}");
+         assert_eq!(best.iter().filter(|passage| passage["wholePhrase"] == json!(true)).count(), 1, "{context}");
+         assert_eq!(best[0]["phraseShare"], json!(1.0), "{context}");
+      }
+      Check::Before(order) => {
+         for pair in order.windows(2) {
+            assert!(place(pair[0]) < place(pair[1]), "{} before {}: {context}", pair[0], pair[1]);
+         }
+      }
+      Check::Lexical => {
+         let scores: Vec<(f64, f64)> =
+            best.iter().map(|passage| (passage["score"].as_f64().unwrap(), passage["wordScore"].as_f64().unwrap())).collect();
+
+         assert!(scores.iter().all(|(score, word_score)| score == word_score), "{context}");
+         assert!(best.iter().all(|passage| passage["phraseShare"] == json!(0.0)), "{context}");
+         assert!(scores.windows(2).all(|pair| pair[0].1 >= pair[1].1), "{context}");
+      }
+   }
+}
+
+#[tokio::test]
+async fn passages_follow_the_four_rules_of_their_order() {
+   let mut random = Random(0x2545f4914f6cdd1d);
+   let mut documents = make_background(&mut random);
+   let mut cases = Vec::new();
+   let makers: [MakeCase; 4] = [make_whole_case, make_part_case, make_common_case, make_one_word_case];
+
+   for (kind, make) in makers.iter().enumerate() {
+      for (place, layout) in LAYOUTS.iter().enumerate() {
+         for index in 0..CASES {
+            let number = (((kind * LAYOUTS.len()) + place) * CASES) + index;
+            let (children, words, check) = make(&mut random, number, *layout);
+            let id = format!("case{number}");
+            let children: Vec<Value> = children.iter().map(|child| child.to_json(&mut random, *layout)).collect();
+
+            documents.push(json!({ "id": id, "fields": { "case": [ id ] }, "children": children }));
+            cases.push(Case { id, layout: *layout, words, check });
+         }
+      }
+   }
+
+   let engine = build(&documents).await;
+
+   for case in &cases {
+      let response = engine.search(serde_json::from_value::<SearchRequest>(to_request(case)).unwrap()).await.unwrap();
+      let hit = response.hits.iter().find(|hit| hit.id == case.id).unwrap_or_else(|| panic!("{}: no hit", case.id));
+
+      check(case, &serde_json::to_value(hit.passages.as_ref().unwrap()).unwrap());
+   }
+}

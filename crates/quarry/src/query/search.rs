@@ -32,6 +32,7 @@ use crate::query::keyword_match::{list_keyword_clauses, KeywordClause};
 use crate::query::lexical::{get_score_ceiling, plan_terms, plan_typed_terms, LexicalScore, PlannedTerm};
 use crate::query::match_details::{measure_page, plan_match_details, HitMatchDetails, MatchPlan, MatchSummary, MeasuredHit};
 use crate::query::maxscore::{retrieve_lexical, LexicalContext, EVERY_MATCH};
+use crate::query::passages::{list_passages, plan_passages, read_passages, HitPassages, PassageInput};
 use crate::query::phrase::{join_synonym_tokens, list_phrase_bonuses, list_phrase_pairs, list_phrase_tokens, PhraseCandidate};
 use crate::query::request::{
    to_exact_request, to_word_list_request, AppliesTo, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, PhraseOptions, QueryVector,
@@ -110,6 +111,10 @@ pub struct SearchHit {
    /// How the hit's fields match the query's words, when the request asks for details.
    #[serde(skip_serializing_if = "Option::is_none")]
    pub match_details: Option<HitMatchDetails>,
+
+   /// The hit's best children, when the request asks for passages.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub passages: Option<HitPassages>,
 
    /// How many other candidates share the hit's collapse value, when the request
    /// collapses.
@@ -1146,6 +1151,7 @@ async fn build_hits(
          sort,
          highlights: None,
          match_details: None,
+         passages: None,
          collapsed: candidate.collapsed,
          matched_entries: segments[candidate.segment_index].list_matched_entries(candidate.ordinal),
       })
@@ -1586,7 +1592,32 @@ async fn search_in_scope(
          None => Ok(None),
       }
    };
-   let (mut hits, highlights, details) = futures::try_join!(build_hits(page, &segments, view, request), highlights, details)?;
+   let passages = async {
+      match &request.passages {
+         Some(options) => {
+            let plan = plan_passages(&view.schema, request, &held_tokens);
+            let inputs: Vec<PassageInput<'_>> = page
+               .iter()
+               .map(|candidate| PassageInput {
+                  segments: &segments,
+                  segment_index: candidate.segment_index,
+                  ordinal: candidate.ordinal,
+                  terms: &lexical.terms,
+                  options,
+                  plan: &plan,
+                  highlight: request.highlight.as_deref(),
+                  held_tokens: &held_tokens,
+                  schema: &view.schema,
+               })
+               .collect();
+
+            list_page_passages(&inputs).await.map(Some)
+         }
+         None => Ok(None),
+      }
+   };
+   let (mut hits, highlights, details, passages) =
+      futures::try_join!(build_hits(page, &segments, view, request), highlights, details, passages)?;
 
    for (hit, highlights) in hits.iter_mut().zip(highlights.into_iter().flatten()) {
       hit.highlights = Some(highlights);
@@ -1594,6 +1625,10 @@ async fn search_in_scope(
 
    for (hit, details) in hits.iter_mut().zip(details.into_iter().flatten()) {
       hit.match_details = Some(details);
+   }
+
+   for (hit, passages) in hits.iter_mut().zip(passages.into_iter().flatten()) {
+      hit.passages = Some(passages);
    }
 
    let match_summary = match_plan.map(|plan| plan.summary);
@@ -1813,6 +1848,30 @@ async fn browse(segments: &[Arc<SegmentState>], view: &EpochView, request: &Norm
    Ok(ScopeResult { hits, candidates: documents.len(), below_floor: false, facets, match_summary: None })
 }
 
+/// List the passages of a page's hits: every hit's reads in one round, beside the rows
+/// that give each child's document store reference, then each hit's scores, one hit at a
+/// time, yielding between hits so that a long page is not one long poll.
+async fn list_page_passages(inputs: &[PassageInput<'_>]) -> Result<Vec<HitPassages>> {
+   let reads =
+      try_join_all(inputs.iter().map(|input| try_join(read_passages(input), read_row(input.segments, input.segment_index, input.ordinal))))
+         .await?;
+   let mut listed = Vec::with_capacity(inputs.len());
+
+   for (input, (read, row)) in inputs.iter().zip(&reads) {
+      let mut passages = list_passages(input, read).await?;
+      let children = row.get("children").and_then(|children| children.as_array());
+
+      for passage in &mut passages.best {
+         passage.child = children.and_then(|children| children.get(passage.index as usize)).cloned();
+      }
+
+      listed.push(passages);
+      tokio::task::yield_now().await;
+   }
+
+   Ok(listed)
+}
+
 /// Measure each returned hit's match (docs/query.md#match-details). A similarity vector
 /// measures a hit that its list found.
 async fn list_match_details(
@@ -1853,6 +1912,13 @@ async fn list_match_details(
    measure_page(plan, hits).await
 }
 
+/// Every highlight of a hit: its own, then those of its passages.
+fn list_highlights_mut(hit: &mut SearchHit) -> impl Iterator<Item = &mut Highlight> {
+   let passages = hit.passages.iter_mut().flat_map(|passages| passages.best.iter_mut());
+
+   hit.highlights.iter_mut().flatten().chain(passages.flat_map(|passage| passage.highlights.iter_mut().flatten()))
+}
+
 /// Run one query against one epoch (docs/query.md and docs/ranking.md).
 pub async fn search_epoch(context: &SearchContext, view: &EpochView, request: NormalizedRequest) -> Result<SearchResponse> {
    let stats = Arc::new(ReadStats::new());
@@ -1873,7 +1939,7 @@ pub async fn search_epoch(context: &SearchContext, view: &EpochView, request: No
       word.index = get_typed_index(&rewritten.rewrites, &word.variant, word.index);
    }
 
-   for highlight in hits.iter_mut().flat_map(|hit| hit.highlights.iter_mut().flatten()) {
+   for highlight in hits.iter_mut().flat_map(list_highlights_mut) {
       for word in &mut highlight.words {
          *word = get_typed_index(&rewritten.rewrites, &highlight.variant, *word as usize) as u32;
       }
@@ -1912,6 +1978,7 @@ mod tests {
          sort: None,
          highlights: None,
          match_details: None,
+         passages: None,
          collapsed: None,
          matched_entries: None,
       };
