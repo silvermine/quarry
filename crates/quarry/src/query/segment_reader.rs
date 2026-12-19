@@ -626,6 +626,63 @@ impl SegmentReader {
       .await
    }
 
+   /// The span groups that hold the units from `start` to before `end`, by group index.
+   /// The groups are adjacent in their object, so each run of groups not yet cached is
+   /// one ranged read, and each group is cached as `get_span_group` caches it.
+   pub async fn get_span_groups(&self, store: &SpansRef, start: u32, end: u32) -> Result<Vec<(u32, Arc<Bytes>)>> {
+      if start >= end {
+         return Ok(Vec::new());
+      }
+
+      let table = self.load::<Vec<u32>, _>(&store.offsets, |bytes| decode_group_offsets(&bytes)).await?;
+      let key = self.get_object_key(&store.data);
+      let first = start / store.units_per_group;
+      let last = (end - 1) / store.units_per_group;
+      let get_range = |index: u32| match (table.get(index as usize), table.get(index as usize + 1)) {
+         (Some(&start), Some(&end)) => Ok((start as u64, end as u64)),
+         _ => Err(QuarryError::CorruptData(format!("no group {index} in {}", store.data))),
+      };
+      let mut found = Vec::new();
+      let mut runs: Vec<Vec<u32>> = Vec::new();
+
+      for index in first..=last {
+         match get_cached::<Bytes>(&self.cache, &format!("{key}#{index}")) {
+            Some(cached) => found.push((index, cached)),
+            None => match runs.last_mut() {
+               Some(run) if run.last() == Some(&(index - 1)) => run.push(index),
+               _ => runs.push(vec![index]),
+            },
+         }
+      }
+
+      let read = try_join_all(runs.iter().map(|run| {
+         let key = &key;
+
+         async move {
+            let (run_start, _) = get_range(run[0])?;
+            let (_, run_end) = get_range(run[run.len() - 1])?;
+            let bytes = self.store.get(key, to_range(run_start, run_end - run_start)).await?;
+            let mut groups = Vec::with_capacity(run.len());
+
+            for &index in run {
+               let (group_start, group_end) = get_range(index)?;
+               // A copy: a slice would keep the buffer of the whole read alive while the
+               // cache counts only the group's bytes.
+               let group = Arc::new(Bytes::copy_from_slice(&bytes[(group_start - run_start) as usize..(group_end - run_start) as usize]));
+
+               self.cache.set(&format!("{key}#{index}"), group.clone() as CachedObject, group.len() as u64);
+               groups.push((index, group));
+            }
+
+            Ok::<_, QuarryError>(groups)
+         }
+      }))
+      .await?;
+
+      found.extend(read.into_iter().flatten());
+      Ok(found)
+   }
+
    /// Every row of a row group, parsed, for a builder that reads most of them.
    pub async fn get_row_group(&self, index: usize) -> Result<Arc<Vec<DocumentRow>>> {
       let (key, start, end) = self.get_row_group_range(index).await?;
@@ -934,6 +991,58 @@ mod tests {
 
    fn sum_of<T: Copy + Into<u64>>(values: &[T]) -> String {
       values.iter().map(|&value| value.into() as u128).sum::<u128>().to_string()
+   }
+
+   #[tokio::test]
+   async fn span_groups_of_one_read_are_cached_as_buffers_of_their_own() {
+      use crate::build::log::get_index_prefix;
+      use crate::engine::{Engine, EngineOptions};
+      use crate::manifest::manifest::{get_log_key, parse_manifest};
+      use crate::producer::producer::Producer;
+      use crate::schema::index_schema::parse_index_schema;
+      use crate::testing::memory_blob_store::MemoryBlobStore;
+
+      let durable: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+      let serving: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+      let variant = json!({ "weight": 1.0, "positions": true, "spans": true });
+      let schema =
+         parse_index_schema(json!({ "fields": { "body": { "kind": "text", "unit": "child", "variants": { "exact": variant } } } }));
+      let child =
+         json!({ "fields": { "body": { "exact": [ "harbor", "ferry" ] } }, "spans": { "body": { "exact": [ [ 0, 6 ], [ 7, 12 ] ] } } });
+      let children: Vec<Value> =
+         (0..400).map(|index| json!({ "key": format!("c{index}"), "fields": child["fields"], "spans": child["spans"] })).collect();
+      let producer = Producer::new(durable.clone());
+      let mut transaction = producer.begin_replace("test", Some(schema.unwrap()), Some(1)).await.unwrap();
+
+      transaction.upsert_value(&json!({ "id": "long", "children": children }), Some(1)).unwrap();
+      transaction.commit().await.unwrap();
+      Engine::new(EngineOptions::new(durable.clone(), serving.clone())).build("test").await.unwrap();
+
+      let mut epoch = 1;
+
+      while durable.get(&format!("{}{}", get_index_prefix("test"), get_log_key(epoch + 1)), None).await.is_ok() {
+         epoch += 1;
+      }
+
+      let manifest =
+         parse_manifest(&durable.get(&format!("{}{}", get_index_prefix("test"), get_log_key(epoch)), None).await.unwrap()).unwrap();
+      let entry = Arc::new(manifest.segments.into_iter().find(|entry| entry.child_spans.is_some()).unwrap());
+      let store = entry.child_spans.clone().unwrap();
+      let cache = Arc::new(LruCache::<CachedObject>::new(1 << 30));
+      let reader = SegmentReader::new(Arc::new(TieredStore::new(serving, durable)), "test", entry.clone(), cache.clone(), None);
+
+      // One group in the middle is already cached, so the read is two runs.
+      let middle = reader.get_span_group(&store, store.units_per_group).await.unwrap();
+      let before = cache.get_stats().bytes;
+      let groups = reader.get_span_groups(&store, 0, entry.child_count).await.unwrap();
+      let read: Vec<&Arc<Bytes>> = groups.iter().filter(|(index, _)| *index != 1).map(|(_, group)| group).collect();
+
+      assert!(groups.len() >= 4);
+      assert!(groups.iter().any(|(index, group)| *index == 1 && Arc::ptr_eq(group, &middle)));
+
+      // Each group read owns a buffer of its own length, so the cache counts what it holds.
+      assert!(read.iter().all(|group| group.is_unique()));
+      assert_eq!(cache.get_stats().bytes - before, read.iter().map(|group| group.len() as u64).sum::<u64>());
    }
 
    #[tokio::test]

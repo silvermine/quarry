@@ -115,6 +115,15 @@ pub struct HighlightInput {
    pub fields: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PassagesInput {
+   #[serde(default)]
+   pub k: Option<f64>,
+   #[serde(default)]
+   pub prefer: Option<Tokens>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MatchDetailsInput {
@@ -362,6 +371,8 @@ pub struct SearchRequest {
    pub highlight: Option<HighlightInput>,
    #[serde(default)]
    pub match_details: Option<MatchDetailsInput>,
+   #[serde(default)]
+   pub passages: Option<PassagesInput>,
    #[serde(default)]
    pub collapse: Option<CollapseInput>,
    #[serde(default)]
@@ -746,6 +757,9 @@ pub struct NormalizedRequest {
    /// What to measure of each returned hit's match, when the request asks for it.
    pub match_details: Option<MatchDetails>,
 
+   /// How many of each returned hit's best children to give, when the request asks.
+   pub passages: Option<PassageOptions>,
+
    /// The fast keyword field whose values results are collapsed by, one result per value.
    pub collapse: Option<String>,
    pub claims: Vec<Claim>,
@@ -818,6 +832,63 @@ pub struct WordLimit {
    /// Where each position of each variant's tokens is in the text of the query: the
    /// caller's spans, or else the index of the position, as the variants line up then.
    pub spans: IndexMap<String, SpanList>,
+}
+
+/// What a request's passages give (docs/query.md#passages).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PassageOptions {
+   /// How many of the best children to give.
+   pub k: usize,
+
+   /// Words that put the children that hold them first, as tokens by variant.
+   pub prefer: Tokens,
+}
+
+/// The most passages a hit can give.
+pub const MAX_PASSAGES: usize = 20;
+
+const DEFAULT_PASSAGES: usize = 3;
+
+/// The most hits a request with passages can return.
+pub const MAX_PASSAGE_HITS: usize = 200;
+
+/// Resolve `passages`: a `k` from 1 to `MAX_PASSAGES`, and `prefer` words that the request
+/// already sends, as sent, so that no read happens before the page is known.
+fn resolve_passages(request: &SearchRequest, tokens: &Tokens, k: usize) -> Result<Option<PassageOptions>> {
+   let Some(input) = &request.passages else {
+      return Ok(None);
+   };
+
+   optional_int("passages.k", input.k, 1.0, MAX_PASSAGES as f64)?;
+
+   if tokens.values().all(|positions| positions.is_empty()) {
+      return Err(invalid("passages needs tokens"));
+   }
+
+   // Passages score every child of every hit, so the page bounds their work.
+   if k > MAX_PASSAGE_HITS {
+      return Err(invalid(format!(
+         "a request with passages returns at most {MAX_PASSAGE_HITS} hits, and its k (sent or queryDefaults.k) is {k}"
+      )));
+   }
+
+   let prefer = clear_empty_lists(input.prefer.as_ref());
+   let wildcards: HashSet<&String> = request.prefix.iter().flat_map(|prefix| &prefix.tokens).collect();
+
+   if let Some(token) = prefer.values().flatten().flat_map(TokenPosition::tokens).find(|token| wildcards.contains(token)) {
+      return Err(invalid(format!("passages.prefer takes no wildcard word: {token}")));
+   }
+
+   for (variant, positions) in &prefer {
+      let sent: HashSet<&String> = tokens.get(variant).into_iter().flatten().flat_map(TokenPosition::tokens).collect();
+      let other = positions.iter().flat_map(TokenPosition::tokens).find(|token| !sent.contains(token));
+
+      if let Some(token) = other {
+         return Err(invalid(format!("passages.prefer takes only tokens that tokens.{variant} sends: {token}")));
+      }
+   }
+
+   Ok(Some(PassageOptions { k: input.k.map_or(DEFAULT_PASSAGES, |value| value as usize), prefer }))
 }
 
 /// The most words match details can be limited to.
@@ -1030,8 +1101,11 @@ fn assert_filter_sizes(name: &str, filters: &[FilterInput]) -> Result<()> {
 
 /// The limits on how much a request holds: its lists and its strings.
 fn assert_request_sizes(request: &SearchRequest) -> Result<()> {
-   for (name, tokens) in [("tokens", &request.tokens), ("required", &request.required), ("excluded", &request.excluded)] {
-      assert_tokens(name, tokens.as_ref().unwrap_or(&Tokens::new()))?;
+   let prefer = request.passages.as_ref().and_then(|passages| passages.prefer.as_ref());
+   let lists = [("tokens", request.tokens.as_ref()), ("required", request.required.as_ref()), ("excluded", request.excluded.as_ref())];
+
+   for (name, tokens) in lists.into_iter().chain([("passages.prefer", prefer)]) {
+      assert_tokens(name, tokens.unwrap_or(&Tokens::new()))?;
    }
 
    let required_any = request.required_any.as_deref().unwrap_or(&[]);
@@ -1878,6 +1952,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
    }
 
    let match_details = resolve_match_details(request, schema, &fields, &word_lists, &tokens)?;
+   let passages = resolve_passages(request, &tokens, k)?;
    let rule = request.recency.as_ref().or(defaults.recency.as_ref());
    let recency = rule.map(RecencyOptions::from_rule).or_else(|| schema.adjustments.recency.as_ref().map(RecencyOptions::from_adjustment));
    let prefix = resolve_prefix(request)?;
@@ -1897,6 +1972,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       search_after,
       highlight,
       match_details,
+      passages,
       collapse,
       claims: request.claims.clone().unwrap_or_default(),
       phrase: resolve_phrase(request, schema),
