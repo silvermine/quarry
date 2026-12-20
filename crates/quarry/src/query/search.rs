@@ -27,6 +27,7 @@ use crate::query::exact_value::list_exact_value_holders;
 use crate::query::facets::{count_facets, FacetCounts};
 use crate::query::field_match::list_field_match_bonuses;
 use crate::query::highlight::{list_highlights, Highlight};
+use crate::query::highlight_words::{build_highlight_words, plan_highlight_words, FieldWords, HighlightWords};
 use crate::query::idf::get_idf;
 use crate::query::keyword_match::{list_keyword_clauses, KeywordClause};
 use crate::query::lexical::{get_score_ceiling, plan_terms, plan_typed_terms, LexicalScore, PlannedTerm};
@@ -193,6 +194,11 @@ pub struct SearchResponse {
    /// The words, weights, and settings every hit's match details used.
    #[serde(rename = "matchDetails", skip_serializing_if = "Option::is_none")]
    pub match_details: Option<MatchSummary>,
+
+   /// The IDF of each query word in each highlighted field variant, and whether the word
+   /// is common there, when the request sends `highlight.commonShare`.
+   #[serde(rename = "highlightWords", skip_serializing_if = "Option::is_none")]
+   pub highlight_words: Option<HighlightWords>,
    pub reads: ReadCounts,
 }
 
@@ -203,6 +209,7 @@ struct ScopeResult {
    below_floor: bool,
    facets: Vec<FacetCounts>,
    match_summary: Option<MatchSummary>,
+   highlight_words: Vec<FieldWords>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1449,7 +1456,7 @@ async fn search_in_scope(
       false => Cow::Borrowed(request),
    };
 
-   let (lexical, exact, vector, similarity, unknown_word, keyword_hits, word_lists, match_plan) = futures::try_join!(
+   let (lexical, exact, vector, similarity, unknown_word, keyword_hits, word_lists, match_plan, highlight_words) = futures::try_join!(
       get_lexical_list(&segments, view, request, &synonym_terms),
       async {
          // In exact mode the main list already searches only exact tokens.
@@ -1476,6 +1483,12 @@ async fn search_in_scope(
          match &request.match_details {
             Some(details) => plan_match_details(&segments, &view.schema, request, details, &held_tokens).await.map(Some),
             None => Ok(None),
+         }
+      },
+      async {
+         match (&request.highlight, request.common_share) {
+            (Some(fields), Some(_)) => plan_highlight_words(&segments, &view.schema, request, fields).await,
+            _ => Ok(Vec::new()),
          }
       },
    )?;
@@ -1633,7 +1646,7 @@ async fn search_in_scope(
 
    let match_summary = match_plan.map(|plan| plan.summary);
 
-   Ok(ScopeResult { hits, candidates: candidate_count, below_floor: is_below_floor, facets, match_summary })
+   Ok(ScopeResult { hits, candidates: candidate_count, below_floor: is_below_floor, facets, match_summary, highlight_words })
 }
 
 /// Load the candidates' sort values, and count them and their facets, so the counts
@@ -1845,7 +1858,7 @@ async fn browse(segments: &[Arc<SegmentState>], view: &EpochView, request: &Norm
    let page = &sorted[request.from.min(sorted.len())..page_end.min(sorted.len())];
    let hits = build_hits(page, segments, view, request).await?;
 
-   Ok(ScopeResult { hits, candidates: documents.len(), below_floor: false, facets, match_summary: None })
+   Ok(ScopeResult { hits, candidates: documents.len(), below_floor: false, facets, match_summary: None, highlight_words: Vec::new() })
 }
 
 /// List the passages of a page's hits: every hit's reads in one round, beside the rows
@@ -1945,6 +1958,10 @@ pub async fn search_epoch(context: &SearchContext, view: &EpochView, request: No
       }
    }
 
+   let highlight_words = request.common_share.map(|share| {
+      build_highlight_words(found.highlight_words, share, |variant, index| get_typed_index(&rewritten.rewrites, variant, index))
+   });
+
    Ok(SearchResponse {
       index: view.index.clone(),
       epoch: view.epoch,
@@ -1956,6 +1973,7 @@ pub async fn search_epoch(context: &SearchContext, view: &EpochView, request: No
       facets: found.facets,
       rewrites: rewritten.rewrites,
       match_details: match_summary,
+      highlight_words,
       reads: ReadCounts::from_stats(&stats),
    })
 }

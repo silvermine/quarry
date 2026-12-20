@@ -662,7 +662,7 @@ into a vector.
 | `sortAllMatches` | With a `sort` and `tokens`: `true` to sort every document that matches the words, not only the best within `depth` ([Sort](#sort)) | `false` |
 | `searchAfter` | A sorted page's cursor: the `sort` of the last hit of the previous page ([Sort](#sort)) | None |
 | `collapse` | `{ "field": ... }`, a fast keyword field: return one result per value of it ([Collapse](#collapse)) | None |
-| `highlight` | `{}`, or `{ "fields": [...] }` naming text fields: report where each returned hit holds the query's words ([Highlights](#highlights)) | No highlights; with `{}`, the searched `fields` |
+| `highlight` | `{}`, or an object with `fields`, naming text fields, and `commonShare` (0 to 1): report where each returned hit holds the query's words, and with `commonShare`, which query words are common ([Highlights](#highlights)). `commonShare` needs `tokens` | No highlights; with `{}`, the searched `fields` and no `highlightWords` |
 | `matchDetails` | `{}`, or an object with `fields` (text fields), and `maxWords` (1 to 64) with `rankBy` (a `field.variant`) and, optionally, `spans`: measure how each returned hit matches the query's words ([Match details](#match-details)) | No details; with `{}`, the searched `fields` then the fields of each `wordLists` entry, and every word |
 | `passages` | `{}`, or an object with `k` (1 to 20) and `prefer` (tokens by variant, each a token that `tokens` sends for that variant): give the best children of each returned hit, with their scores and highlights ([Passages](#passages)). Needs `tokens`, and a `k` of at most 200 | No passages; with `{}`, a `k` of 3 and no `prefer` |
 | `claims` | The caller's permission claims ([Permissions](formats/permissions.md)) | None |
@@ -1033,6 +1033,67 @@ contains `highlights`, one entry per field variant that holds a query word:
      child, whether or not the field holds a query word. The read runs in parallel with
      the positions, so it adds no round.
 
+**Common words.** When each marked word of a snippet is a very common word, such as "the"
+and "to" of the query "the ferry to the harbor", the marks tell the reader nothing. A
+caller can then show the snippet without marks. With `highlight.commonShare`, a number
+from 0 to 1, the response tells which query words are common, from the rarity of each word
+in the index. The highlights do not change: the caller still uses each position and span
+to choose the sentence and to find a phrase.
+
+```json
+"highlight": { "fields": [ "title" ], "commonShare": 0.5 },
+"tokens": { "exact": [ "the", "ferry", "to", "the", "harbor" ] }
+```
+
+gives:
+
+```json
+"highlightWords": {
+   "title.exact": [
+      { "position": 0, "idf": 0.02, "common": true },
+      { "position": 1, "idf": 3.1, "common": false },
+      { "position": 2, "idf": 0.09, "common": true },
+      { "position": 3, "idf": 0.02, "common": true },
+      { "position": 4, "idf": 2.4, "common": false }
+   ]
+}
+```
+
+   * **Keys** are `{field}.{variant}`, as the keys of match details, for each variant of
+     each highlight field that highlights count (see Variants above). Fields come in the
+     order of the highlight fields, and variants in name order. A key is in the response
+     also when no hit holds a word there.
+   * **Entries.** Each word position of `tokens[variant]` has one entry, in position
+     order. `position` is the index of the position in the request as sent, the same index
+     that `words` gives. A repeated word has an entry at each of its positions. An empty
+     position has no entry. When [repair](#wildcards-and-repair) replaces a word with
+     several, they give one entry at the index of the replaced word, with the highest
+     `idf` of them.
+   * **`idf`** is the IDF of the word in the field variant over the whole epoch, as the
+     [weights](#match-details) of match details calculate it: df and N count the units of
+     every segment of the epoch. It is the IDF that the impacts of ranking hold until
+     deltas change the totals ([Strength from the impacts](#match-details)). Thus each
+     segment and each hit gives a word the same IDF. Synonyms do not change it.
+   * **Several forms.** A position of several forms, such as a citation in several written
+     forms or a [wildcard](#wildcards-and-repair), takes the IDF of its rarest form, as
+     the [rarest form leads](ranking.md#words-with-alternatives) in ranking. Thus such a
+     position is common only when each of its forms is common. (The weights of match
+     details take the most common form.)
+   * **Words that the index does not hold.** A form that no unit of the field variant
+     holds has the highest IDF that the index can give, but no snippet can mark the form.
+     Thus the form does not count for the IDF of its position when another form of the
+     position is held. A position whose forms are all not held has that IDF, is never
+     common, and does not count for the highest `idf` of the key. For example, with the
+     query "ferry xqz", where no unit holds "xqz", "ferry" is the rarest word of the key.
+   * **`common`** is `true` when the `idf` of the word is less than `commonShare` times
+     the highest `idf` of the held words of the key. Thus the rarest held word of a key is
+     never common, a query of one word has no common word, and with `commonShare` 0 no
+     word is common.
+   * **Cost.** The engine looks up the words of each highlighted field variant in the
+     dictionary, in round C4, beside the lookups of retrieval. It reads nothing more for
+     each hit. A highlighted field variant that the query does not search can add
+     dictionary blocks to C4.
+
 ### Match details
 
 A caller that explains a result, or that ranks the page again with its own model, needs to
@@ -1374,6 +1435,7 @@ The values above are examples.
 | `belowFloor` | Present and `true` when `fusion.belowFloor` is `nearest` and the hits came from below the similarity floors |
 | `hits[].matchDetails` | Present when the request asks for [match details](#match-details): `fields`, each field variant's measures, and `vectors`, each similarity vector's measure |
 | `hits[].passages` | Present when the request asks for [passages](#passages): `children`, `matched`, `median`, and `best`, the best children of the hit, each with `index`, `child`, `wholePhrase`, `score`, `wordScore`, `phraseShare`, `preferred`, and `highlights` |
+| `highlightWords` | Present when the request sends `highlight.commonShare`: by `{field}.{variant}`, each word position's `position`, `idf`, and `common` ([common words](#highlights)) |
 | `matchDetails` | Present when the request asks for [match details](#match-details): the `words`, `omitted` words, field `fields` constants, and `settings` that the measures used |
 | `rewrites` | Present when wildcards or repair changed a word or would have: one entry per word with `variant`, `position` (its index in that variant's tokens), `typed`, `replacement`, `reason`, and `applied` ([wildcards and repair](#wildcards-and-repair)) |
 | `facets` | Present when the request names facets: one entry per facet, in request order, with its `field`, `values` (`value` and `count`) for a keyword or `ranges` (`key` and `count`), `min`, and `max` for a date or number, and `missing` ([Facets](#facets)) |
@@ -1482,7 +1544,7 @@ nothing to read costs nothing.
 | C1 | Commit log listing (durable tier) | The cached epoch was confirmed longer ago than the refresh interval |
 | C2 | Manifest (durable tier) | The epoch's manifest is not cached |
 | C3 | Each segment's metadata (`meta.bin`: partition directories, child map, permission index and string table, row group and span group offsets, and a delta's dictionary index), the shared dictionary index, and the synonym set | Not cached |
-| C4 | The dictionary blocks for the query's term keys: one shared block per key, plus one block per key in each delta segment; with match details, also the keys of each measured field variant | Not cached |
+| C4 | The dictionary blocks for the query's term keys: one shared block per key, plus one block per key in each delta segment; with match details, also the keys of each measured field variant; with `highlight.commonShare`, also the keys of each highlighted field variant | Not cached |
 | 1 | Posting lists of up to 32 KiB in full, and heads of longer lists (every list in full in a segment scored exhaustively); visibility data (the permission groups the claims name, filter columns, and tombstones); document ID map entries for pins; probed partition ranges of the binary signature matrix and their row map entries | Not cached |
 | 2 | Blocks of blocked lists that can still matter (none in a segment scored exhaustively); int8 rows of vector candidates | Not cached |
 | 2B | Child-unit blocks still unread for candidates that can reach θ | The breadth-bonus cap is greater than 0 and round 2 pruned such blocks |

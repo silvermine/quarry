@@ -106,8 +106,8 @@ pub struct MatchSummary {
 
 /// A token's dictionary entry in each segment, by segment index, and its document frequency
 /// summed over them, as stored.
-struct TermEntries {
-   frequency: f64,
+pub(crate) struct TermEntries {
+   pub(crate) frequency: f64,
    entries: Vec<Option<DictionaryEntry>>,
 }
 
@@ -375,7 +375,7 @@ fn limit_words(
 }
 
 /// Look up, in every segment, each token that can hold a word of each field variant.
-async fn list_term_entries(
+pub(crate) async fn list_term_entries(
    segments: &[Arc<SegmentState>],
    field_variants: impl Iterator<Item = (String, &String)>,
    held_tokens: &Tokens,

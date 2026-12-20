@@ -113,6 +113,8 @@ pub struct CollapseInput {
 pub struct HighlightInput {
    #[serde(default)]
    pub fields: Option<Vec<String>>,
+   #[serde(default)]
+   pub common_share: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -754,6 +756,10 @@ pub struct NormalizedRequest {
    /// The text fields to report highlight positions in, when the request asks for them.
    pub highlight: Option<Vec<String>>,
 
+   /// Below what share of the highest IDF a query word of a highlighted field is common,
+   /// when the request asks which words are (docs/query.md#highlights).
+   pub common_share: Option<f64>,
+
    /// What to measure of each returned hit's match, when the request asks for it.
    pub match_details: Option<MatchDetails>,
 
@@ -1181,6 +1187,7 @@ fn assert_request_values(request: &SearchRequest) -> Result<()> {
    optional_int("depth", request.depth, 1.0, MAX_DEPTH as f64)?;
    optional_int("vectorDepth", request.vector_depth, 1.0, unbounded)?;
    check_range("commonWordsShare", request.common_words_share, 0.0, 1.0)?;
+   check_range("highlight.commonShare", request.highlight.as_ref().and_then(|input| input.common_share), 0.0, 1.0)?;
 
    let phrase = request.phrase.clone().unwrap_or_default();
    let fusion = request.fusion.clone().unwrap_or_default();
@@ -1855,6 +1862,12 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       return Err(invalid(format!("highlight fields must be text fields: {name}")));
    }
 
+   let common_share = request.highlight.as_ref().and_then(|input| input.common_share);
+
+   if common_share.is_some() && request.tokens.is_none() {
+      return Err(invalid("highlight.commonShare needs tokens"));
+   }
+
    let has_keyword_match = request.keyword_match.as_ref().is_some_and(|clauses| !clauses.is_empty());
    let has_query = request.tokens.is_some() || request.vector.is_some() || has_vectors || has_keyword_match;
 
@@ -1971,6 +1984,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       sort,
       search_after,
       highlight,
+      common_share,
       match_details,
       passages,
       collapse,
