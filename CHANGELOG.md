@@ -3,6 +3,36 @@
 All notable changes to this project will be documented in this file.
 See [our coding standards][commit-messages] for commit guidelines.
 
+## [0.10.0](https://github.com/silvermine/quarry/compare/v0.9.0...v0.10.0) (2026-12-20)
+
+
+### ⚠ BREAKING CHANGES
+
+* A new file type and new manifest keys: the
+  [alternative counts](docs/formats/lexical.md#alternative-counts-bsac) (`BSAC`, files
+  under `alt/`) and the segment keys `alternatives` and `chunkAlternatives`. No format
+  version changed. A segment without the counts scores as before, so an index built
+  before 0.10 needs no rebuild.
+* The schema option `alternativeWeight` of a text variant
+  ([alternative weight](docs/ranking.md#alternative-weight)) is off by default.
+  Software before 0.10 refuses a schema that sets the option. Upgrade in this order:
+  query workers and garbage collection, then builders, then producers. Then set the
+  option with a replace, which rebuilds the index. To go back to software before 0.10,
+  first roll back to an epoch whose schema does not set the option.
+* Rust crate: `SegmentEntry` has the fields `alternatives` and `chunk_alternatives`;
+  `Magic` has `AlternativeCounts`; `ObjectRole` has `AlternativeCounts`; `Variant` has
+  `alternative_weight`.
+
+### Features
+
+* weigh matches at positions that hold several tokens ([d62bf51](https://github.com/silvermine/quarry/commit/d62bf5139f42af5af4517308cad6f6aee32fd5f5))
+* weigh crowded matches in chunk scores and phrase rescoring ([c20680c](https://github.com/silvermine/quarry/commit/c20680c92c71d5f61defc12dcf97a8dfc4b98956))
+* add the alternative counts format ([455d360](https://github.com/silvermine/quarry/commit/455d3600be21e34931ed6e4ec6c9738b0aa48198))
+
+### Bug Fixes
+
+* refuse a rankBy variant that has no tokens ([7261528](https://github.com/silvermine/quarry/commit/726152897cced44fbd676df8bedc11a4d9e0437f))
+
 ## [0.9.0](https://github.com/silvermine/quarry/compare/v0.8.0...v0.9.0) (2026-12-20)
 
 
