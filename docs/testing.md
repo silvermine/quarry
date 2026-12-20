@@ -163,7 +163,11 @@ are not set.
 The `quarry-bench` crate does the same for whole queries. It runs the requests in golden
 files over a local index. It checks that each request returns exactly the golden hits, IDs
 and scores in order. It compares wall time and processor time with the times that the
-golden run recorded.
+golden run recorded. With `--chunks <json>`, it also runs each request with that JSON as
+its [`chunks`](query.md#chunks) option, checks that the chunks change no hit, and reports
+the time that they add. Its `cold` mode drops the files of the index from the page cache
+before each request. It fails when the drop fails, and warns when part of the index stays
+in the page cache.
 
 ## The 0.8 index fixture
 

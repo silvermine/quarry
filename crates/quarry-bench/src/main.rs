@@ -3,16 +3,22 @@
 //! wall and processor time with the timings the golden run recorded.
 //!
 //! Usage: `quarry-bench-local --golden <dir> --data <dir> [--index <name>]
-//! [--kind lexical|hybrid]... [--mode warm|coldcache|repeat]... [--threads <n>]
-//! [--blocking-threads <n>] [--show <n>]`
+//! [--kind lexical|hybrid]... [--mode warm|coldcache|cold|repeat]... [--threads <n>]
+//! [--blocking-threads <n>] [--show <n>] [--chunks <json>]`
 //!
 //! Modes match the golden run's: `warm` reuses one engine after 20 warm-up queries,
 //! `coldcache` makes a new engine per query over the same store objects, and `repeat`
 //! runs each query twice on the warm engine and times the second run, which reads
-//! (almost) nothing, so it approximates compute alone.
+//! (almost) nothing, so it approximates compute alone. `cold` is `coldcache` with every
+//! file of the data folder dropped from the page cache before each query.
+//!
+//! With `--chunks`, each query also runs with that `chunks` option, right after it runs
+//! without, in the same mode; in `warm` mode, both run once before either is timed. The
+//! bench checks that the chunks change no hit, and reports the time that they add, query
+//! by query.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -52,6 +58,7 @@ struct GoldenLine {
    modes: HashMap<String, Timing>,
 }
 
+#[derive(Clone, Copy)]
 struct Measured {
    ms: f64,
    cpu_ms: f64,
@@ -67,6 +74,7 @@ struct Args {
    threads: usize,
    blocking_threads: usize,
    show: usize,
+   chunks: Option<Value>,
 }
 
 fn parse_args() -> Args {
@@ -79,6 +87,7 @@ fn parse_args() -> Args {
       threads: 1,
       blocking_threads: 4,
       show: 10,
+      chunks: None,
    };
    let mut values = std::env::args().skip(1);
 
@@ -94,6 +103,7 @@ fn parse_args() -> Args {
          "--threads" => args.threads = value.parse().expect("--threads takes a number"),
          "--blocking-threads" => args.blocking_threads = value.parse().expect("--blocking-threads takes a number"),
          "--show" => args.show = value.parse().expect("--show takes a number"),
+         "--chunks" => args.chunks = Some(serde_json::from_str(&value).expect("--chunks takes a JSON object")),
          _ => panic!("unknown flag {flag}"),
       }
    }
@@ -126,6 +136,90 @@ fn pct(values: &[f64], q: f64) -> f64 {
 
    sorted.sort_by(|a, b| a.total_cmp(b));
    sorted[((q * sorted.len() as f64).floor() as usize).min(sorted.len() - 1)]
+}
+
+fn list_files(folder: &Path, files: &mut Vec<PathBuf>) {
+   for entry in std::fs::read_dir(folder).unwrap_or_else(|error| panic!("cannot list {}: {error}", folder.display())) {
+      let path = entry.expect("a folder entry").path();
+
+      if path.is_dir() {
+         list_files(&path, files);
+      } else {
+         files.push(path);
+      }
+   }
+}
+
+/// Drop every page of every file under `folder` from the page cache: on macOS, `msync`
+/// with `MS_INVALIDATE` over a shared mapping, as `vmtouch -e` does, and elsewhere
+/// `posix_fadvise` with `POSIX_FADV_DONTNEED`. Fails when a call fails, and returns the
+/// bytes of the folder that are still in the page cache after the drop.
+fn evict(folder: &Path) -> u64 {
+   let mut files = Vec::new();
+   let mut resident = 0;
+
+   list_files(folder, &mut files);
+
+   for path in &files {
+      with_file(path, drop_pages);
+   }
+
+   for path in &files {
+      with_file(path, |fd, length| resident += count_resident(fd, length));
+   }
+
+   resident
+}
+
+/// Run `work` with the descriptor and length of a file that is not empty.
+fn with_file(path: &Path, work: impl FnOnce(i32, usize)) {
+   use std::os::unix::io::AsRawFd;
+
+   let file = std::fs::File::open(path).unwrap_or_else(|error| panic!("cannot open {}: {error}", path.display()));
+   let length = file.metadata().map_or(0, |metadata| metadata.len() as usize);
+
+   if length > 0 {
+      work(file.as_raw_fd(), length);
+   }
+}
+
+#[cfg(target_os = "macos")]
+fn drop_pages(fd: i32, length: usize) {
+   let mapped = unsafe { libc::mmap(std::ptr::null_mut(), length, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
+
+   assert!(mapped != libc::MAP_FAILED, "cannot map a file of the data folder: {}", std::io::Error::last_os_error());
+
+   let result = unsafe { libc::msync(mapped, length, libc::MS_INVALIDATE) };
+   let error = std::io::Error::last_os_error();
+
+   unsafe { libc::munmap(mapped, length) };
+   assert!(result == 0, "msync cannot drop a file of the data folder from the page cache: {error}");
+}
+
+#[cfg(not(target_os = "macos"))]
+fn drop_pages(fd: i32, length: usize) {
+   let result = unsafe { libc::posix_fadvise(fd, 0, length as libc::off_t, libc::POSIX_FADV_DONTNEED) };
+
+   assert!(
+      result == 0,
+      "posix_fadvise cannot drop a file of the data folder from the page cache: {}",
+      std::io::Error::from_raw_os_error(result)
+   );
+}
+
+/// The bytes of a file that are in the page cache, from `mincore` over a mapping.
+fn count_resident(fd: i32, length: usize) -> u64 {
+   let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+   let mapped = unsafe { libc::mmap(std::ptr::null_mut(), length, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
+
+   assert!(mapped != libc::MAP_FAILED, "cannot map a file of the data folder: {}", std::io::Error::last_os_error());
+
+   let mut flags = vec![0; length.div_ceil(page)];
+   let result = unsafe { libc::mincore(mapped, length, flags.as_mut_ptr()) };
+
+   unsafe { libc::munmap(mapped, length) };
+   assert!(result == 0, "mincore cannot tell what the page cache holds: {}", std::io::Error::last_os_error());
+   (flags.iter().filter(|&&flag| flag & 1 != 0).count() * page) as u64
 }
 
 fn read_golden(path: &PathBuf) -> Vec<GoldenLine> {
@@ -168,6 +262,7 @@ fn describe_mismatch(golden: &[GoldenHit], hits: &[(String, f64)]) -> Option<Str
 }
 
 struct Bench {
+   data: PathBuf,
    durable: Arc<dyn BlobStore>,
    serving: Arc<dyn BlobStore>,
 }
@@ -215,37 +310,88 @@ impl Bench {
 
       for mode in &args.modes {
          let mut measured = Vec::with_capacity(lines.len());
+         let mut chunked = Vec::with_capacity(lines.len());
          let mut mismatches = 0;
 
          for line in &lines {
-            let fresh = (mode == "coldcache").then(|| self.new_engine());
-            let engine = fresh.as_ref().unwrap_or(&warm);
+            let with_chunks = args.chunks.as_ref().map(|chunks| {
+               let mut request = line.request.clone();
 
-            if mode == "repeat" {
-               let _ = engine.search(to_request(&line.request)).await;
+               request["chunks"] = chunks.clone();
+               request
+            });
+
+            // On the warm engine, the second of the pair would otherwise find what the
+            // first read, so each runs once before either is timed.
+            if let Some(request) = with_chunks.as_ref().filter(|_| mode == "warm") {
+               let _ = warm.search(to_request(&line.request)).await;
+               let _ = warm.search(to_request(request)).await;
             }
 
-            let (result, measure) = self.timed(engine, &line.request).await;
+            let (result, measure) = self.run_once(&warm, mode, &line.request).await;
             let problem = match &result {
                Ok(hits) => describe_mismatch(&line.hits, hits),
                Err(error) => Some(format!("  error: {error}")),
             };
+            let mut problems: Vec<String> = problem.into_iter().collect();
 
-            if let Some(detail) = problem {
+            if let Some(request) = &with_chunks {
+               let (chunk_result, chunk_measure) = self.run_once(&warm, mode, request).await;
+               let plain: Vec<GoldenHit> = result.iter().flatten().map(|(id, score)| GoldenHit { id: id.clone(), score: *score }).collect();
+
+               problems.extend(match &chunk_result {
+                  Ok(hits) => describe_mismatch(&plain, hits).map(|detail| format!("  with chunks:\n{detail}")),
+                  Err(error) => Some(format!("  error with chunks: {error}")),
+               });
+               chunked.push(chunk_measure);
+            }
+
+            if !problems.is_empty() {
                mismatches += 1;
-               if mismatches <= args.show {
-                  println!(
-                     "MISMATCH {kind} {mode} query {} tokens {}\n{detail}",
-                     line.i,
-                     line.request.get("tokens").map(Value::to_string).unwrap_or_default()
-                  );
-               }
+               self.show_problem(args, kind, mode, line, &problems.join("\n"), mismatches);
             }
             measured.push(measure);
          }
 
          report(args, kind, mode, &lines, &measured, mismatches);
+
+         if !chunked.is_empty() {
+            report_chunks(args, kind, mode, &measured, &chunked);
+         }
       }
+   }
+
+   /// Run one query in a mode: on the warm engine, on a new engine, or on a new engine
+   /// after the data folder leaves the page cache; with `repeat`, twice, timing the second.
+   async fn run_once(&self, warm: &Engine, mode: &str, request: &Value) -> (Result<Vec<(String, f64)>, String>, Measured) {
+      if mode == "cold" {
+         let resident = evict(&self.data);
+
+         if resident > 0 {
+            eprintln!("warning: {resident} bytes of the data folder stayed in the page cache, so this cold query is partly warm");
+         }
+      }
+
+      let fresh = matches!(mode, "coldcache" | "cold").then(|| self.new_engine());
+      let engine = fresh.as_ref().unwrap_or(warm);
+
+      if mode == "repeat" {
+         let _ = engine.search(to_request(request)).await;
+      }
+
+      self.timed(engine, request).await
+   }
+
+   fn show_problem(&self, args: &Args, kind: &str, mode: &str, line: &GoldenLine, detail: &str, mismatches: usize) {
+      if mismatches > args.show {
+         return;
+      }
+
+      println!(
+         "MISMATCH {kind} {mode} query {} tokens {}\n{detail}",
+         line.i,
+         line.request.get("tokens").map(Value::to_string).unwrap_or_default()
+      );
    }
 }
 
@@ -291,6 +437,27 @@ fn report(args: &Args, kind: &str, mode: &str, lines: &[GoldenLine], measured: &
    );
 }
 
+/// The time that `--chunks` adds: the percentiles of each run, and of the difference of
+/// each query with chunks from the same query without.
+fn report_chunks(args: &Args, kind: &str, mode: &str, plain: &[Measured], chunked: &[Measured]) {
+   let ms: Vec<f64> = chunked.iter().map(|m| m.ms).collect();
+   let added: Vec<f64> = plain.iter().zip(chunked).map(|(plain, chunked)| chunked.ms - plain.ms).collect();
+   let added_cpu: Vec<f64> = plain.iter().zip(chunked).map(|(plain, chunked)| chunked.cpu_ms - plain.cpu_ms).collect();
+   let added_requests: Vec<f64> =
+      plain.iter().zip(chunked).map(|(plain, chunked)| chunked.requests as f64 - plain.requests as f64).collect();
+
+   println!(
+      "  chunks {} {kind:<7} {mode:<9} ms p50 {:.2} p95 {:.2} | added ms p50 {:.2} p95 {:.2} | added cpu p50 {:.2} | added requests p50 {}",
+      args.index,
+      pct(&ms, 0.5),
+      pct(&ms, 0.95),
+      pct(&added, 0.5),
+      pct(&added, 0.95),
+      pct(&added_cpu, 0.5),
+      pct(&added_requests, 0.5)
+   );
+}
+
 fn main() {
    let args = parse_args();
 
@@ -310,6 +477,7 @@ fn main() {
 
    runtime.block_on(async {
       let bench = Bench {
+         data: args.data.clone(),
          durable: Arc::new(FsBlobStore::new(args.data.join("durable"))),
          serving: Arc::new(FsBlobStore::new(args.data.join("serving"))),
       };
