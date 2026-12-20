@@ -1128,8 +1128,10 @@ first occurrence, as the [phrase rescore](ranking.md#proximity-mode) and
 [field matching](ranking.md#field-matching) count them. A field holds a word when it holds
 any of its alternatives, or a one-word [synonym](synonyms.md) of it.
 
-**The word limit.** With `maxWords`, the measures use at most `maxWords` words of each
-variant:
+**The word limit.** The `rankBy` variant must have at least one word that the request
+searches, so with `match` [`exact`](ranking.md#exact-matching) the `rankBy` variant is an
+`exact` variant; else Quarry refuses the request. With `maxWords`, the measures use at
+most `maxWords` words of each variant:
 
    * A variant with at most `maxWords` words keeps all of them.
    * The `rankBy` variant keeps its words with the largest weights in the `rankBy` field
