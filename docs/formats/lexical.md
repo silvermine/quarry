@@ -333,7 +333,8 @@ The terms are:
      chunk-unit field. df(*t*) is the number of units with at least one occurrence of *t*
      in the field variant.
    * tf(*t*, *d*) is the number of positions that hold *t* in the field variant of unit
-     *d*.
+     *d*. In a variant with an [alternative weight](../ranking.md#alternative-weight), it
+     is the sum of the weights of those positions instead.
    * len(*d*) is the count of positions that hold a token in unit *d* in the field
      variant. Alternatives at one position count one time, and
      [empty positions](../producers.md#empty-positions) do not count. avgLen is the total
@@ -409,3 +410,48 @@ firstChunk[*d*] to firstChunk[*d* + 1] − 1, and they can be in more than one b
 the group of every block whose ordinal range intersects that chunk range. The ordinal
 range of a block starts after the last ordinal of the previous block and ends at its own
 last ordinal, inclusive.
+
+## Alternative counts (BSAC)
+
+A text variant with an [alternative weight](../ranking.md#alternative-weight) keeps the
+count of tokens at each of its positions that holds more than one. The postings and the
+positions do not say how many tokens share a position, and the terms are hashes, so no
+reader can find the other tokens of a position. [Chunk scores](../query.md#chunk-scores)
+and the [phrase rescore](../ranking.md#phrase-rescore) read these counts, only for the
+units that they score.
+
+A segment has one store for document-unit fields and one for chunk-unit fields, each when
+the schema weighs alternatives in any field variant of that unit. The `alternatives` and
+`chunkAlternatives` keys of the segment entry name the two stores
+([manifest](manifest.md#segment-entries)). The value of each key has the keys of the
+[span stores](document-store.md#spans-bssn): `unitsPerGroup` (128), `groups`, `fields`,
+`data`, and `offsets`.
+
+| Store | Units, in order | Data | Offsets |
+| --- | --- | --- | --- |
+| Document-unit fields | Documents, by ordinal | `alt/counts.bin` | `alt/offsets.bin` |
+| Chunk-unit fields | Chunks, by [chunk ordinal](README.md#ordinals) | `alt/chunk-counts.bin` | `alt/chunk-offsets.bin` |
+
+Units are packed into groups of `unitsPerGroup`, as spans are. The offsets object has the
+layout of the [row group offsets](document-store.md#row-group-offsets-bsro), and it is
+bundled into the [segment metadata](README.md#segment-metadata).
+
+The store is sparse: a group lists only the units and field variants that have a position
+with more than one token. Most positions hold one token, so most units take no bytes. Each
+group is a `BSAC` file: the [file header](README.md#file-header), format version 1 (record
+count = lists), then each list, in ascending order of unit and then field:
+
+| Item | Type | Meaning |
+| --- | --- | --- |
+| Unit | varint | The unit's index in the group, below `unitsPerGroup` |
+| Field | varint | The field variant's index in the store's `fields` |
+| Count | varint | The positions in the list, at least 1 |
+| For each position: delta | varint | The position minus the previous position of the list (0 before the first); above 0 after the first |
+| For each position: tokens | u8 | The count of tokens at the position, from 2 to 64 |
+
+A position that the list does not hold has one token, or none. A reader rejects a group
+with lists out of order, a unit or field outside the store, a list of no positions,
+positions that do not ascend, a count outside 2 to 64, or bytes after the last list.
+
+A segment built before version 0.10 has no alternative counts. A search gives each of its
+positions the weight 1.

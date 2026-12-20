@@ -285,6 +285,47 @@ score(d)        the sum of its terms' contributions, with each word's alternativ
    * **Pair terms from two words** with alternatives are alternatives of each other in the
      same way.
 
+### Alternative weight
+
+A position can hold many alternatives that are not forms of one word, such as a range of
+items that a producer indexes at one place in the text. A match at such a position tells
+less about the document than a match at a position that holds only the matched token. But
+each alternative is its own term, so without a weight the two matches score the same. The
+`alternativeWeight` option of a text variant ([Schema](schema.md#field-options)) makes a
+match at a position that holds several tokens count less:
+
+```text
+n               the count of tokens at a position of a document (1 to 64)
+w(n)            1 / (1 + (log2(n) / log2(halfAt)) ^ steepness)
+tf(t, d)        the sum of w(n) over the positions of unit d that hold t, in position order
+pair weight     a pair position takes the lower weight of its two source positions:
+                   w(max(n₁, n₂))
+```
+
+   * **One token weighs 1.** w(1) = 1, so a variant whose positions each hold one token
+     scores exactly as without the option. `halfAt` is the count of tokens that weighs one
+     half, and `steepness` sets how fast the weight falls around it. For example, with
+     `halfAt` 20 and `steepness` 4.27, w is 1.00 at 2, 0.96 at 4, 0.75 at 10, 0.50 at 20,
+     and 0.25 at 49.
+   * **Term scores.** The builder puts tf into [impacts](formats/lexical.md#impacts).
+     Length and idf do not change. Every build does this: a delta, a merge, and a rebuild.
+     A pair variant takes the option of its source variant.
+   * **Bounds stay exact.** The maximum impacts of the dictionary and of the skip tables
+     come from the weighted impacts. A search adds impacts as before, so every rule of
+     [why the result is exact](#why-the-result-is-exact) holds.
+   * **Positions read at search time.** [Chunk scores](query.md#chunk-scores) and the
+     [phrase rescore](#phrase-rescore) read positions, not impacts. They read the count of
+     tokens at a position from the segment's
+     [alternative counts](formats/lexical.md#alternative-counts-bsac), only for the units
+     that they score. A segment without alternative counts, such as a segment built before
+     version 0.10, gives each of its positions the weight 1.
+   * **No change elsewhere.** [Match details](query.md#match-details) recover strength
+     from impacts, so their strength agrees with the weight. Their proximity and order do
+     not use the weight. Highlights show a match at a position of several tokens as
+     before.
+   * **Arithmetic.** The weight uses `log2` and `pow`, which are not correctly rounded in
+     every runtime, as for [recency](#recency).
+
 ### Empty positions
 
 A position in a document or a request can be an
@@ -1190,6 +1231,14 @@ phrase          for each d in the top `window` by fused score (only these can ga
      [chunk scores](query.md#chunk-scores), which a result shows. In a test, reading the
      top chunk changed almost no order, and reading it would score the chunks of every
      document of the window.
+   * **Alternative weights.** In a variant with an
+     [alternative weight](#alternative-weight), each credit of two positions below is
+     taken times the lower weight of the two. Adjacent mode credits a pair with the
+     largest share(f) × lower weight among the in-order neighbors of the pair. In each
+     field, proximity mode takes the largest lower weight × 1 / (1 + cost) among the pairs
+     of positions with a cost below `phrase.maxGap` as prox(f) / share(f), and the largest
+     lower weight among in-order neighbors as the in-order credit. With each weight 1,
+     both modes give the bonuses below.
    * **Field weights.** By default, a phrase earns the same bonus in every field. With
      `phrase.fieldWeighted`, both modes multiply the credit of a pair by the share of the
      field where the pair matched. That share is the weight of the field variant
@@ -1428,9 +1477,10 @@ Specifically:
    * **Vector retrieval is approximate but deterministic.** Its result is a pure function
      of the epoch and the request, as specified above.
    * **Every score is reproducible.** All arithmetic is `f64` in the orders fixed above.
-     Thus every score is bit-identical across implementations, except the recency factor
-     and a `scoreShare` credit with a `shareExponent` other than 1: their `pow` is
-     bit-identical only in one implementation.
+     Thus every score is bit-identical across implementations, except the recency factor,
+     a `scoreShare` credit with a `shareExponent` other than 1, and an
+     [alternative weight](#alternative-weight): their `pow` is bit-identical only in one
+     implementation.
 
 ### How to test it
 
