@@ -53,6 +53,11 @@ pub(crate) struct OrdinalRange {
 }
 
 impl OrdinalRange {
+   /// The range of one unit.
+   pub(crate) fn of_unit(ordinal: u32) -> OrdinalRange {
+      OrdinalRange { start: ordinal, end: ordinal + 1 }
+   }
+
    /// The first unit, which is the unit itself for a range of one.
    pub(crate) fn start(&self) -> u32 {
       self.start
@@ -106,7 +111,7 @@ const PREFETCH_GAP_BYTES: u64 = 4096;
 
 pub(crate) fn get_candidate_range(candidate: &PhraseCandidate, is_chunk: bool) -> OrdinalRange {
    if !is_chunk {
-      return OrdinalRange { start: candidate.ordinal, end: candidate.ordinal + 1 };
+      return OrdinalRange::of_unit(candidate.ordinal);
    }
 
    let range = candidate.segment.get_chunk_range(candidate.ordinal);

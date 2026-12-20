@@ -172,10 +172,10 @@ After the header (record count = vector rows), entry *r* is eight bytes at byte 
 | 0 | 4 | u32 | Segment-local document ordinal |
 | 4 | 4 | u32 | Chunk index into that document's `chunks` in the [document store](document-store.md#row-groups); `0xFFFFFFFF` when the vector belongs to the document itself |
 
-With the chunk index, a result can report which chunk (passage) matched best, for deep
-linking. A query never reads the whole row map. It reads only the entries of the rows that
-it probes, with ranged reads that it sends in the same round as the probed signature
-ranges.
+With the chunk index, vector retrieval names the closest chunk of a document, which fusion
+can keep as the best chunk of the document ([ranking](../ranking.md#fusion)). A query
+never reads the whole row map. It reads only the entries of the rows that it probes, with
+ranged reads that it sends in the same round as the probed signature ranges.
 
 ## Chunk rows (BSCR)
 
@@ -185,11 +185,13 @@ segment to its vector row. After the header (record count = chunks in the segmen
 [chunk ordinal](README.md#ordinals) *c*, or `0xFFFFFFFF` when the chunk has no vector in
 this field. The manifest names the file as the `chunkRows` of the vector field.
 
-The chunk scores of a hit need the vector of each chunk of the hit.
-The row map goes from a row to its chunk, and the rows are in partition order, so it
-cannot find them. A query loads the whole file into the memory cache, and then reads the
-rows of the hit's chunks from the int8 matrix with the merged reads of rescoring. The file
-is 4 bytes for each chunk: a segment of 500,000 chunks has a file of 2 MB.
+The [chunk scores](../query.md#chunk-scores) of a hit need the vector of each chunk of the
+hit. The row map goes from a row to its chunk, and the rows are in partition order, so the
+row map cannot find the vectors of those chunks. A query loads the whole file into the
+memory cache. The query then reads the rows of the chosen chunks from the int8 matrix with
+the merged reads of rescoring, within the limits that the
+[cost of chunk scores](../query.md#chunk-scores) gives. The file is 4 bytes for each
+chunk: a segment of 500,000 chunks has a file of 2 MB.
 
 Every segment that a build writes has chunk rows: a delta, a merge, and a rebuild. A
 segment built before version 0.9 has none, and its chunks get no meaning score until a

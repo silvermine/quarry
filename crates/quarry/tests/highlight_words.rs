@@ -144,6 +144,7 @@ async fn each_field_marks_the_words_by_its_own_idf() {
    let request = json!({
       "tokens": { "exact": [ "the", "harbor" ] },
       "highlight": { "fields": [ "title", "body" ], "commonShare": 0.5 },
+      "chunks": {},
    });
    let response = search(&engine, request).await;
    let words = serde_json::to_value(&response.highlight_words).unwrap();

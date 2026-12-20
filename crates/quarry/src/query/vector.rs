@@ -438,6 +438,27 @@ pub async fn search_segment_vectors(
    Ok(fold_rows(selected, segment_index, &int8_query, breadth, |row| rescore_rows.get(&row).map(|bytes| &bytes[..])))
 }
 
+/// A similarity above a floor, as a share of the rest of the range, from 0 to 1.
+pub(crate) fn get_floored(similarity: f64, floor: f64) -> f64 {
+   ((similarity - floor) / (1.0 - floor)).max(0.0)
+}
+
+/// Read rows of a field's int8 matrix with the merged reads of rescoring, and give each
+/// row's similarity to the query, as rescoring calculates it.
+pub(crate) async fn read_row_similarities(
+   segment: &SegmentState,
+   record: &VectorFieldRecord,
+   values: &[f32],
+   rows: &[usize],
+) -> Result<HashMap<usize, f64>> {
+   let i8_dims = record.i8_dims as usize;
+   let gap = RESCORE_GAP_BYTES.checked_div(i8_dims).unwrap_or(usize::MAX);
+   let read = segment.reader.read_matrix_rows(&record.i8, i8_dims, rows, gap).await?;
+   let query = quantize_int8(values, i8_dims);
+
+   Ok(read.into_iter().map(|(row, bytes)| (row, get_int8_similarity(&bytes, 0, &query))).collect())
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;
@@ -467,6 +488,14 @@ mod tests {
 
    fn list_owners(ordinals: &[u32]) -> Vec<u8> {
       ordinals.iter().flat_map(|ordinal| [ordinal.to_le_bytes(), NO_CHUNK.to_le_bytes()].concat()).collect()
+   }
+
+   #[test]
+   fn a_similarity_at_or_below_the_floor_floors_to_0() {
+      assert_eq!(get_floored(0.2, 0.2), 0.0);
+      assert_eq!(get_floored(0.1, 0.2), 0.0);
+      assert_eq!(get_floored(0.75, 0.5), 0.5);
+      assert_eq!(get_floored(1.0, 0.0), 1.0);
    }
 
    #[test]

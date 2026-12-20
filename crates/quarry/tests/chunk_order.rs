@@ -1,5 +1,5 @@
-//! Property checks of the order of passages (docs/query.md#passages), over many generated
-//! cases in one index with the default BM25: queries of 2 to 6 words, chunks much
+//! Property checks of the order of chunks by their word scores (docs/query.md#chunks),
+//! over many generated cases in one index with the default BM25 and no vectors: queries of 2 to 6 words, chunks much
 //! shorter and much longer than the average chunk, query words that no chunk holds, and
 //! three layouts: one field variant, two variants of one field with different IDF, and two
 //! fields.
@@ -182,8 +182,8 @@ enum Check {
    /// The chunks come in this order, each before the next.
    Before(Vec<&'static str>),
 
-   /// The order is that of `wordScore`, and `score` is `wordScore`.
-   Lexical,
+   /// The chunks come in this order: the most repeats first, ties to the earlier chunk.
+   Repeats(Vec<&'static str>),
 }
 
 /// Makes one case of a rule: its chunks, its query, and its check.
@@ -268,14 +268,18 @@ fn make_common_case(random: &mut Random, case: usize, _layout: Layout) -> (Vec<C
    (chunks, query, Check::Before(vec!["rare", "common"]))
 }
 
-/// Rule 4: with one word, the order is that of the lexical score.
+/// Rule 4: with one word, the chunk with more repeats comes first, however long it is.
 fn make_one_word_case(random: &mut Random, case: usize, _layout: Layout) -> (Vec<Chunk>, Vec<String>, Check) {
    const KEYS: [&str; 5] = ["one0", "one1", "one2", "one3", "one4"];
 
    let word = make_words(case, 1);
-   let chunks = KEYS.iter().map(|key| Chunk::new(key, scatter(&word, random.between(1, 8)))).collect();
+   let counts: Vec<usize> = KEYS.iter().map(|_| random.between(1, 8)).collect();
+   let chunks = KEYS.iter().zip(&counts).map(|(key, count)| Chunk::new(key, scatter(&word, *count))).collect();
+   let mut order: Vec<usize> = (0..KEYS.len()).collect();
 
-   (chunks, word, Check::Lexical)
+   order.sort_by(|a, b| counts[*b].cmp(&counts[*a]).then(a.cmp(b)));
+
+   (chunks, word, Check::Repeats(order.into_iter().map(|index| KEYS[index]).collect()))
 }
 
 async fn build(documents: &[Value]) -> Engine {
@@ -316,40 +320,43 @@ fn to_request(case: &Case) -> Value {
       "tokens": tokens,
       "fields": fields,
       "filters": [ { "field": "case", "anyOf": [ case.id ] } ],
-      "passages": { "k": 20 },
+      "chunks": { "return": 20 },
    })
 }
 
-fn check(case: &Case, passages: &Value) {
-   let best = passages["best"].as_array().unwrap();
-   let keys: Vec<&str> = best.iter().map(|passage| passage["chunk"]["key"].as_str().unwrap()).collect();
+fn check(case: &Case, chunks: &Value) {
+   let top = chunks.as_array().unwrap();
+   let keys: Vec<&str> = top.iter().map(|chunk| chunk["key"].as_str().unwrap()).collect();
    let place = |key: &str| keys.iter().position(|listed| *listed == key).unwrap_or_else(|| panic!("{}: no {key} in {keys:?}", case.id));
-   let context = format!("{} ({:?}): {passages}", case.id, case.layout);
+   let context = format!("{} ({:?}): {chunks}", case.id, case.layout);
+   let words: Vec<f64> = top.iter().map(|chunk| chunk["words"].as_f64().unwrap()).collect();
+
+   // With no vector, the chunk score is the word score, from 0 to 1, and it orders the
+   // chunks.
+   assert!(top.iter().all(|chunk| chunk["meaning"].is_null() && chunk["score"] == chunk["words"]), "{context}");
+   assert!(words.iter().all(|words| (0.0..=1.0).contains(words)), "{context}");
+   assert!(words.windows(2).all(|pair| pair[0] >= pair[1]), "{context}");
 
    match &case.check {
       Check::WholeFirst(key) => {
          assert_eq!(keys[0], *key, "{context}");
-         assert_eq!(best.iter().filter(|passage| passage["wholePhrase"] == json!(true)).count(), 1, "{context}");
-         assert_eq!(best[0]["phraseShare"], json!(1.0), "{context}");
+         assert_eq!(top.iter().filter(|chunk| chunk["wholePhrase"] == json!(true)).count(), 1, "{context}");
+         assert!(words[0] > words[1], "{context}");
       }
       Check::Before(order) => {
          for pair in order.windows(2) {
             assert!(place(pair[0]) < place(pair[1]), "{} before {}: {context}", pair[0], pair[1]);
          }
       }
-      Check::Lexical => {
-         let scores: Vec<(f64, f64)> =
-            best.iter().map(|passage| (passage["score"].as_f64().unwrap(), passage["wordScore"].as_f64().unwrap())).collect();
-
-         assert!(scores.iter().all(|(score, word_score)| score == word_score), "{context}");
-         assert!(best.iter().all(|passage| passage["phraseShare"] == json!(0.0)), "{context}");
-         assert!(scores.windows(2).all(|pair| pair[0].1 >= pair[1].1), "{context}");
+      Check::Repeats(order) => {
+         assert_eq!(&keys[..order.len()], &order[..], "{context}");
+         assert!(top.iter().all(|chunk| chunk["wholePhrase"] == json!(false)), "{context}");
       }
    }
 }
 
 #[tokio::test]
-async fn passages_follow_the_four_rules_of_their_order() {
+async fn chunks_follow_the_four_rules_of_their_word_scores() {
    let mut random = Random(0x2545f4914f6cdd1d);
    let mut documents = make_background(&mut random);
    let mut cases = Vec::new();
@@ -375,6 +382,6 @@ async fn passages_follow_the_four_rules_of_their_order() {
       let response = engine.search(serde_json::from_value::<SearchRequest>(to_request(case)).unwrap()).await.unwrap();
       let hit = response.hits.iter().find(|hit| hit.id == case.id).unwrap_or_else(|| panic!("{}: no hit", case.id));
 
-      check(case, &serde_json::to_value(hit.passages.as_ref().unwrap()).unwrap());
+      check(case, &serde_json::to_value(&hit.chunks.as_ref().unwrap().chunks).unwrap());
    }
 }

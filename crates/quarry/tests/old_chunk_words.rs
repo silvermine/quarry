@@ -80,16 +80,18 @@ fn list_ids(response: &Value) -> Vec<&str> {
 #[tokio::test]
 async fn searches_an_index_built_with_the_old_words() {
    let engine = Fixture::open().await.get_engine();
-   let response =
-      search(&engine, json!({ "tokens": { "exact": [ "ferry", "harbor" ] }, "highlight": { "fields": [ "body" ] }, "matchDetails": {} }))
-         .await;
+   let request =
+      json!({ "tokens": { "exact": [ "ferry", "harbor" ] }, "highlight": { "fields": [ "body" ] }, "chunks": { "matchInfo": true } });
+   let response = search(&engine, request).await;
    let hit = &response["hits"][0];
+   let top = &hit["chunks"][0];
 
+   // The old segment has no chunk rows, so its chunks have no meaning.
    assert_eq!(list_ids(&response), ["a", "b"]);
-   assert_eq!(hit["bestChunk"], json!({ "key": "a1", "anchor": "#a1" }));
-   assert_eq!(hit["highlights"][0]["chunk"], json!(1));
-   assert_eq!(hit["highlights"][0]["spans"], json!([[10, 15], [40, 45]]));
-   assert_eq!(hit["matchDetails"]["fields"][0]["chunk"], json!(1));
+   assert_eq!((hit["chunkCount"].clone(), hit["matchedChunks"].clone()), (json!(2), json!(1)));
+   assert_eq!((top["key"].clone(), top["anchor"].clone(), top["meaning"].clone()), (json!("a1"), json!("#a1"), json!(null)));
+   assert_eq!(top["highlights"][0]["spans"], json!([[10, 15], [40, 45]]));
+   assert_eq!(top["matchInfo"][0]["coverage"], json!(1.0));
 }
 
 #[tokio::test]
@@ -103,10 +105,11 @@ async fn builds_on_an_index_built_with_the_old_words() {
 
    assert!(records.iter().any(|record| serde_json::to_value(record.kind).unwrap() == json!("merge")), "{records:?}");
 
-   let night = search(&fixture.get_engine(), json!({ "tokens": { "exact": [ "night" ] }, "highlight": { "fields": [ "body" ] } })).await;
+   let night = search(&fixture.get_engine(), json!({ "tokens": { "exact": [ "night" ] }, "chunks": {} })).await;
+   let top = &night["hits"][0]["chunks"][0];
 
    assert_eq!(list_ids(&night), ["c"]);
-   assert_eq!(night["hits"][0]["bestChunk"], json!({ "key": "c0", "anchor": "#c0" }));
+   assert_eq!((top["key"].clone(), top["anchor"].clone()), (json!("c0"), json!("#c0")));
 
    let producer = Producer::new(fixture.durable.clone());
    let mut transaction = producer.begin("old").await.unwrap();
@@ -124,7 +127,10 @@ async fn builds_on_an_index_built_with_the_old_words() {
 
    ids.sort_unstable();
    assert_eq!(ids, ["a", "b", "d"]);
-   assert_eq!(search(&engine, json!({ "tokens": { "exact": [ "quiet" ] } })).await["hits"][0]["bestChunk"]["key"], json!("a0"));
+   assert_eq!(
+      search(&engine, json!({ "tokens": { "exact": [ "quiet" ] }, "chunks": {} })).await["hits"][0]["chunks"][0]["key"],
+      json!("a0")
+   );
 }
 
 /// The JSON of the newest manifest of the fixture's index.
@@ -147,7 +153,7 @@ async fn the_new_code_gives_the_old_schema_the_same_hash() {
 }
 
 #[tokio::test]
-async fn a_delta_carries_the_old_segment_entry() {
+async fn a_delta_carries_the_old_segment_entry_and_scores_only_its_own_meaning() {
    let fixture = Fixture::open().await;
    let producer = Producer::new(fixture.durable.clone());
    let mut transaction = producer.begin("old").await.unwrap();
@@ -172,11 +178,23 @@ async fn a_delta_carries_the_old_segment_entry() {
 
    assert_eq!((old["children"].clone(), old.get("chunkCount")), (json!("children.bin"), None));
 
-   let quiet = search(&fixture.get_engine(), json!({ "tokens": { "exact": [ "quiet" ] } })).await;
-   let mut ids = list_ids(&quiet);
+   assert!(segments.iter().any(|segment| segment["vectors"]["chunkVector"]["chunkRows"].is_string()));
 
-   ids.sort_unstable();
-   assert_eq!(ids, ["a", "e"]);
+   // The chunks of the old base have no meaning, and those of the new delta have one. With
+   // `meaningScale` `search`, the divisor comes from the scored chunks alone.
+   let request = json!({
+      "tokens": { "exact": [ "quiet" ] },
+      "vectors": [ { "field": "chunkVector", "f32": encode_vector_value(&vector), "weight": 0.03, "floor": 0.0 } ],
+      "chunks": { "meaningScale": "search" },
+   });
+   let response = search(&fixture.get_engine(), request).await;
+   let meaning_of = |id: &str| {
+      let hit = response["hits"].as_array().unwrap().iter().find(|hit| hit["id"] == id).unwrap();
+
+      hit["chunks"][0]["meaning"].clone()
+   };
+
+   assert_eq!((meaning_of("a"), meaning_of("e")), (json!(null), json!(1.0)));
 }
 
 #[tokio::test]

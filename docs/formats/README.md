@@ -390,6 +390,10 @@ this order:
    2. Builders.
    3. Producers.
 
+A caller of searches can send [`chunks`](../query.md#chunks) or `highlight.commonShare`
+only after every query worker has version 0.9: an engine before 0.9 refuses both. Until
+the caller sends `chunks`, a chunk-unit field gets no highlight and no match details.
+
 The change is one way. After the first epoch that a 0.9 builder commits, or the first part
 that a 0.9 producer writes, software before 0.9 cannot read the index. To go back to that
 software, roll back to an epoch from before the upgrade.

@@ -191,9 +191,9 @@ collection, and scoring.
       results at their fixed ranks.
    8. **Round four.** The worker reads the document-store rows for only the one page that
       it returns. It responds with ranked hits, plus counts of the storage reads that it
-      made. Each hit has its absolute rank, its best chunk for deep links, and its stored
-      fields. **Planned, not built:** a [query record](observability.md#query-records)
-      that describes the work done.
+      made. Each hit has its absolute rank, its stored fields, and, when the request asks,
+      its top chunks for deep links. **Planned, not built:** a
+      [query record](observability.md#query-records) that describes the work done.
 
 Every read inside a round is issued in parallel, and a round that has nothing to fetch
 costs nothing. A query runs a small, fixed number of dependent rounds against storage (the

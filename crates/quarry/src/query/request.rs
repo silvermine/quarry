@@ -17,7 +17,7 @@ use crate::producer::format::decode_lenient_base64;
 use crate::query::sort::SortScalar;
 use crate::schema::index_schema::{
    check_field_match, check_minimum_should_match, check_missing_vector, check_recency_rule, check_unknown_word, has_text_variant,
-   list_exact_variants, parse_date_millis, FieldDefinition, IndexSchema, Recency, MAX_DEPTH, MAX_EMPTY_BETWEEN, MAX_RESULTS,
+   list_exact_variants, parse_date_millis, FieldDefinition, IndexSchema, Recency, Unit, MAX_DEPTH, MAX_EMPTY_BETWEEN, MAX_RESULTS,
 };
 pub use crate::schema::index_schema::{
    AppliesTo, BelowFloor, CommonWords, FieldMatch, FusionMethod, MatchMode, MinimumShouldMatch, MissingDate, MissingVector, PhraseMode,
@@ -119,14 +119,32 @@ pub struct HighlightInput {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PassagesInput {
+pub struct ChunksInput {
+   #[serde(default, rename = "return")]
+   pub returned: Option<f64>,
    #[serde(default)]
-   pub k: Option<f64>,
+   pub weight: Option<f64>,
+   #[serde(default)]
+   pub meaning_scale: Option<MeaningScale>,
    #[serde(default)]
    pub prefer: Option<Tokens>,
+   #[serde(default)]
+   pub match_info: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// What a chunk's meaning score is divided by (docs/query.md#chunks).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MeaningScale {
+   /// Nothing: the similarity above the floor, as a share of the rest of the range.
+   #[default]
+   None,
+
+   /// The highest meaning score of the chunks that the search scores.
+   Search,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MatchDetailsInput {
    #[serde(default)]
@@ -374,7 +392,7 @@ pub struct SearchRequest {
    #[serde(default)]
    pub match_details: Option<MatchDetailsInput>,
    #[serde(default)]
-   pub passages: Option<PassagesInput>,
+   pub chunks: Option<ChunksInput>,
    #[serde(default)]
    pub collapse: Option<CollapseInput>,
    #[serde(default)]
@@ -760,11 +778,12 @@ pub struct NormalizedRequest {
    /// when the request asks which words are (docs/query.md#highlights).
    pub common_share: Option<f64>,
 
-   /// What to measure of each returned hit's match, when the request asks for it.
+   /// What to measure of each returned hit's match, and of its returned chunks, when the
+   /// request asks for either.
    pub match_details: Option<MatchDetails>,
 
-   /// How many of each returned hit's best chunks to give, when the request asks.
-   pub passages: Option<PassageOptions>,
+   /// How to score the chunks of each returned hit, when the request asks for them.
+   pub chunks: Option<ChunkOptions>,
 
    /// The fast keyword field whose values results are collapsed by, one result per value.
    pub collapse: Option<String>,
@@ -822,8 +841,13 @@ pub struct NormalizedRequest {
 /// What a request's match details measure (docs/query.md#match-details).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchDetails {
-   /// The text fields to measure.
+   /// The text fields to measure: document-unit fields in each hit, and chunk-unit fields
+   /// in each returned chunk.
    pub fields: Vec<String>,
+
+   /// Whether the request asks for the match details of each hit, and not only for the
+   /// match info of its chunks.
+   pub is_on_hits: bool,
 
    /// The most words the measures use, and the field variant whose weights rank them.
    pub word_limit: Option<WordLimit>,
@@ -840,41 +864,48 @@ pub struct WordLimit {
    pub spans: IndexMap<String, SpanList>,
 }
 
-/// What a request's passages give (docs/query.md#passages).
+/// How a request scores the chunks of its returned hits (docs/query.md#chunks).
 #[derive(Debug, Clone, PartialEq)]
-pub struct PassageOptions {
-   /// How many of the best chunks to give.
-   pub k: usize,
+pub struct ChunkOptions {
+   /// How many of each hit's top chunks to give.
+   pub returned: usize,
+
+   /// The share of meaning in the chunk score; words have the rest.
+   pub weight: f64,
+   pub meaning_scale: MeaningScale,
 
    /// Words that put the chunks that hold them first, as tokens by variant.
    pub prefer: Tokens,
+
+   /// Whether each returned chunk gives its match info.
+   pub match_info: bool,
 }
 
-/// The most passages a hit can give.
-pub const MAX_PASSAGES: usize = 20;
+/// The most chunks a hit can give.
+pub const MAX_RETURNED_CHUNKS: usize = 20;
 
-const DEFAULT_PASSAGES: usize = 3;
+const DEFAULT_RETURNED_CHUNKS: usize = 3;
 
-/// The most hits a request with passages can return.
-pub const MAX_PASSAGE_HITS: usize = 200;
+const DEFAULT_CHUNK_WEIGHT: f64 = 0.5;
 
-/// Resolve `passages`: a `k` from 1 to `MAX_PASSAGES`, and `prefer` words that the request
-/// already sends, as sent, so that no read happens before the page is known.
-fn resolve_passages(request: &SearchRequest, tokens: &Tokens, k: usize) -> Result<Option<PassageOptions>> {
-   let Some(input) = &request.passages else {
+/// The most hits a request with chunks can return.
+pub const MAX_CHUNK_HITS: usize = 200;
+
+/// Resolve `chunks`: a `return` from 1 to `MAX_RETURNED_CHUNKS`, a `weight` from 0 to 1,
+/// and `prefer` words that the request already sends, as sent, so that no read happens
+/// before the page is known.
+fn resolve_chunks(request: &SearchRequest, tokens: &Tokens, k: usize) -> Result<Option<ChunkOptions>> {
+   let Some(input) = &request.chunks else {
       return Ok(None);
    };
 
-   optional_int("passages.k", input.k, 1.0, MAX_PASSAGES as f64)?;
+   optional_int("chunks.return", input.returned, 1.0, MAX_RETURNED_CHUNKS as f64)?;
+   check_range("chunks.weight", input.weight, 0.0, 1.0)?;
 
-   if tokens.values().all(|positions| positions.is_empty()) {
-      return Err(invalid("passages needs tokens"));
-   }
-
-   // Passages score every chunk of every hit, so the page bounds their work.
-   if k > MAX_PASSAGE_HITS {
+   // Every chunk of every hit is scored, so the page bounds the work.
+   if k > MAX_CHUNK_HITS {
       return Err(invalid(format!(
-         "a request with passages returns at most {MAX_PASSAGE_HITS} hits, and its k (sent or queryDefaults.k) is {k}"
+         "a request with chunks returns at most {MAX_CHUNK_HITS} hits, and its k (sent or queryDefaults.k) is {k}"
       )));
    }
 
@@ -882,7 +913,7 @@ fn resolve_passages(request: &SearchRequest, tokens: &Tokens, k: usize) -> Resul
    let wildcards: HashSet<&String> = request.prefix.iter().flat_map(|prefix| &prefix.tokens).collect();
 
    if let Some(token) = prefer.values().flatten().flat_map(TokenPosition::tokens).find(|token| wildcards.contains(token)) {
-      return Err(invalid(format!("passages.prefer takes no wildcard word: {token}")));
+      return Err(invalid(format!("chunks.prefer takes no wildcard word: {token}")));
    }
 
    for (variant, positions) in &prefer {
@@ -890,18 +921,31 @@ fn resolve_passages(request: &SearchRequest, tokens: &Tokens, k: usize) -> Resul
       let other = positions.iter().flat_map(TokenPosition::tokens).find(|token| !sent.contains(token));
 
       if let Some(token) = other {
-         return Err(invalid(format!("passages.prefer takes only tokens that tokens.{variant} sends: {token}")));
+         return Err(invalid(format!("chunks.prefer takes only tokens that tokens.{variant} sends: {token}")));
       }
    }
 
-   Ok(Some(PassageOptions { k: input.k.map_or(DEFAULT_PASSAGES, |value| value as usize), prefer }))
+   Ok(Some(ChunkOptions {
+      returned: input.returned.map_or(DEFAULT_RETURNED_CHUNKS, |value| value as usize),
+      weight: input.weight.unwrap_or(DEFAULT_CHUNK_WEIGHT),
+      meaning_scale: input.meaning_scale.unwrap_or_default(),
+      prefer,
+      match_info: input.match_info,
+   }))
+}
+
+/// Whether a field is a chunk-unit field.
+fn is_chunk_field(schema: &IndexSchema, name: &str) -> bool {
+   schema.get_unit(name) == Some(Unit::Chunk)
 }
 
 /// The most words match details can be limited to.
 pub const MAX_MATCH_DETAIL_WORDS: usize = 64;
 
-/// Resolve `matchDetails`: by default, the searched fields, then each extra word list's
-/// fields, each once.
+/// Resolve `matchDetails` and `chunks.matchInfo`: by default, the searched fields, then
+/// each extra word list's fields, each once. The hits measure the document-unit fields,
+/// when the request sends `matchDetails`, and the returned chunks measure the chunk-unit
+/// fields, when it sends `chunks.matchInfo`.
 fn resolve_match_details(
    request: &SearchRequest,
    schema: &IndexSchema,
@@ -909,9 +953,15 @@ fn resolve_match_details(
    word_lists: &[WordList],
    tokens: &Tokens,
 ) -> Result<Option<MatchDetails>> {
-   let Some(input) = &request.match_details else {
+   let is_on_hits = request.match_details.is_some();
+   let is_on_chunks = request.chunks.as_ref().is_some_and(|chunks| chunks.match_info);
+
+   if !is_on_hits && !is_on_chunks {
       return Ok(None);
-   };
+   }
+
+   let default_input = MatchDetailsInput::default();
+   let input = request.match_details.as_ref().unwrap_or(&default_input);
    let mut measured: Vec<String> = Vec::new();
    let named =
       input.fields.clone().unwrap_or_else(|| fields.iter().chain(word_lists.iter().flat_map(|list| &list.fields)).cloned().collect());
@@ -925,6 +975,10 @@ fn resolve_match_details(
    if let Some(name) = measured.iter().find(|name| schema.as_text(name).is_none()) {
       return Err(invalid(format!("matchDetails fields must be text fields: {name}")));
    }
+
+   // A chunk-unit field is measured only in the returned chunks, so without match info it
+   // is left out, named or not, and a caller of 0.8 that names one still gets an answer.
+   measured.retain(|name| if is_chunk_field(schema, name) { is_on_chunks } else { is_on_hits });
 
    let word_limit = match (input.max_words, &input.rank_by) {
       (None, None) => None,
@@ -940,7 +994,7 @@ fn resolve_match_details(
       return Err(invalid("matchDetails.spans needs maxWords"));
    }
 
-   Ok(Some(MatchDetails { fields: measured, word_limit }))
+   Ok(Some(MatchDetails { fields: measured, is_on_hits, word_limit }))
 }
 
 /// Resolve `matchDetails.spans`: the spans of each variant that has tokens, checked, or the
@@ -1107,10 +1161,10 @@ fn assert_filter_sizes(name: &str, filters: &[FilterInput]) -> Result<()> {
 
 /// The limits on how much a request holds: its lists and its strings.
 fn assert_request_sizes(request: &SearchRequest) -> Result<()> {
-   let prefer = request.passages.as_ref().and_then(|passages| passages.prefer.as_ref());
+   let prefer = request.chunks.as_ref().and_then(|chunks| chunks.prefer.as_ref());
    let lists = [("tokens", request.tokens.as_ref()), ("required", request.required.as_ref()), ("excluded", request.excluded.as_ref())];
 
-   for (name, tokens) in lists.into_iter().chain([("passages.prefer", prefer)]) {
+   for (name, tokens) in lists.into_iter().chain([("chunks.prefer", prefer)]) {
       assert_tokens(name, tokens.unwrap_or(&Tokens::new()))?;
    }
 
@@ -1965,7 +2019,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
    }
 
    let match_details = resolve_match_details(request, schema, &fields, &word_lists, &tokens)?;
-   let passages = resolve_passages(request, &tokens, k)?;
+   let chunks = resolve_chunks(request, &tokens, k)?;
    let rule = request.recency.as_ref().or(defaults.recency.as_ref());
    let recency = rule.map(RecencyOptions::from_rule).or_else(|| schema.adjustments.recency.as_ref().map(RecencyOptions::from_adjustment));
    let prefix = resolve_prefix(request)?;
@@ -1986,7 +2040,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       highlight,
       common_share,
       match_details,
-      passages,
+      chunks,
       collapse,
       claims: request.claims.clone().unwrap_or_default(),
       phrase: resolve_phrase(request, schema),

@@ -159,9 +159,9 @@ Units are packed into groups of `unitsPerGroup` (128). Every group of a store is
 data object, one after the other. The offsets object has the layout of the
 [row group offsets](#row-group-offsets-bsro), and it is bundled into the
 [segment metadata](README.md#segment-metadata). Group *i* holds units *i* ×
-`unitsPerGroup` up to the next group. Thus a highlight reads one group for its document,
-or one for its best chunk, and never more than one group, however many chunks the
-document has.
+`unitsPerGroup` up to the next group. Thus a highlight of a document reads one group,
+however many chunks the document has. The [chunks](../query.md#chunks) of a hit read every
+group of its chunk range, in one ranged read.
 
 Each group is a `BSSN` file: the [file header](README.md#file-header), format version 1
 (record count = units in the group), then each unit in order. A unit holds one list for

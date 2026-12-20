@@ -63,18 +63,22 @@ async fn build_index(documents: &[Value]) -> Index {
    Index { engine, producer, durable, serving }
 }
 
+/// A hit's highlights: those of its top chunk, with the chunk's key, then its own.
 async fn get_highlights(engine: &Engine, id: &str, tokens: Value) -> Value {
-   let request = json!({ "index": "test", "tokens": { "exact": tokens }, "highlight": { "fields": [ "body", "title" ] } });
+   let request =
+      json!({ "index": "test", "tokens": { "exact": tokens }, "highlight": { "fields": [ "body", "title" ] }, "chunks": { "return": 1 } });
    let response = engine.search(serde_json::from_value::<SearchRequest>(request).unwrap()).await.unwrap();
    let hit = response.hits.iter().find(|hit| hit.id == id).unwrap_or_else(|| panic!("{response:?}"));
+   let top = serde_json::to_value(hit.chunks.as_ref().unwrap().chunks.first()).unwrap();
 
-   serde_json::to_value(&hit.highlights).unwrap()
+   json!([top["key"], top["highlights"], hit.highlights])
 }
 
 fn get_expected() -> Value {
    json!([
-      { "field": "body", "variant": "exact", "chunk": 1, "positions": [1, 2], "words": [0, 1], "spans": [[4, 9], [10, 17]] },
-      { "field": "title", "variant": "exact", "positions": [2, 4], "words": [0, 1], "spans": [[7, 12], [13, 20]] },
+      "p1",
+      [ { "field": "body", "variant": "exact", "positions": [1, 2], "words": [0, 1], "forms": ["ferry", "returns"], "spans": [[4, 9], [10, 17]] } ],
+      [ { "field": "title", "variant": "exact", "positions": [2, 4], "words": [0, 1], "spans": [[7, 12], [13, 20]] } ],
    ])
 }
 
@@ -102,7 +106,7 @@ async fn highlights_return_the_span_of_each_position_through_a_merge() {
    // A document sent without spans has highlights without them.
    assert_eq!(
       get_highlights(&merged, "b", json!(["ferry"])).await,
-      json!([ { "field": "title", "variant": "exact", "positions": [0], "words": [0] } ])
+      json!([ null, null, [ { "field": "title", "variant": "exact", "positions": [0], "words": [0] } ] ])
    );
 }
 
@@ -188,13 +192,15 @@ async fn spans_of_documents_and_chunks_past_the_first_group_come_back_whole() {
    // Documents and chunks on both sides of the 128 and 256 unit boundaries.
    for (document, chunk) in [(0, 0), (42, 1), (42, 2), (43, 0), (85, 0), (85, 1), (127, 2), (128, 0), (299, 2)] {
       let start = 1000 * document + chunk;
-      let tokens = json!([format!("t{document}"), format!("c{document}x{chunk}")]);
+      let word = format!("c{document}x{chunk}");
+      let tokens = json!([format!("t{document}"), word]);
 
       assert_eq!(
          get_highlights(&index.engine, &format!("d{document}"), tokens).await,
          json!([
-            { "field": "body", "variant": "exact", "chunk": chunk, "positions": [1], "words": [1], "spans": [[start + 6, start + 9]] },
-            { "field": "title", "variant": "exact", "positions": [1], "words": [0], "spans": [[document + 7, document + 9]] },
+            format!("p{chunk}"),
+            [ { "field": "body", "variant": "exact", "positions": [1], "words": [1], "forms": [word], "spans": [[start + 6, start + 9]] } ],
+            [ { "field": "title", "variant": "exact", "positions": [1], "words": [0], "spans": [[document + 7, document + 9]] } ],
          ]),
          "document {document}, chunk {chunk}"
       );

@@ -753,7 +753,7 @@ fn sum_units<T: Borrow<PlannedTerm>>(terms: &[T], postings: &[PostingSlices<'_>]
 
 /// Score each chunk that the given postings hold, as `score_documents` scores it before
 /// chunks fold into their documents: the same sums, in the same order, so a chunk scores
-/// the same bits here as in retrieval (docs/query.md#passages). The terms are one
+/// the same bits here as in retrieval (docs/query.md#chunk-scores). The terms are one
 /// segment's chunk-unit terms, in plan order. Returns the chunk ordinals and their scores.
 pub(crate) fn score_chunks(terms: &[&PlannedTerm], postings: &[PostingSlices<'_>], segments: &[Arc<SegmentState>]) -> Vec<(u32, f64)> {
    let mut scores = Vec::new();

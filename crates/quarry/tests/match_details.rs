@@ -113,6 +113,7 @@ async fn measures_each_field_and_reports_the_weights_once() {
       "tokens": { "exact": [ "harbor", "ferry", "returns" ] },
       "fields": [ "title", "body" ],
       "matchDetails": { "fields": [ "title", "phrases", "body" ] },
+      "chunks": { "return": 1, "matchInfo": true },
    });
    let response = search(&engine, request).await;
    let summary = serde_json::to_value(&response.match_details).unwrap();
@@ -150,18 +151,21 @@ async fn measures_each_field_and_reports_the_weights_once() {
 
    assert_eq!((phrases["similarity"].clone(), phrases["value"].clone()), (json!(1.0), json!(1)));
 
-   // The best chunk holds every word, and only "ferry returns" are in order.
-   let body = get_field(&fields, "body");
+   // The top chunk holds every word, and only "ferry returns" are in order. The hit
+   // measures only its document-unit fields.
+   let a = serde_json::to_value(response.hits.iter().find(|hit| hit.id == "a").unwrap()).unwrap();
+   let body = get_field(&a["chunks"][0]["matchInfo"], "body");
 
-   assert_eq!((body["chunk"].clone(), body["coverage"].clone(), body["inOrder"].clone()), (json!(0), json!(1.0), json!(0.5)));
+   assert_eq!((a["chunks"][0]["key"].clone(), body["coverage"].clone(), body["inOrder"].clone()), (json!("p0"), json!(1.0), json!(0.5)));
    assert!(body.get("similarity").is_none());
+   assert!(fields.as_array().unwrap().iter().all(|details| details["field"] != "body"));
 
    // A title with only the commonest word covers only its weight.
    let other = get_fields(&response, "b");
 
    assert_near(&get_field(&other, "title")["coverage"], second / (first + second + third), 1e-12);
    assert_eq!(get_field(&other, "phrases")["coverage"], json!(0.0));
-   assert_eq!(get_field(&other, "body"), &json!({ "field": "body", "variant": "exact", "coverage": 0.0 }));
+   assert!(other.as_array().unwrap().iter().all(|details| details["field"] != "body"));
 }
 
 #[tokio::test]
@@ -342,13 +346,14 @@ async fn alternatives_long_requests_and_chunk_fields_follow_their_own_rules() {
    assert_near(&summary["words"][0]["weights"]["title.exact"], get_idf(1.0, 32.0), 1e-12);
    assert_eq!(summary["settings"]["maxPairDistance"], json!(3));
 
-   let request = json!({ "tokens": { "exact": [ "fast" ] }, "fields": [ "body" ], "matchDetails": {} });
+   let request = json!({ "tokens": { "exact": [ "fast" ] }, "fields": [ "body" ], "chunks": { "matchInfo": true } });
    let response = search(&engine, request).await;
    let summary = serde_json::to_value(&response.match_details).unwrap();
+   let base = serde_json::to_value(response.hits.iter().find(|hit| hit.id == "base").unwrap()).unwrap();
 
    // A chunk-unit field counts chunks: one of one holds "fast".
    assert_near(&summary["words"][0]["weights"]["body.exact"], get_idf(1.0, 1.0), 1e-12);
-   assert_eq!(get_field(&get_fields(&response, "base"), "body")["coverage"], json!(1.0));
+   assert_eq!(get_field(&base["chunks"][0]["matchInfo"], "body")["coverage"], json!(1.0));
 }
 
 /// The indexes of a variant's words in a list of the summary.

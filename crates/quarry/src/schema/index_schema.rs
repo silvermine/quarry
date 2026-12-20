@@ -896,6 +896,13 @@ impl IndexSchema {
       self.fields.get(name).and_then(FieldDefinition::as_text)
    }
 
+   /// Get what a text or vector field's values belong to; `None` for another field.
+   pub fn get_unit(&self, name: &str) -> Option<Unit> {
+      let field = self.fields.get(name)?;
+
+      field.as_text().map(|text| text.unit).or_else(|| field.as_vector().map(|vector| vector.unit))
+   }
+
    /// Get the BM25 parameters a field variant scores with: its own, else the index's.
    pub fn get_bm25(&self, field: &str, variant: &str) -> Bm25 {
       let own = self.as_text(field).and_then(|text| text.variants.get(variant)).and_then(|config| config.bm25.as_ref());

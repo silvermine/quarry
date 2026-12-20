@@ -66,11 +66,11 @@ needs no calibration between the two scores and no tuning for each index.
 
 **Documents, not chunks.** Quarry indexes a long document as chunks (passages), and
 keyword matches and vector matches are frequently on chunks. The **collector** folds
-chunks into their parent documents while it collects. It keeps the best chunk for deep
-links. As a result, a request for 10 results always gets 10 distinct documents. The
-collector also drops every document that the caller is not permitted to see, before the
-document can take a place in the results. To do this, it uses the exact permission
-predicate.
+chunks into their parent documents while it collects. It keeps the best chunk, which the
+phrase bonus reads. As a result, a request for 10 results always gets 10 distinct
+documents. The collector also drops every document that the caller is not permitted to
+see, before the document can take a place in the results. To do this, it uses the exact
+permission predicate.
 
 **Adjustments** come last and are explicit:
 
@@ -184,7 +184,8 @@ survives with unread chunk blocks, the engine reads those blocks before the fina
 The **lexical best chunk** of a document is the chunk *x* with the largest c(*x*), when
 any of its chunks has c(*x*) > 0. A tie goes to the lower chunk ordinal. A document that
 has no matched chunk has no lexical best chunk.
-[Passages](query.md#passages) give c(*x*) of the best chunks of each returned hit.
+The [chunks](query.md#chunks) of a returned hit count its chunks with c(*x*) > 0 as
+`matchedChunks`.
 
 ## Lexical retrieval
 
@@ -790,6 +791,9 @@ An [extra word list](#extra-word-lists) gives its own lexical best chunk, from i
 fields. On equal ranks, the earlier list gives the chunk: the lexical list, the exact
 list, the vector list, and then the extra word lists in request order.
 
+The [phrase rescore](#phrase-rescore) reads the best chunk. A response does not give the
+best chunk: the chunks that a hit shows come from [chunk scores](query.md#chunk-scores).
+
 ## Similarity scoring
 
 Rank fusion gives the first document of a list full credit, however weak its match is. A
@@ -1181,9 +1185,11 @@ phrase          for each d in the top `window` by fused score (only these can ga
    * **Only the best chunk counts.** For a chunk-unit field, both modes look only in the
      best chunk of the document ([Fusion](#fusion)), which is the chunk where the query's
      words matched best. For a document with no best chunk, both modes check every chunk.
-     A result shows the best chunk, so the bonus should reward words that are together in
-     that chunk. Also, judged relevance data ranks better with this rule than with the
-     best pair in any chunk.
+     Judged relevance data ranks better with this rule than with the best pair in any
+     chunk. The bonus does not read the top chunk of the
+     [chunk scores](query.md#chunk-scores), which a result shows. In a test, reading the
+     top chunk changed almost no order, and reading it would score the chunks of every
+     document of the window.
    * **Field weights.** By default, a phrase earns the same bonus in every field. With
      `phrase.fieldWeighted`, both modes multiply the credit of a pair by the share of the
      field where the pair matched. That share is the weight of the field variant

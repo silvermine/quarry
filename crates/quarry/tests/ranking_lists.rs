@@ -1105,7 +1105,7 @@ async fn a_browse_breaks_ties_by_the_schema_tie_breaks() {
 }
 
 #[tokio::test]
-async fn highlights_read_a_chunk_field_in_the_best_chunk_only() {
+async fn highlights_read_a_chunk_field_in_the_returned_chunks_only() {
    let schema = json!({
       "fields": {
          "title": { "kind": "text", "variants": { "exact": { "weight": 1.0, "positions": true } } },
@@ -1121,15 +1121,20 @@ async fn highlights_read_a_chunk_field_in_the_best_chunk_only() {
       ],
    })];
    let engine = build_engine_with(schema, &documents).await;
-   let request = json!({ "index": "test", "tokens": { "exact": [ "storm", "harbor" ] }, "highlight": { "fields": [ "body", "title" ] } });
+   let request = json!({
+      "index": "test",
+      "tokens": { "exact": [ "storm", "harbor" ] },
+      "highlight": { "fields": [ "body", "title" ] },
+      "chunks": { "return": 1 },
+   });
    let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+   let hit = serde_json::to_value(&response.hits[0]).unwrap();
 
+   assert_eq!(hit["highlights"], json!([ { "field": "title", "variant": "exact", "positions": [1], "words": [1] } ]));
+   assert_eq!(hit["chunks"][0]["key"], json!("p1"));
    assert_eq!(
-      serde_json::to_value(&response.hits[0].highlights).unwrap(),
-      json!([
-         { "field": "body", "variant": "exact", "chunk": 1, "positions": [1, 4, 5], "words": [0, 0, 1] },
-         { "field": "title", "variant": "exact", "positions": [1], "words": [1] },
-      ])
+      hit["chunks"][0]["highlights"],
+      json!([ { "field": "body", "variant": "exact", "positions": [1, 4, 5], "words": [0, 0, 1], "forms": [ "storm", "storm", "harbor" ] } ])
    );
 
    let bad = json!({ "index": "test", "tokens": { "exact": [ "storm" ] }, "highlight": { "fields": [ "nope" ] } });
@@ -1183,40 +1188,6 @@ async fn collapse_keeps_one_result_per_value_and_counts_the_rest() {
 
       assert!(engine.search(serde_json::from_value(request.clone()).unwrap()).await.is_err(), "{request}");
    }
-}
-
-#[tokio::test]
-async fn a_list_with_no_chunk_does_not_erase_the_best_chunk() {
-   let schema = json!({
-      "fields": {
-         "body": { "kind": "text", "unit": "chunk", "variants": { "exact": { "weight": 1.0 } } },
-         "documentVector": { "kind": "vector", "unit": "document", "dims": DIMS },
-      },
-   });
-   let make = |id: &str, bodies: &[&[&str]], axes: &[usize]| {
-      let chunks: Vec<Value> = bodies
-         .iter()
-         .enumerate()
-         .map(|(index, body)| json!({ "key": format!("p{index}"), "fields": { "body": { "exact": body } } }))
-         .collect();
-
-      json!({ "id": id, "chunks": chunks, "vectors": { "documentVector": encode(&get_axis_vector(axes)) } })
-   };
-   let documents = [
-      make("first", &[&["storm", "storm"]], &[5]),
-      make("second", &[&["storm"]], &[6]),
-      make("third", &[&["calm"], &["storm", "over", "the", "quiet", "harbor", "tonight"]], &[0]),
-   ];
-   let engine = build_engine_with(schema, &documents).await;
-   let vector = json!({ "field": "documentVector", "f32": encode(&get_axis_vector(&[0])) });
-   let request = json!({ "index": "test", "tokens": { "exact": [ "storm" ] }, "vector": vector });
-   let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
-   let third = response.hits.iter().find(|hit| hit.id == "third").unwrap();
-
-   // The vector list ranks the document first but names no chunk; the word list ranks it
-   // third and found its second chunk.
-   assert_eq!((third.vector.unwrap().rank, third.lexical.unwrap().rank), (1, 3));
-   assert_eq!(third.best_chunk.as_ref().map(|chunk| chunk["key"].clone()), Some(json!("p1")));
 }
 
 fn get_two_field_schema() -> Value {

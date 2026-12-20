@@ -1,3 +1,4 @@
+pub mod chunks;
 pub mod collapse;
 pub mod exact;
 pub mod exact_value;
@@ -11,7 +12,6 @@ pub mod keyword_match;
 pub mod lexical;
 pub mod match_details;
 pub mod maxscore;
-pub mod passages;
 pub mod phrase;
 pub mod posting_ranges;
 pub mod request;

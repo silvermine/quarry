@@ -199,8 +199,9 @@ Chunk-unit text fields index [chunk ordinals](formats/README.md#ordinals), so th
 impacts are computed per chunk, and *N* and df count chunks. Chunk-unit vector fields
 store one row per chunk. At query time the collector collapses chunks into their
 documents. A document's score from chunk-unit fields is the score of its best chunk,
-optionally increased by a bounded breadth bonus. The result reports the best chunk, so a
-caller can link directly to it ([ranking](ranking.md#document-and-chunk-scores)). The
+optionally increased by a bounded breadth bonus
+([ranking](ranking.md#document-and-chunk-scores)). With [`chunks`](query.md#chunks), each
+hit gives its top chunks, so a caller can link directly to one. The
 collector collapses chunks during collection; it does not truncate a chunk-ranked list
 afterward. This guarantees that a request for *k* results returns *k* distinct documents.
 
