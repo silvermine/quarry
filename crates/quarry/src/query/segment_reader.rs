@@ -19,6 +19,7 @@ use crate::formats::document_store::{
 };
 use crate::formats::fast_values::{FastValueColumn, FastValueKind};
 use crate::formats::header::HEADER_SIZE;
+use crate::formats::lexical::alternatives::AlternativeGroup;
 use crate::formats::lexical::dictionary::{
    find_block_range, parse_dictionary_index, DictionaryBlock, DictionaryBlockRange, DictionaryEntry,
 };
@@ -32,7 +33,7 @@ use crate::formats::roaring::{decode_roaring, TombstoneSet};
 use crate::formats::segment_meta::parse_segment_meta;
 use crate::formats::spans::SpanGroup;
 use crate::formats::vectors::{parse_chunk_rows, parse_partition_directory, parse_row_map, PartitionDirectory, RowOwner};
-use crate::manifest::segment_entry::{SegmentEntry, SpansRef, VectorFieldRecord};
+use crate::manifest::segment_entry::{AlternativesRef, SegmentEntry, SpansRef, VectorFieldRecord};
 use crate::metrics::read_context::record_read;
 use crate::metrics::read_trace::{is_tracing, run_traced_read, trace_read};
 use crate::query::shared_dictionary::SharedDictionary;
@@ -71,7 +72,26 @@ fn get_cached<T: Any + Send + Sync>(cache: &LruCache<CachedObject>, key: &str) -
 
 /// The cache key of a parsed span group.
 fn get_span_group_key(object_key: &str, index: u32) -> String {
-   format!("{object_key}#{index}:spans")
+   get_unit_group_key(object_key, index, "spans")
+}
+
+/// The cache key of a parsed group of a store of unit groups, by the kind of its store.
+fn get_unit_group_key(object_key: &str, index: u32, kind: &str) -> String {
+   format!("{object_key}#{index}:{kind}")
+}
+
+/// The indexes of the groups of a store of unit groups that hold the units of some ranges,
+/// each a start and an end before which it stops, ascending and distinct.
+fn list_group_indexes(store: &SpansRef, ranges: &[(u32, u32)]) -> Vec<u32> {
+   let mut indexes: Vec<u32> = ranges
+      .iter()
+      .filter(|(start, end)| start < end)
+      .flat_map(|&(start, end)| (start / store.units_per_group)..=((end - 1) / store.units_per_group))
+      .collect();
+
+   indexes.sort_unstable();
+   indexes.dedup();
+   indexes
 }
 
 /// Load and cache an object once, however many callers ask concurrently.
@@ -641,14 +661,46 @@ impl SegmentReader {
    /// The groups are adjacent in their object, so each run of groups not yet cached is
    /// one ranged read, and each group is cached as `get_span_group` caches it.
    pub async fn get_span_groups(&self, store: &SpansRef, start: u32, end: u32) -> Result<Vec<(u32, Arc<SpanGroup>)>> {
-      if start >= end {
+      let indexes = list_group_indexes(store, &[(start, end)]);
+      let parse = |bytes: Bytes| SpanGroup::parse(bytes, store.fields.len(), store.units_per_group as usize);
+
+      self.get_unit_groups(store, &indexes, 0, "spans", parse, SpanGroup::byte_length).await
+   }
+
+   /// The groups of alternative counts that hold the units of some ranges, each a start
+   /// and an end before which it stops, by group index, read and cached as span groups are.
+   /// The ranges of a phrase window are spread over the segment, and most groups are a few
+   /// bytes, so groups at most `gap_bytes` apart share one read.
+   pub async fn get_alternative_groups(
+      &self,
+      store: &AlternativesRef,
+      ranges: &[(u32, u32)],
+      gap_bytes: u64,
+   ) -> Result<Vec<(u32, Arc<AlternativeGroup>)>> {
+      let indexes = list_group_indexes(store, ranges);
+      let parse = |bytes: Bytes| AlternativeGroup::parse(&bytes, store.fields.len(), store.units_per_group as usize);
+
+      self.get_unit_groups(store, &indexes, gap_bytes, "alternatives", parse, AlternativeGroup::byte_length).await
+   }
+
+   /// Groups of a store of unit groups, by ascending group index, parsed and cached under
+   /// `kind`. The groups are in index order in their object, so each run of groups not yet
+   /// cached, each at most `gap_bytes` after the one before, is one ranged read.
+   async fn get_unit_groups<T: Any + Send + Sync>(
+      &self,
+      store: &SpansRef,
+      indexes: &[u32],
+      gap_bytes: u64,
+      kind: &str,
+      parse: impl Fn(Bytes) -> Result<T>,
+      get_size: impl Fn(&T) -> usize,
+   ) -> Result<Vec<(u32, Arc<T>)>> {
+      if indexes.is_empty() {
          return Ok(Vec::new());
       }
 
       let table = self.load::<Vec<u32>, _>(&store.offsets, |bytes| decode_group_offsets(&bytes)).await?;
       let key = self.get_object_key(&store.data);
-      let first = start / store.units_per_group;
-      let last = (end - 1) / store.units_per_group;
       let get_range = |index: u32| match (table.get(index as usize), table.get(index as usize + 1)) {
          (Some(&start), Some(&end)) => Ok((start as u64, end as u64)),
          _ => Err(QuarryError::CorruptData(format!("no group {index} in {}", store.data))),
@@ -656,16 +708,26 @@ impl SegmentReader {
       let mut found = Vec::new();
       let mut runs: Vec<Vec<u32>> = Vec::new();
 
-      for index in first..=last {
-         match get_cached::<SpanGroup>(&self.cache, &get_span_group_key(&key, index)) {
-            Some(cached) => found.push((index, cached)),
-            None => match runs.last_mut() {
-               Some(run) if run.last() == Some(&(index - 1)) => run.push(index),
-               _ => runs.push(vec![index]),
-            },
+      for &index in indexes {
+         if let Some(cached) = get_cached::<T>(&self.cache, &get_unit_group_key(&key, index, kind)) {
+            found.push((index, cached));
+            continue;
+         }
+
+         let (start, _) = get_range(index)?;
+         // Offsets that do not ascend, as in a corrupt table, start a run of their own.
+         let joins = match runs.last() {
+            Some(run) => start.checked_sub(get_range(run[run.len() - 1])?.1).is_some_and(|gap| gap <= gap_bytes),
+            None => false,
+         };
+
+         match runs.last_mut() {
+            Some(run) if joins => run.push(index),
+            _ => runs.push(vec![index]),
          }
       }
 
+      let (parse, get_size) = (&parse, &get_size);
       let read = try_join_all(runs.iter().map(|run| {
          let key = &key;
 
@@ -680,9 +742,9 @@ impl SegmentReader {
                // A copy: a slice would keep the buffer of the whole read alive while the
                // cache counts only the group's bytes.
                let copy = Bytes::copy_from_slice(&bytes[(group_start - run_start) as usize..(group_end - run_start) as usize]);
-               let group = Arc::new(SpanGroup::parse(copy, store.fields.len(), store.units_per_group as usize)?);
+               let group = Arc::new(parse(copy)?);
 
-               self.cache.set(&get_span_group_key(key, index), group.clone() as CachedObject, group.byte_length() as u64);
+               self.cache.set(&get_unit_group_key(key, index, kind), group.clone() as CachedObject, get_size(&group) as u64);
                groups.push((index, group));
             }
 
@@ -1065,6 +1127,69 @@ mod tests {
       // Each group read owns a buffer of its own length, so the cache counts what it holds.
       assert!(read.iter().all(|group| group.is_buffer_unique()));
       assert_eq!(cache.get_stats().bytes - before, read.iter().map(|group| group.byte_length() as u64).sum::<u64>());
+   }
+
+   #[tokio::test]
+   async fn count_groups_with_a_gap_between_them_share_one_read() {
+      use crate::build::log::get_index_prefix;
+      use crate::engine::{Engine, EngineOptions};
+      use crate::manifest::manifest::{get_log_key, parse_manifest};
+      use crate::producer::producer::Producer;
+      use crate::schema::index_schema::parse_index_schema;
+      use crate::testing::memory_blob_store::MemoryBlobStore;
+
+      let durable: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+      let serving: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+      let variant = json!({ "weight": 1.0, "alternativeWeight": { "halfAt": 20, "steepness": 4.27 } });
+      let schema = parse_index_schema(json!({ "fields": { "body": { "kind": "text", "variants": { "exact": variant } } } }));
+      let producer = Producer::new(durable.clone());
+      let mut transaction = producer.begin_replace("test", Some(schema.unwrap()), Some(1)).await.unwrap();
+
+      // Units 5 and 300 are in groups 0 and 2, and group 1 holds no count.
+      for id in 0..400 {
+         let body = match id {
+            5 => json!(["a", ["x", "y"]]),
+            300 => json!([["p", "q", "r"], "b"]),
+            _ => json!(["a"]),
+         };
+
+         transaction.upsert_value(&json!({ "id": format!("d{id:03}"), "fields": { "body": { "exact": body } } }), Some(1)).unwrap();
+      }
+      transaction.commit().await.unwrap();
+      Engine::new(EngineOptions::new(durable.clone(), serving.clone())).build("test").await.unwrap();
+
+      let mut epoch = 1;
+
+      while durable.get(&format!("{}{}", get_index_prefix("test"), get_log_key(epoch + 1)), None).await.is_ok() {
+         epoch += 1;
+      }
+
+      let manifest =
+         parse_manifest(&durable.get(&format!("{}{}", get_index_prefix("test"), get_log_key(epoch)), None).await.unwrap()).unwrap();
+      let entry = Arc::new(manifest.segments.into_iter().next().unwrap());
+      let store = entry.alternatives.clone().unwrap();
+      let tiers = Arc::new(TieredStore::new(serving, durable));
+      let read = |gap_bytes: u64| {
+         let reader = SegmentReader::new(tiers.clone(), "test", entry.clone(), Arc::new(LruCache::<CachedObject>::new(1 << 30)), None);
+         let store = store.clone();
+
+         async move {
+            let stats = Arc::new(ReadCounter::new());
+            let groups =
+               run_with_read_stats(stats.clone(), reader.get_alternative_groups(&store, &[(5, 6), (300, 301)], gap_bytes)).await.unwrap();
+
+            (groups, stats.snapshot().requests)
+         }
+      };
+      let (joined, joined_requests) = read(4096).await;
+      let (apart, apart_requests) = read(0).await;
+      let listed: Vec<(u32, Vec<(u32, u8)>)> =
+         joined.iter().map(|(index, group)| (*index, group.get_counts((if *index == 0 { 5 } else { 300 }) % 128, 0).to_vec())).collect();
+
+      assert_eq!(store.groups, 4);
+      assert_eq!(listed, vec![(0, vec![(1, 2)]), (2, vec![(0, 3)])]);
+      assert_eq!(apart.len(), 2);
+      assert_eq!(apart_requests - joined_requests, 1);
    }
 
    #[tokio::test]

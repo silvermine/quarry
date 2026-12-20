@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use quarry::build::impacts::{get_bm25_score, get_idf, get_impact_scale, quantize_impact};
 use quarry::engine::{Engine, EngineOptions};
+use quarry::formats::crc64nvme::crc64nvme_base64;
 use quarry::manifest::manifest::get_log_key;
 use quarry::producer::producer::Producer;
 use quarry::query::request::SearchRequest;
@@ -337,6 +338,90 @@ async fn with_one_token_at_each_position_the_weight_changes_nothing() {
    }
 }
 
+/// A document whose first chunk holds a word among 20 alternatives, like a heading that
+/// lists many items, and whose second chunk holds it alone.
+fn make_heading_document() -> Value {
+   let crowded = json!((0..20).map(|index| format!("v{index}")).collect::<Vec<String>>());
+   let chunk = |key: &str, tokens: Value| {
+      let spans = get_spans(tokens.as_array().unwrap());
+
+      json!({ "key": key, "fields": { "passage": { "exact": tokens } }, "spans": { "passage": { "exact": spans } } })
+   };
+
+   json!({
+      "id": "heading",
+      "fields": { "body": { "exact": [ "w0" ] } },
+      "spans": { "body": { "exact": [ [0, 2] ] } },
+      "chunks": [ chunk("list", json!([ crowded ])), chunk("one", json!([ "w1", "v7" ])) ],
+   })
+}
+
+fn get_top_chunk(response: &SearchResponse) -> String {
+   serde_json::to_value(&response.hits[0]).unwrap()["chunks"][0]["key"].as_str().unwrap().to_string()
+}
+
+fn get_chunk_request() -> Value {
+   json!({ "tokens": { "exact": [ "v7" ] }, "fields": [ "passage" ], "k": 1, "chunks": { "return": 2 } })
+}
+
+/// Rewrite the newest manifest without the alternative counts of its segments, as a
+/// segment built before version 0.10 has none.
+async fn remove_alternative_counts(store: &Arc<dyn BlobStore>) {
+   let mut epoch = 1;
+
+   while store.get(&format!("indexes/test/{}", get_log_key(epoch + 1)), None).await.is_ok() {
+      epoch += 1;
+   }
+
+   let key = format!("indexes/test/{}", get_log_key(epoch));
+   let mut manifest: Value = serde_json::from_slice(&store.get(&key, None).await.unwrap()).unwrap();
+
+   for segment in manifest["segments"].as_array_mut().unwrap() {
+      let segment = segment.as_object_mut().unwrap();
+
+      assert!(segment.remove("alternatives").is_some() | segment.remove("chunkAlternatives").is_some());
+   }
+
+   let body = bytes::Bytes::from(serde_json::to_vec(&manifest).unwrap());
+
+   store.delete(&key).await.unwrap();
+   store.put_if_absent(&key, body.clone(), &crc64nvme_base64(&body)).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_hit_shows_the_chunk_where_the_word_stands_alone() {
+   let documents = vec![make_heading_document()];
+   let plain = build_store(get_schema(false), &documents).await;
+   let weighted = build_store(get_schema(true), &documents).await;
+
+   // Unweighted, the two chunks tie, and the earlier one wins.
+   assert_eq!(get_top_chunk(&search(&plain, get_chunk_request()).await), "list");
+   assert_eq!(get_top_chunk(&search(&weighted, get_chunk_request()).await), "one");
+
+   // A segment without the counts scores its chunks as before.
+   remove_alternative_counts(&weighted).await;
+   assert_eq!(get_top_chunk(&search(&weighted, get_chunk_request()).await), "list");
+}
+
+#[tokio::test]
+async fn a_phrase_through_a_crowded_position_earns_its_lower_weight() {
+   let crowded = json!((0..49).map(|index| format!("v{index}")).collect::<Vec<String>>());
+   let documents = vec![make_document(0, &[json!("w9"), crowded], None), make_document(1, &[json!("w9"), json!("v3")], None)];
+   let store = build_store(get_schema(true), &documents).await;
+   let get_scores =
+      |response: SearchResponse| -> HashMap<String, f64> { response.hits.into_iter().map(|hit| (hit.id, hit.score)).collect() };
+   let request = |mode: &str, is_enabled: bool| json!({ "tokens": { "exact": [ "w9", "v3" ] }, "fields": [ "body" ], "phrase": { "enabled": is_enabled, "mode": mode } });
+
+   for mode in ["adjacent", "proximity"] {
+      let with = get_scores(search(&store, request(mode, true)).await);
+      let without = get_scores(search(&store, request(mode, false)).await);
+      let bonus = |id: &str| with[id] - without[id];
+      let ratio = bonus("d0000") / bonus("d0001");
+
+      assert!((ratio - get_weight(49)).abs() < 1e-9, "{mode}: {ratio}");
+   }
+}
+
 /// One posting space of the brute-force scorer: each unit's occurrences, as (token, count
 /// of tokens at its position), and its length.
 struct Space {
@@ -576,5 +661,72 @@ async fn skipping_returns_the_brute_force_scores_of_pair_and_chunk_terms() {
 
       assert_eq!(list_lexical(&search(&store, request(&query, 10)).await), expected, "{query:?}");
       assert_eq!(list_lexical(&search(&store, request(&query, 2000)).await), expected, "{query:?}");
+   }
+}
+
+/// A document of the many-groups test: its body holds `w9` before `v3`, alone or among 49
+/// tokens, and its first chunk holds `v7` among 20 tokens and its second alone.
+fn make_grouped_document(id: usize) -> Value {
+   let crowded = |word: &str, count: usize| {
+      let mut tokens: Vec<String> = (100..100 + count - 1).map(|index| format!("v{index}")).collect();
+
+      tokens.push(word.to_string());
+      json!(tokens)
+   };
+   let body = if id % 2 == 1 { vec![json!("w9"), crowded("v3", 49)] } else { vec![json!("w9"), json!("v3")] };
+   let chunk = |key: &str, tokens: Value| json!({ "key": key, "fields": { "passage": { "exact": tokens } } });
+
+   json!({
+      "id": format!("d{id:04}"),
+      "fields": { "body": { "exact": body } },
+      "chunks": [ chunk("list", json!([ crowded("v7", 20) ])), chunk("one", json!([ "w1", "v7" ])) ],
+   })
+}
+
+#[tokio::test]
+async fn a_search_reads_the_counts_of_every_group_and_of_a_delta() {
+   let store: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+   let documents: Vec<Value> = (0..300).map(make_grouped_document).collect();
+
+   build(&store, get_schema(true), &documents).await;
+   add(&store, &(300..306).map(make_grouped_document).collect::<Vec<Value>>(), 2.0).await;
+
+   let manifest = read_newest_manifest(&store).await;
+   let mut top_chunks: Vec<Value> = Vec::new();
+
+   // A request with chunks returns at most 200 hits, so the hits come in two pages.
+   for (from, k) in [(0, 200), (200, 106)] {
+      let request =
+         json!({ "tokens": { "exact": [ "v7" ] }, "fields": [ "passage" ], "from": from, "k": k, "depth": 306, "chunks": { "return": 1 } });
+
+      top_chunks
+         .extend(search(&store, request).await.hits.iter().map(|hit| serde_json::to_value(hit).unwrap()["chunks"][0]["key"].clone()));
+   }
+
+   // 300 documents of two chunks are 600 chunks, in five groups, and a delta of its own.
+   assert_eq!(manifest["segments"].as_array().unwrap().len(), 2);
+   assert_eq!(manifest["segments"][0]["chunkAlternatives"]["groups"], 5);
+   assert_eq!(top_chunks.len(), 306);
+   assert!(top_chunks.iter().all(|key| key == "one"));
+
+   let request = |is_enabled: bool| {
+      json!({
+         "tokens": { "exact": [ "w9", "v3" ] },
+         "fields": [ "body" ],
+         "k": 306,
+         "phrase": { "enabled": is_enabled, "mode": "adjacent", "window": 306 },
+      })
+   };
+   let scores = |response: SearchResponse| -> HashMap<String, f64> { response.hits.into_iter().map(|hit| (hit.id, hit.score)).collect() };
+   let (with, without) = (scores(search(&store, request(true)).await), scores(search(&store, request(false)).await));
+   let plain = with["d0000"] - without["d0000"];
+
+   assert_eq!(with.len(), 306);
+
+   for (id, score) in &with {
+      let number: usize = id[1..].parse().unwrap();
+      let expected = if number % 2 == 1 { get_weight(49) * plain } else { plain };
+
+      assert!(((score - without[id]) - expected).abs() < 1e-12, "{id}");
    }
 }

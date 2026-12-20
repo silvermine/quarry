@@ -12,10 +12,12 @@ use serde::Serialize;
 
 use crate::errors::{QuarryError, Result};
 use crate::formats::document_store::{get_row_chunks, DocumentRow, Tokens};
+use crate::formats::lexical::alternatives::PositionCount;
 use crate::formats::lexical::term_key::get_term_key;
 use crate::formats::spans::SpanGroup;
 use crate::formats::token_position::{list_distinct_word_indexes, list_distinct_words, TokenPosition};
 use crate::formats::vectors::NO_ROW;
+use crate::query::alternative_weights::{load_field_weights, plan_weighted_fields, UnitWeights, WeightedField};
 use crate::query::highlight::{build_highlight, list_highlight_fields, Highlight, HighlightField};
 use crate::query::idf::get_idf;
 use crate::query::lexical::{score_chunks, PlannedTerm, PostingSlices};
@@ -83,6 +85,8 @@ pub struct HitChunks {
 
 /// One searched chunk-unit field variant whose positions give the word scores.
 struct PlannedText {
+   field: String,
+   variant: String,
    field_variant: String,
 
    /// BM25 k1 of the field variant, which sets how fast repeats saturate.
@@ -122,6 +126,9 @@ pub struct ChunkPlan {
 
    /// Whether some text has two distinct words, so that a phrase can count.
    has_pairs: bool,
+
+   /// The alternative weights of each text, in the order of `texts`.
+   weighted: Vec<WeightedField>,
    vector: Option<ChunkVector>,
 }
 
@@ -162,7 +169,9 @@ pub fn plan_chunks(schema: &IndexSchema, request: &NormalizedRequest, held_token
       })
    };
 
-   ChunkPlan { texts, step: request.phrase.max_empty_between as u32 + 1, has_pairs, vector: similarity.or_else(ranked) }
+   let weighted = plan_weighted_fields(schema, texts.iter().map(|text| (text.field.as_str(), text.variant.as_str())));
+
+   ChunkPlan { texts, step: request.phrase.max_empty_between as u32 + 1, has_pairs, weighted, vector: similarity.or_else(ranked) }
 }
 
 fn plan_text(field: &str, variant: &str, tokens: &[TokenPosition], schema: &IndexSchema, max_empty_between: usize) -> PlannedText {
@@ -192,6 +201,8 @@ fn plan_text(field: &str, variant: &str, tokens: &[TokenPosition], schema: &Inde
    let places = (0..used).map(|word| (0..sequence.len()).filter(|&place| sequence[place] == word).collect()).collect();
 
    PlannedText {
+      field: field.to_string(),
+      variant: variant.to_string(),
       field_variant: format!("{field}.{variant}"),
       k1: schema.get_bm25(field, variant).k1,
       words: distinct[..used].iter().map(|word| word.tokens().to_vec()).collect(),
@@ -241,6 +252,10 @@ struct WordReads<'a> {
 
    /// The chunk ordinals that a chunk-unit term of retrieval holds.
    matched: HashSet<u32>,
+
+   /// The alternative weights of each of the plan's texts in the range, `None` for a text
+   /// whose matches all weigh 1.
+   weights: Vec<Option<UnitWeights>>,
 }
 
 /// List the terms to read for a hit: the chunk-unit terms of the plan, then the terms of
@@ -323,10 +338,11 @@ async fn read_words<'a>(page: &ChunkPage<'a>, segment_index: usize, ordinal: u32
       }
    };
    let row = read_row(page.segments, segment_index, ordinal);
-   let (postings, groups, row) = futures::try_join!(postings, groups, row)?;
+   let weights = load_field_weights(segment, &page.plan.weighted, |_| vec![(range.start, range.end)]);
+   let (postings, groups, row, weights) = futures::try_join!(postings, groups, row, weights)?;
    let matched = list_matched(page, &chunk_terms, &term_indexes, &postings);
 
-   Ok(WordReads { range, chunk_terms, fields, reads, term_indexes, postings, groups: groups.into_iter().collect(), row, matched })
+   Ok(WordReads { range, chunk_terms, fields, reads, term_indexes, postings, groups: groups.into_iter().collect(), row, matched, weights })
 }
 
 /// The postings of each chunk-unit term of retrieval, in plan order, from a hit's reads.
@@ -545,9 +561,10 @@ fn count_preferred(prefer: &Tokens, chunk_terms: &[&PlannedTerm], postings: &[&S
 }
 
 /// How much a word's repeats saturate, from 0 at one occurrence towards 1, as BM25
-/// saturates term frequency with k1, but without the length of the chunk.
-fn get_saturation(frequency: usize, k1: f64) -> f64 {
-   let extra = frequency.saturating_sub(1) as f64;
+/// saturates term frequency with k1, but without the length of the chunk. `frequency` is
+/// the count of its occurrences, or with alternative weights their summed weights.
+fn get_saturation(frequency: f64, k1: f64) -> f64 {
+   let extra = (frequency - 1.0).max(0.0);
 
    if extra == 0.0 {
       return 0.0;
@@ -556,12 +573,32 @@ fn get_saturation(frequency: usize, k1: f64) -> f64 {
    extra / (extra + k1)
 }
 
+/// A word's credit in a chunk: its IDF times the best weight among its positions,
+/// increased by its repeats, which sum the weights (docs/query.md#chunk-scores). Without
+/// alternative weights, each position weighs 1.
+fn get_word_credit(idf: f64, positions: &[u32], weights: Option<(&UnitWeights, &[PositionCount])>, k1: f64) -> f64 {
+   let (best, total) = match weights {
+      None => (1.0, positions.len() as f64),
+      Some((weights, counts)) => positions.iter().fold((0.0, 0.0), |(best, total), &position| {
+         let weight = weights.get_weight(counts, position);
+
+         (f64::max(best, weight), total + weight)
+      }),
+   };
+
+   (idf * best) * (1.0 + (REPEAT_SHARE * get_saturation(total, k1)))
+}
+
 /// A text in one hit's segment: each word's IDF there, the read postings of each of the
 /// word's forms that the segment holds, and what its query can earn.
 struct HitText<'p> {
    text: &'p PlannedText,
    idfs: Vec<f64>,
    forms: Vec<Vec<&'p SelectedPostings>>,
+
+   /// The text's alternative weights in the hit's chunks, `None` when its matches all weigh
+   /// 1.
+   weights: Option<&'p UnitWeights>,
 
    /// The IDF of the query positions before each position of `sequence`, and of all.
    prefix: Vec<f64>,
@@ -625,12 +662,13 @@ fn match_text(hit_text: &HitText<'_>, chunk: u32, step: u32) -> TextMatch {
    let last = text.sequence.len() - 1;
    let mut words = 0.0;
    let mut held: Vec<(u32, usize)> = Vec::new();
+   let weights = hit_text.weights.map(|weights| (weights, weights.get_counts(chunk))).filter(|(_, counts)| !counts.is_empty());
 
    for (word, forms) in hit_text.forms.iter().enumerate() {
       let positions = list_chunk_positions(forms, chunk);
 
       if !positions.is_empty() {
-         words += hit_text.idfs[word] * (1.0 + (REPEAT_SHARE * get_saturation(positions.len(), text.k1)));
+         words += get_word_credit(hit_text.idfs[word], &positions, weights, text.k1);
       }
       held.extend(positions.into_iter().map(|position| (position, word)));
    }
@@ -705,11 +743,17 @@ fn get_partial_ceiling(hit_texts: &[HitText<'_>]) -> f64 {
 
 /// Plan the texts of a hit's segment: each word's IDF there, from the document frequency of
 /// its most common form, and the postings of its forms.
-fn plan_hit_texts<'p>(plan: &'p ChunkPlan, by_key: &HashMap<(&str, &str), (u32, &'p SelectedPostings)>, units: f64) -> Vec<HitText<'p>> {
+fn plan_hit_texts<'p>(
+   plan: &'p ChunkPlan,
+   by_key: &HashMap<(&str, &str), (u32, &'p SelectedPostings)>,
+   weights: &'p [Option<UnitWeights>],
+   units: f64,
+) -> Vec<HitText<'p>> {
    plan
       .texts
       .iter()
-      .map(|text| {
+      .zip(weights)
+      .map(|(text, weights)| {
          let held = |token: &String| by_key.get(&(text.field_variant.as_str(), token.as_str())).copied();
          let forms: Vec<Vec<(u32, &SelectedPostings)>> = text.words.iter().map(|tokens| tokens.iter().filter_map(held).collect()).collect();
          let idfs: Vec<f64> =
@@ -724,7 +768,7 @@ fn plan_hit_texts<'p>(plan: &'p ChunkPlan, by_key: &HashMap<(&str, &str), (u32, 
          let most = most_words + prefix[prefix.len() - 1];
          let forms = forms.into_iter().map(|held| held.into_iter().map(|(_, postings)| postings).collect()).collect();
 
-         HitText { text, idfs, forms, prefix, most, most_words }
+         HitText { text, idfs, forms, weights: weights.as_ref(), prefix, most, most_words }
       })
       .collect()
 }
@@ -787,7 +831,7 @@ async fn list_hit_chunks(
    let term_postings = list_term_postings(&read.term_indexes, &read.postings, &empty);
    let preferred = count_preferred(&options.prefer, &read.chunk_terms, &term_postings);
    let matched = &read.matched;
-   let hit_texts = plan_hit_texts(page.plan, &by_key, segment.reader.entry.chunk_count as f64);
+   let hit_texts = plan_hit_texts(page.plan, &by_key, &read.weights, segment.reader.entry.chunk_count as f64);
    let ceiling = get_partial_ceiling(&hit_texts);
    let floor = page.plan.vector.as_ref().map_or(0.0, |vector| vector.floor);
    let mut scores: Vec<ChunkScore> = Vec::with_capacity((range.end - range.start) as usize);
@@ -909,11 +953,18 @@ mod tests {
    }
 
    #[test]
+   fn a_word_s_credit_without_weights_saturates_its_repeats() {
+      assert_eq!(get_word_credit(2.0, &[1, 4], None, 1.2), 2.0 * (1.0 + (0.5 * (1.0 / 2.2))));
+      assert_eq!(get_word_credit(2.0, &[1], None, 1.2), 2.0);
+   }
+
+   #[test]
    fn saturation_starts_at_0_and_stays_below_1() {
-      assert_eq!(get_saturation(0, 1.2), 0.0);
-      assert_eq!(get_saturation(1, 1.2), 0.0);
-      assert_eq!(get_saturation(2, 1.2), 1.0 / 2.2);
-      assert!(get_saturation(1_000_000, 1.2) < 1.0);
+      assert_eq!(get_saturation(0.0, 1.2), 0.0);
+      assert_eq!(get_saturation(1.0, 1.2), 0.0);
+      assert_eq!(get_saturation(2.0, 1.2), 1.0 / 2.2);
+      assert_eq!(get_saturation(1.25, 1.2), 0.25 / 1.45);
+      assert!(get_saturation(1_000_000.0, 1.2) < 1.0);
    }
 
    #[test]
