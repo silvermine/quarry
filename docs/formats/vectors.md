@@ -169,9 +169,9 @@ After the header (record count = vector rows), entry *r* is eight bytes at byte 
 | Offset | Size | Type | Field |
 | --- | --- | --- | --- |
 | 0 | 4 | u32 | Segment-local document ordinal |
-| 4 | 4 | u32 | Child index into that document's `children` in the [document store](document-store.md#row-groups); `0xFFFFFFFF` when the vector belongs to the document itself |
+| 4 | 4 | u32 | Chunk index into that document's `chunks` in the [document store](document-store.md#row-groups); `0xFFFFFFFF` when the vector belongs to the document itself |
 
-With the child index, a result can report which child (passage) matched best, for deep
+With the chunk index, a result can report which chunk (passage) matched best, for deep
 linking. A query never reads the whole row map. It reads only the entries of the rows that
 it probes, with ranged reads that it sends in the same round as the probed signature
 ranges.
@@ -201,7 +201,7 @@ records *P* as the `partitions` of the vector field. The directory is bundled in
 
 The builder partitions each vector field of each segment with these steps, and it uses the
 schema's `partitioning` values. Input order is the order of the units of the vectors:
-document ordinal, then child index.
+document ordinal, then chunk index.
 
    1. Calculate *P*. If the threshold rows < `minRows`, *P* = 0. Otherwise *P* = min(rows,
       `maxPartitions`, max(64, round(√rows))), so a field never has more partitions than

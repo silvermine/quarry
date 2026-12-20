@@ -14,7 +14,7 @@ use crate::build::log::get_index_prefix;
 use crate::cache::lru_cache::LruCache;
 use crate::errors::{QuarryError, Result};
 use crate::formats::document_store::Tokens;
-use crate::formats::document_store::{get_id_hash, DocumentRow};
+use crate::formats::document_store::{get_id_hash, get_row_chunks, DocumentRow};
 use crate::formats::fast_values::{get_row_count_column, FastValueColumn, FastValueKind};
 use crate::formats::roaring::TombstoneSet;
 use crate::js_math::{js_max, js_min};
@@ -95,9 +95,9 @@ pub struct SearchHit {
    #[serde(skip_serializing_if = "Option::is_none")]
    pub word_lists: Option<Vec<Option<RankedScore>>>,
 
-   /// The best child's document store reference, `{ key, anchor? }`, as stored.
+   /// The best chunk's document store reference, `{ key, anchor? }`, as stored.
    #[serde(skip_serializing_if = "Option::is_none")]
-   pub best_child: Option<serde_json::Value>,
+   pub best_chunk: Option<serde_json::Value>,
    pub stored: StoredFields,
 
    /// The hit's sort values then its ID, when the request sorts by fields: the
@@ -113,7 +113,7 @@ pub struct SearchHit {
    #[serde(skip_serializing_if = "Option::is_none")]
    pub match_details: Option<HitMatchDetails>,
 
-   /// The hit's best children, when the request asks for passages.
+   /// The hit's best chunks, when the request asks for passages.
    #[serde(skip_serializing_if = "Option::is_none")]
    pub passages: Option<HitPassages>,
 
@@ -240,10 +240,10 @@ struct Candidate {
    /// The tier the final order sorts by before score; lower tiers come first.
    tier: u32,
 
-   /// The document's best rank so far in a list that gives it a child, which decides its
-   /// best child.
+   /// The document's best rank so far in a list that gives it a chunk, which decides its
+   /// best chunk.
    best_rank: Option<usize>,
-   best_child_index: Option<u32>,
+   best_chunk_index: Option<u32>,
    tie_values: Vec<Option<f64>>,
 
    /// The request's sort values, when it sorts by fields.
@@ -267,7 +267,7 @@ impl Candidate {
          word_lists: Vec::new(),
          tier: 0,
          best_rank: None,
-         best_child_index: None,
+         best_chunk_index: None,
          tie_values: Vec::new(),
          sort_values: Vec::new(),
          collapsed: None,
@@ -275,17 +275,17 @@ impl Candidate {
       }
    }
 
-   /// Take the child of the list that ranks this document best among the lists that give
-   /// it a child, the earlier list on equal ranks. A list with no child for the document,
-   /// as a document-unit field has none, never replaces a child.
-   fn offer_best_child(&mut self, rank: usize, best_child_index: Option<u32>) {
-      let Some(child) = best_child_index else {
+   /// Take the chunk of the list that ranks this document best among the lists that give
+   /// it a chunk, the earlier list on equal ranks. A list with no chunk for the document,
+   /// as a document-unit field has none, never replaces a chunk.
+   fn offer_best_chunk(&mut self, rank: usize, best_chunk_index: Option<u32>) {
+      let Some(chunk) = best_chunk_index else {
          return;
       };
 
       if self.best_rank.is_none_or(|best| rank < best) {
          self.best_rank = Some(rank);
-         self.best_child_index = Some(child);
+         self.best_chunk_index = Some(chunk);
       }
    }
 
@@ -558,7 +558,7 @@ struct FusedItem {
    segment_index: usize,
    ordinal: u32,
    score: f64,
-   best_child_index: Option<u32>,
+   best_chunk_index: Option<u32>,
 }
 
 struct FusedList {
@@ -600,7 +600,7 @@ fn find_or_add_candidate<'a>(
 }
 
 /// Fuse ranked lists, each document gaining its weighted credit from every list that holds
-/// it (docs/ranking.md#fusion). A document's best child comes from the best-ranked list
+/// it (docs/ranking.md#fusion). A document's best chunk comes from the best-ranked list
 /// that gives it one, the earlier list on equal ranks.
 fn fuse(lists: &[FusedList], view: &EpochView, rule: FusionRule) -> Vec<Candidate> {
    let mut candidates: Vec<Candidate> = Vec::new();
@@ -623,7 +623,7 @@ fn fuse_into(candidates: &mut Vec<Candidate>, by_key: &mut HashMap<u64, usize>, 
 
          candidate.set_list(list.name, ListRank { rank, score: item.score });
          candidate.score += scale.credit(list.weight, rank, item.score, list.rrf_k);
-         candidate.offer_best_child(rank, item.best_child_index);
+         candidate.offer_best_chunk(rank, item.best_chunk_index);
       }
    }
 }
@@ -931,7 +931,7 @@ async fn apply_phrase(
 
    let phrase_candidates: Vec<PhraseCandidate> = ordered[..window]
       .iter()
-      .map(|hit| PhraseCandidate { segment: segments[hit.segment_index].clone(), ordinal: hit.ordinal, child_index: hit.best_child_index })
+      .map(|hit| PhraseCandidate { segment: segments[hit.segment_index].clone(), ordinal: hit.ordinal, chunk_index: hit.best_chunk_index })
       .collect();
 
    let bonuses = list_phrase_bonuses(&phrase_candidates, &pairs, &view.schema, request).await?;
@@ -1135,9 +1135,8 @@ async fn build_hits(
 
       let stored = view.schema.stored.iter().filter_map(|name| row.get(name).map(|value| (name.clone(), value.clone()))).collect();
 
-      let best_child = candidate.best_child_index.and_then(|child| {
-         row.get("children").and_then(|children| children.as_array()).and_then(|children| children.get(child as usize)).cloned()
-      });
+      let best_chunk =
+         candidate.best_chunk_index.and_then(|chunk| get_row_chunks(&row).and_then(|chunks| chunks.get(chunk as usize)).cloned());
 
       let id = get_row_id(&row)?;
       let sort = (!request.sort.is_empty()).then(|| get_hit_sort(candidate, &id));
@@ -1153,7 +1152,7 @@ async fn build_hits(
 
             (0..request.word_lists.len()).map(|index| get(index).map(RankedScore::from)).collect()
          }),
-         best_child,
+         best_chunk,
          stored: StoredFields(stored),
          sort,
          highlights: None,
@@ -1310,7 +1309,7 @@ fn add_similarity(
          let candidate = find_or_add_candidate(candidates, by_key, key, score.segment_index, score.ordinal);
          let rank = index + 1;
 
-         candidate.offer_best_child(rank, score.best_child_index);
+         candidate.offer_best_chunk(rank, score.best_chunk_index);
 
          if candidate.vector.is_none_or(|vector| score.score > vector.score) {
             candidate.vector = Some(ListRank { rank, score: score.score });
@@ -1403,7 +1402,7 @@ fn add_fallback_scores(lists: Vec<SimilarityList>, view: &EpochView, request: &N
 }
 
 fn from_lexical(score: &LexicalScore) -> FusedItem {
-   FusedItem { segment_index: score.segment_index, ordinal: score.ordinal, score: score.score, best_child_index: score.best_child_index }
+   FusedItem { segment_index: score.segment_index, ordinal: score.ordinal, score: score.score, best_chunk_index: score.best_chunk_index }
 }
 
 async fn search_in_scope(
@@ -1528,7 +1527,7 @@ async fn search_in_scope(
                segment_index: score.segment_index,
                ordinal: score.ordinal,
                score: score.score,
-               best_child_index: score.best_child_index,
+               best_chunk_index: score.best_chunk_index,
             }),
          },
       ];
@@ -1592,7 +1591,7 @@ async fn search_in_scope(
          Some(fields) => try_join_all(page.iter().map(|candidate| {
             let segment = &segments[candidate.segment_index];
 
-            list_highlights(segment, candidate.ordinal, candidate.best_child_index, fields, &held_tokens, &view.schema)
+            list_highlights(segment, candidate.ordinal, candidate.best_chunk_index, fields, &held_tokens, &view.schema)
          }))
          .await
          .map(Some),
@@ -1862,7 +1861,7 @@ async fn browse(segments: &[Arc<SegmentState>], view: &EpochView, request: &Norm
 }
 
 /// List the passages of a page's hits: every hit's reads in one round, beside the rows
-/// that give each child's document store reference, then each hit's scores, one hit at a
+/// that give each chunk's document store reference, then each hit's scores, one hit at a
 /// time, yielding between hits so that a long page is not one long poll.
 async fn list_page_passages(inputs: &[PassageInput<'_>]) -> Result<Vec<HitPassages>> {
    let reads =
@@ -1872,10 +1871,10 @@ async fn list_page_passages(inputs: &[PassageInput<'_>]) -> Result<Vec<HitPassag
 
    for (input, (read, row)) in inputs.iter().zip(&reads) {
       let mut passages = list_passages(input, read).await?;
-      let children = row.get("children").and_then(|children| children.as_array());
+      let chunks = get_row_chunks(row);
 
       for passage in &mut passages.best {
-         passage.child = children.and_then(|children| children.get(passage.index as usize)).cloned();
+         passage.chunk = chunks.and_then(|chunks| chunks.get(passage.index as usize)).cloned();
       }
 
       listed.push(passages);
@@ -1916,7 +1915,7 @@ async fn list_match_details(
             segment: &segments[candidate.segment_index],
             segment_index: candidate.segment_index,
             ordinal: candidate.ordinal,
-            best_child: candidate.best_child_index,
+            best_chunk: candidate.best_chunk_index,
             vectors,
          }
       })
@@ -1991,7 +1990,7 @@ mod tests {
          lexical: Some(RankedScore { rank: 2, score: 1.25 }),
          vector: None,
          word_lists: None,
-         best_child: Some(serde_json::json!({ "key": "c1" })),
+         best_chunk: Some(serde_json::json!({ "key": "c1" })),
          stored: StoredFields(vec![("title".to_string(), serde_json::json!("T")), ("a".to_string(), serde_json::json!(1))]),
          sort: None,
          highlights: None,
@@ -2003,14 +2002,14 @@ mod tests {
 
       assert_eq!(
          serde_json::to_string(&hit).unwrap(),
-         r#"{"rank":1,"id":"d1","score":0.5,"lexical":{"rank":2,"score":1.25},"bestChild":{"key":"c1"},"stored":{"title":"T","a":1}}"#
+         r#"{"rank":1,"id":"d1","score":0.5,"lexical":{"rank":2,"score":1.25},"bestChunk":{"key":"c1"},"stored":{"title":"T","a":1}}"#
       );
    }
 
    #[test]
    fn scales_a_list_by_rank_range_or_spread() {
       let scale = |scores: &[f64], method: FusionMethod| {
-         let items = scores.iter().map(|&score| FusedItem { segment_index: 0, ordinal: 0, score, best_child_index: None }).collect();
+         let items = scores.iter().map(|&score| FusedItem { segment_index: 0, ordinal: 0, score, best_chunk_index: None }).collect();
          let list = FusedList { name: FusedListName::Lexical, weight: 1.0, rrf_k: 60.0, ceiling: 12.0, items };
 
          ListScale::new(&list, FusionRule { method, share_exponent: 2.0 })

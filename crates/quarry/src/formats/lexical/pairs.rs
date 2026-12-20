@@ -36,7 +36,7 @@ pub fn get_pair_token(first: &str, second: &str) -> String {
    key
 }
 
-/// List the neighbors of one value or child, in order: each two positions that hold
+/// List the neighbors of one value or chunk, in order: each two positions that hold
 /// tokens with at most `max_empty_between` empty positions, and nothing else, between them.
 pub fn list_neighbor_positions(
    positions: &[TokenPosition],
@@ -54,7 +54,7 @@ pub fn list_neighbor_positions(
       .flatten()
 }
 
-/// List the pair tokens of one value or child, in order: one position per pair of
+/// List the pair tokens of one value or chunk, in order: one position per pair of
 /// [neighbors](list_neighbor_positions) that yields a pair, holding a pair for each
 /// combination of their alternatives that has two distinct tokens and includes a common
 /// word. `positions` are the source variant's. Alternatives at one position never pair

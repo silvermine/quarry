@@ -1,6 +1,6 @@
 //! Writes one segment from a batch of documents: the dictionary, postings, and
 //! positions, fast values, vectors and their partitions, the document store, ID and
-//! child maps, permissions, source rows, the metadata bundle, and the segment's manifest
+//! chunk maps, permissions, source rows, the metadata bundle, and the segment's manifest
 //! entry (docs/formats).
 
 use std::collections::HashSet;
@@ -19,8 +19,8 @@ use crate::errors::{QuarryError, Result};
 use crate::formats::byte_writer::ByteWriter;
 use crate::formats::crc64nvme::crc64nvme_base64;
 use crate::formats::document_store::{
-   build_document_row, encode_child_map, encode_group_offsets, encode_id_map, encode_row_group, get_id_hash, write_js_spans,
-   ChildReference, IDMapEntry, MAX_ROWS_PER_GROUP, ROWS_PER_GROUP,
+   build_document_row, encode_chunk_map, encode_group_offsets, encode_id_map, encode_row_group, get_id_hash, write_js_spans,
+   ChunkReference, IDMapEntry, MAX_ROWS_PER_GROUP, ROWS_PER_GROUP,
 };
 use crate::formats::fast_values::{
    encode_date_column, encode_keyword_column, encode_number_column, encode_u32_list_column, get_row_count_column, get_value_span_column,
@@ -40,7 +40,7 @@ use crate::formats::spans::{encode_span_group, get_span_field_name, FieldSpans, 
 use crate::formats::token_position::{get_field_length, list_distinct_words, list_value_spans, TokenPosition};
 use crate::formats::vectors::{
    build_partitions, encode_partition_directory, encode_rescore_matrix, encode_row_map, encode_signature_matrix, get_signature,
-   quantize_int8, PartitioningOptions, RowOwner, NO_CHILD,
+   quantize_int8, PartitioningOptions, RowOwner, NO_CHUNK,
 };
 use crate::formats::word_list::encode_word_list;
 use crate::js_math::js_max;
@@ -80,7 +80,7 @@ pub struct SegmentDocument {
 
    /// Already-encoded document-unit vector rows, which a merge copies unchanged.
    pub vector_rows: IndexMap<String, EncodedVectorRow>,
-   pub children: Vec<SegmentChild>,
+   pub chunks: Vec<SegmentChunk>,
    pub stored: Map<String, Value>,
    pub audiences: Vec<Audience>,
 
@@ -93,7 +93,7 @@ pub struct SegmentDocument {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct SegmentChild {
+pub struct SegmentChunk {
    pub key: String,
    pub anchor: Option<String>,
    pub text: IndexMap<String, Tokens>,
@@ -124,7 +124,7 @@ pub struct CorpusTerm<'a> {
 #[async_trait]
 pub trait CorpusStatistics: Send + Sync {
    fn document_count(&self) -> u64;
-   fn child_count(&self) -> u64;
+   fn chunk_count(&self) -> u64;
    fn get_average_length(&self, field_variant: &str) -> Option<f64>;
 
    /// Each term's document frequency across the corpus, in the order of `terms`.
@@ -201,7 +201,7 @@ fn validation(message: String) -> QuarryError {
    QuarryError::InvalidRequest(message)
 }
 
-const FLAG_CHILD: u8 = 1;
+const FLAG_CHUNK: u8 = 1;
 const FLAG_SCORED: u8 = 2;
 const FLAG_POSITIONS: u8 = 4;
 const FLAG_UNSORTED: u8 = 8;
@@ -325,7 +325,7 @@ impl TermCollector {
 
    /// Counting pass: find or add an occurrence's term and count the occurrence. `None`
    /// when the occurrence is dropped, as a colliding token of the other unit is.
-   fn count(&mut self, variant: u32, is_child: bool, token: &str, is_scored: bool, has_positions: bool) -> Result<()> {
+   fn count(&mut self, variant: u32, is_chunk: bool, token: &str, is_scored: bool, has_positions: bool) -> Result<()> {
       let hash = self.hasher.hash_one((variant, token));
 
       // Tokens repeat constantly, so a term key is hashed only on its first sight.
@@ -337,7 +337,7 @@ impl TermCollector {
       let key = get_term_key(&self.variant_names[variant as usize], token, self.salt);
 
       let Some(&existing) = self.terms.get(&key) else {
-         let flags = (if is_child { FLAG_CHILD } else { 0 })
+         let flags = (if is_chunk { FLAG_CHUNK } else { 0 })
             | (if is_scored { FLAG_SCORED } else { 0 })
             | (if has_positions { FLAG_POSITIONS } else { 0 });
          let term = self.add_term(hash, key, variant, token, flags);
@@ -352,7 +352,7 @@ impl TermCollector {
          self.record_collision(self.get_input(existing), incoming)?;
 
          // Postings of different units live in different ordinal spaces; keep the first.
-         if self.has_flag(existing, FLAG_CHILD) != is_child {
+         if self.has_flag(existing, FLAG_CHUNK) != is_chunk {
             return Ok(());
          }
       }
@@ -365,13 +365,13 @@ impl TermCollector {
    /// Placing pass: the term the counting pass gave an occurrence, or `None` when it
    /// dropped the occurrence.
    #[inline]
-   fn find(&self, variant: u32, is_child: bool, token: &str) -> Option<u32> {
+   fn find(&self, variant: u32, is_chunk: bool, token: &str) -> Option<u32> {
       let hash = self.hasher.hash_one((variant, token));
 
       self.find_known(hash, variant, token).or_else(|| {
          let key = get_term_key(&self.variant_names[variant as usize], token, self.salt);
 
-         self.terms.get(&key).copied().filter(|&existing| self.has_flag(existing, FLAG_CHILD) == is_child)
+         self.terms.get(&key).copied().filter(|&existing| self.has_flag(existing, FLAG_CHUNK) == is_chunk)
       })
    }
 
@@ -568,7 +568,7 @@ fn get_unit_tokens<'d>(text: Option<&'d Tokens>, variant: &str) -> &'d [TokenPos
 }
 
 /// Derive each pair variant's common words from a batch of documents: the source
-/// variant's tokens counted once per unit (a document, or a child for a child-unit
+/// variant's tokens counted once per unit (a document, or a chunk for a chunk-unit
 /// field).
 pub fn derive_pair_words(documents: &[SegmentDocument], schema: &IndexSchema) -> PairWords {
    let mut result = PairWords::new();
@@ -585,8 +585,8 @@ pub fn derive_pair_words(documents: &[SegmentDocument], schema: &IndexSchema) ->
          };
          let units: Vec<Vec<String>> = match field.unit {
             Unit::Document => documents.iter().map(|document| list_tokens(document.text.get(field_name))).collect(),
-            Unit::Child => {
-               documents.iter().flat_map(|document| document.children.iter().map(|child| list_tokens(child.text.get(field_name)))).collect()
+            Unit::Chunk => {
+               documents.iter().flat_map(|document| document.chunks.iter().map(|chunk| list_tokens(chunk.text.get(field_name)))).collect()
             }
          };
 
@@ -603,7 +603,7 @@ struct TextPlan<'a> {
    field_name: &'a str,
    variant_name: &'a str,
    variant: u32,
-   is_child: bool,
+   is_chunk: bool,
    has_positions: bool,
    pairs_of: Option<&'a str>,
    max_empty_between: usize,
@@ -615,7 +615,7 @@ struct TextPlan<'a> {
 fn for_each_text_unit(
    plan: &TextPlan<'_>,
    documents: &[SegmentDocument],
-   child_base: &[u32],
+   chunk_base: &[u32],
    mut visit: impl FnMut(u32, &[TokenPosition]) -> Result<()>,
 ) -> Result<()> {
    let mut visit_text = |text: Option<&Tokens>, ordinal: u32| -> Result<()> {
@@ -626,13 +626,13 @@ fn for_each_text_unit(
    };
 
    for (ordinal, document) in documents.iter().enumerate() {
-      if !plan.is_child {
+      if !plan.is_chunk {
          visit_text(document.text.get(plan.field_name), ordinal as u32)?;
          continue;
       }
 
-      for (child_index, child) in document.children.iter().enumerate() {
-         visit_text(child.text.get(plan.field_name), child_base[ordinal] + child_index as u32)?;
+      for (chunk_index, chunk) in document.chunks.iter().enumerate() {
+         visit_text(chunk.text.get(plan.field_name), chunk_base[ordinal] + chunk_index as u32)?;
       }
    }
 
@@ -660,7 +660,7 @@ fn for_each_keyword(field_name: &str, documents: &[SegmentDocument], mut visit: 
 fn collect_terms(
    documents: &[SegmentDocument],
    options: &SegmentWriteOptions<'_>,
-   child_base: &[u32],
+   chunk_base: &[u32],
    pair_words: &PairWords,
 ) -> Result<(TermCollector, Vec<TextVariantInfo>)> {
    let schema = options.schema;
@@ -668,7 +668,7 @@ fn collect_terms(
    let mut variants = Vec::new();
    let mut plans = Vec::new();
    let mut keywords = Vec::new();
-   let child_count = child_base[documents.len()] as usize;
+   let chunk_count = chunk_base[documents.len()] as usize;
 
    for field_name in sorted_names(schema.fields.keys()) {
       let Some(field) = schema.fields[field_name].as_text() else {
@@ -684,7 +684,7 @@ fn collect_terms(
             field_name,
             variant_name,
             variant: collector.add_variant(field_variant),
-            is_child: field.unit == Unit::Child,
+            is_chunk: field.unit == Unit::Chunk,
             has_positions: config.positions,
             pairs_of: config.pairs_of.as_deref(),
             max_empty_between: config.max_empty_between as usize,
@@ -700,11 +700,11 @@ fn collect_terms(
    }
 
    for plan in &plans {
-      let mut lengths = vec![0u32; if plan.is_child { child_count } else { documents.len() }];
+      let mut lengths = vec![0u32; if plan.is_chunk { chunk_count } else { documents.len() }];
 
-      for_each_text_unit(plan, documents, child_base, |ordinal, positions| {
+      for_each_text_unit(plan, documents, chunk_base, |ordinal, positions| {
          for token in positions.iter().flat_map(TokenPosition::tokens) {
-            collector.count(plan.variant, plan.is_child, token, true, plan.has_positions)?;
+            collector.count(plan.variant, plan.is_chunk, token, true, plan.has_positions)?;
          }
          lengths[ordinal as usize] = get_field_length(positions) as u32;
          Ok(())
@@ -724,10 +724,10 @@ fn collect_terms(
    collector.allocate();
 
    for plan in &plans {
-      for_each_text_unit(plan, documents, child_base, |ordinal, positions| {
+      for_each_text_unit(plan, documents, chunk_base, |ordinal, positions| {
          for (position, alternatives) in positions.iter().enumerate() {
             for token in alternatives.tokens() {
-               if let Some(term) = collector.find(plan.variant, plan.is_child, token) {
+               if let Some(term) = collector.find(plan.variant, plan.is_chunk, token) {
                   collector.place(term, ordinal, position as u32);
                }
             }
@@ -754,18 +754,18 @@ fn collect_terms(
 pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWriteOptions<'_>) -> Result<SegmentWriteResult> {
    let schema = options.schema;
    let mut files = Files::default();
-   let mut child_base: Vec<u32> = Vec::with_capacity(documents.len() + 1);
+   let mut chunk_base: Vec<u32> = Vec::with_capacity(documents.len() + 1);
 
    if options.kind == SegmentKind::Delta && options.corpus.is_none() {
       return Err(validation("a delta segment needs the parent epoch's corpus statistics".to_string()));
    }
 
-   child_base.push(0);
+   chunk_base.push(0);
    for (ordinal, document) in documents.iter().enumerate() {
-      child_base.push(child_base[ordinal] + document.children.len() as u32);
+      chunk_base.push(chunk_base[ordinal] + document.chunks.len() as u32);
    }
 
-   let child_count = child_base[documents.len()];
+   let chunk_count = chunk_base[documents.len()];
    let derived;
    let pair_words: &PairWords = match options.pair_words {
       Some(words) => words,
@@ -774,9 +774,9 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
          &derived
       }
    };
-   let (collector, variants) = collect_terms(documents, options, &child_base, pair_words)?;
+   let (collector, variants) = collect_terms(documents, options, &chunk_base, pair_words)?;
    let context =
-      LexicalContext { collector: &collector, variants: &variants, document_count: documents.len() as u32, child_count, options };
+      LexicalContext { collector: &collector, variants: &variants, document_count: documents.len() as u32, chunk_count, options };
    let lexical = write_lexical_files(&context, &mut files).await?;
    let mut field_stats = IndexMap::new();
 
@@ -794,9 +794,9 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
    drop(collector);
    drop(variants);
 
-   let has_child_fields = schema.fields.values().any(|field| match field {
-      FieldDefinition::Text(text) => text.unit == Unit::Child,
-      FieldDefinition::Vector(vector) => vector.unit == Unit::Child,
+   let has_chunk_fields = schema.fields.values().any(|field| match field {
+      FieldDefinition::Text(text) => text.unit == Unit::Chunk,
+      FieldDefinition::Vector(vector) => vector.unit == Unit::Chunk,
       _ => false,
    });
 
@@ -817,12 +817,12 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
       "doc/span-offsets.bin",
       &mut files,
    );
-   let child_spans = write_span_store(
+   let chunk_spans = write_span_store(
       schema,
-      Unit::Child,
-      documents.iter().flat_map(|document| document.children.iter().map(|child| &child.spans)),
-      "doc/child-spans.bin",
-      "doc/child-span-offsets.bin",
+      Unit::Chunk,
+      documents.iter().flat_map(|document| document.chunks.iter().map(|chunk| &chunk.spans)),
+      "doc/chunk-spans.bin",
+      "doc/chunk-span-offsets.bin",
       &mut files,
    );
    let source = SourceRef { row_groups: write_source_groups(documents, &mut files)? };
@@ -832,10 +832,10 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
       kind: options.kind,
       ord_base: options.ord_base,
       doc_count: documents.len() as u32,
-      child_count,
+      chunk_count,
       impact_scale: lexical.impact_scale,
       field_stats,
-      children: None,
+      chunks: None,
       idmap,
       dict: lexical.dict,
       postings: lexical.postings,
@@ -848,12 +848,12 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
       pair_words: None,
       words: None,
       spans,
-      child_spans,
+      chunk_spans,
       objects: IndexMap::new(),
    };
 
-   if has_child_fields {
-      entry.children = Some(files.add("children.bin", encode_child_map(&child_base)));
+   if has_chunk_fields {
+      entry.chunks = Some(files.add("chunks.bin", encode_chunk_map(&chunk_base)));
    }
 
    if !pair_words.is_empty() {
@@ -972,7 +972,7 @@ struct LexicalContext<'a> {
    collector: &'a TermCollector,
    variants: &'a [TextVariantInfo],
    document_count: u32,
-   child_count: u32,
+   chunk_count: u32,
    options: &'a SegmentWriteOptions<'a>,
 }
 
@@ -987,7 +987,7 @@ struct TermScoring {
 /// which sets its impact scale. Scores are recomputed as each term is written, so no
 /// per-posting score is ever held in memory.
 async fn prepare_scoring(context: &LexicalContext<'_>, keys: &[(u64, u32)]) -> Result<(Vec<Option<TermScoring>>, f64)> {
-   let LexicalContext { collector, variants, document_count, child_count, options } = *context;
+   let LexicalContext { collector, variants, document_count, chunk_count, options } = *context;
    let averages = get_average_lengths(variants, options);
    let variant_by_name: std::collections::HashMap<&str, usize> =
       variants.iter().enumerate().map(|(index, variant)| (variant.field_variant.as_str(), index)).collect();
@@ -1011,10 +1011,10 @@ async fn prepare_scoring(context: &LexicalContext<'_>, keys: &[(u64, u32)]) -> R
          continue;
       }
 
-      let is_child = collector.has_flag(term, FLAG_CHILD);
+      let is_chunk = collector.has_flag(term, FLAG_CHUNK);
       let units = f64::from(collector.get_unit_count(term));
-      let corpus_units = options.corpus.map_or(0, |corpus| if is_child { corpus.child_count() } else { corpus.document_count() }) as f64;
-      let own_units = f64::from(if is_child { child_count } else { document_count });
+      let corpus_units = options.corpus.map_or(0, |corpus| if is_chunk { corpus.chunk_count() } else { corpus.document_count() }) as f64;
+      let own_units = f64::from(if is_chunk { chunk_count } else { document_count });
       let is_external = options.kind == SegmentKind::Delta || options.is_corpus_total;
       let unit_count = if is_external { corpus_units } else { own_units };
       let external_units = external.get(index).copied().unwrap_or(0) as f64;
@@ -1277,18 +1277,18 @@ fn write_vector_fields(
          let document_ordinal = ordinal as u32;
 
          if field.unit == Unit::Document {
-            let owner = RowOwner { document_ordinal, child_index: NO_CHILD };
+            let owner = RowOwner { document_ordinal, chunk_index: NO_CHUNK };
             let description = || format!("document {} vector {}", document.id, field_name);
 
             add_row(document.vectors.get(field_name), document.vector_rows.get(field_name), owner, &description)?;
             continue;
          }
 
-         for (child_index, child) in document.children.iter().enumerate() {
-            let owner = RowOwner { document_ordinal, child_index: child_index as u32 };
-            let description = || format!("document {} child {} vector {}", document.id, child.key, field_name);
+         for (chunk_index, chunk) in document.chunks.iter().enumerate() {
+            let owner = RowOwner { document_ordinal, chunk_index: chunk_index as u32 };
+            let description = || format!("document {} chunk {} vector {}", document.id, chunk.key, field_name);
 
-            add_row(child.vectors.get(field_name), child.vector_rows.get(field_name), owner, &description)?;
+            add_row(chunk.vectors.get(field_name), chunk.vector_rows.get(field_name), owner, &description)?;
          }
       }
 
@@ -1355,9 +1355,9 @@ fn write_row_groups(documents: &[SegmentDocument], schema: &IndexSchema, files: 
          .iter()
          .enumerate()
          .map(|(index, document)| {
-            let children = document.children.iter().map(|child| ChildReference { key: &child.key, anchor: child.anchor.as_deref() });
+            let chunks = document.chunks.iter().map(|chunk| ChunkReference { key: &chunk.key, anchor: chunk.anchor.as_deref() });
 
-            build_document_row((start + index) as u32, &document.id, &schema.stored, &document.stored, children)
+            build_document_row((start + index) as u32, &document.id, &schema.stored, &document.stored, chunks)
          })
          .collect();
 
@@ -1436,24 +1436,24 @@ impl JsJson for SourceRowView<'_> {
       document.keywords.write_js_json(out);
       out.push_str(",\"values\":");
       document.values.write_js_json(out);
-      out.push_str(",\"children\":[");
+      out.push_str(",\"chunks\":[");
 
-      for (index, child) in document.children.iter().enumerate() {
+      for (index, chunk) in document.chunks.iter().enumerate() {
          if index > 0 {
             out.push(',');
          }
 
          out.push_str("{\"key\":");
-         write_js_string(&child.key, out);
+         write_js_string(&chunk.key, out);
 
-         if let Some(anchor) = &child.anchor {
+         if let Some(anchor) = &chunk.anchor {
             out.push_str(",\"anchor\":");
             write_js_string(anchor, out);
          }
 
          out.push_str(",\"text\":");
-         child.text.write_js_json(out);
-         write_js_spans(&child.spans, out);
+         chunk.text.write_js_json(out);
+         write_js_spans(&chunk.spans, out);
          out.push('}');
       }
 
@@ -1568,7 +1568,7 @@ fn write_audiences(documents: &[SegmentDocument], schema: &IndexSchema, files: &
       entry_base.push(entry_base[ordinal] + list_entries(document).len() as u32);
    }
 
-   reference.entries = Some(files.add("aud/entries.bin", encode_child_map(&entry_base)));
+   reference.entries = Some(files.add("aud/entries.bin", encode_chunk_map(&entry_base)));
 
    Ok(WrittenAudiences {
       reference,

@@ -1,6 +1,6 @@
 //! Lexical planning and scoring: the plan of (segment, field variant, token) terms, and
-//! the accumulation of posting contributions into document and child scores
-//! (docs/ranking.md#the-plan, docs/ranking.md#document-and-child-scores).
+//! the accumulation of posting contributions into document and chunk scores
+//! (docs/ranking.md#the-plan, docs/ranking.md#document-and-chunk-scores).
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -44,15 +44,15 @@ pub struct PlannedTerm {
    pub group: Option<u32>,
 }
 
-/// A document's lexical score, with its best child.
+/// A document's lexical score, with its best chunk.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LexicalScore {
    pub segment_index: usize,
    pub ordinal: u32,
    pub score: f64,
 
-   /// The lexical best child's index within the document, or `None`.
-   pub best_child_index: Option<u32>,
+   /// The lexical best chunk's index within the document, or `None`.
+   pub best_chunk_index: Option<u32>,
 }
 
 /// Borrowed postings to score: a whole cached list, or the blocks applied so far.
@@ -324,14 +324,14 @@ pub fn get_score_ceiling(terms: &[PlannedTerm], request: &NormalizedRequest, sch
 #[derive(Clone, Copy, Default)]
 pub(crate) struct UnitCounts {
    document: f64,
-   child: f64,
+   chunk: f64,
 }
 
 impl UnitCounts {
    pub(crate) fn get(&self, unit: Unit) -> f64 {
       match unit {
          Unit::Document => self.document,
-         Unit::Child => self.child,
+         Unit::Chunk => self.chunk,
       }
    }
 }
@@ -339,7 +339,7 @@ impl UnitCounts {
 pub(crate) fn count_units(segments: &[Arc<SegmentState>]) -> UnitCounts {
    segments.iter().fold(UnitCounts::default(), |counts, segment| UnitCounts {
       document: counts.document + segment.reader.entry.doc_count as f64,
-      child: counts.child + segment.reader.entry.child_count as f64,
+      chunk: counts.chunk + segment.reader.entry.chunk_count as f64,
    })
 }
 
@@ -633,54 +633,54 @@ static SLOTS: LazyLock<ScratchPool<Vec<u32>>> = LazyLock::new(|| ScratchPool::ne
 #[derive(Default)]
 struct SegmentSums {
    documents: Option<Accumulator>,
-   children: Option<Accumulator>,
+   chunks: Option<Accumulator>,
 }
 
 fn get_accumulator<'a>(sums: &'a mut SegmentSums, segment: &SegmentState, unit: Unit, expected: usize) -> &'a mut Accumulator {
    let entry = &segment.reader.entry;
 
    match unit {
-      Unit::Child => sums.children.get_or_insert_with(|| Accumulator::new(entry.child_count as usize, expected)),
+      Unit::Chunk => sums.chunks.get_or_insert_with(|| Accumulator::new(entry.chunk_count as usize, expected)),
       Unit::Document => sums.documents.get_or_insert_with(|| Accumulator::new(entry.doc_count as usize, expected)),
    }
 }
 
 #[derive(Clone, Copy)]
-struct ChildBest {
-   child: u32,
+struct ChunkBest {
+   chunk: u32,
    score: f64,
    matching: u32,
 }
 
-/// Fold matched children into their documents: each document's best child (ties to the
-/// lower child ordinal) and how many of its children matched, in the order documents are
+/// Fold matched chunks into their documents: each document's best chunk (ties to the
+/// lower chunk ordinal) and how many of its chunks matched, in the order documents are
 /// first reached.
-fn collapse_children(children: Option<&Accumulator>, segment: &SegmentState) -> Vec<(u32, ChildBest)> {
-   let Some(children) = children else {
+fn collapse_chunks(chunks: Option<&Accumulator>, segment: &SegmentState) -> Vec<(u32, ChunkBest)> {
+   let Some(chunks) = chunks else {
       return Vec::new();
    };
 
    let document_count = segment.reader.entry.doc_count as usize;
-   let mut slots = Slots::new(document_count, children.touched.len());
-   let mut best: Vec<(u32, ChildBest)> = Vec::new();
+   let mut slots = Slots::new(document_count, chunks.touched.len());
+   let mut best: Vec<(u32, ChunkBest)> = Vec::new();
    let mut documents: Vec<u32> = Vec::new();
 
-   for (child, score) in children.iter() {
-      let document = segment.get_document_of_child(child);
+   for (chunk, score) in chunks.iter() {
+      let document = segment.get_document_of_chunk(chunk);
 
       let Some(slot) = slots.get(document) else {
          slots.insert(document, best.len());
          documents.push(document);
-         best.push((document, ChildBest { child, score, matching: 1 }));
+         best.push((document, ChunkBest { chunk, score, matching: 1 }));
          continue;
       };
 
       let current = &mut best[slot].1;
-      let is_better = score > current.score || (score == current.score && child < current.child);
+      let is_better = score > current.score || (score == current.score && chunk < current.chunk);
 
       current.matching += 1;
       if is_better {
-         current.child = child;
+         current.chunk = chunk;
          current.score = score;
       }
    }
@@ -697,7 +697,7 @@ struct GroupBest<'a> {
 
 /// Sum every posting's contribution, (weight x impact) / impactScale, into its unit, in plan
 /// order, with each word's alternatives adding only the unit's best, after the other terms.
-/// Each segment gets its document and child sums.
+/// Each segment gets its document and chunk sums.
 fn sum_units<T: Borrow<PlannedTerm>>(terms: &[T], postings: &[PostingSlices<'_>], segments: &[Arc<SegmentState>]) -> Vec<SegmentSums> {
    let mut sums: Vec<SegmentSums> = segments.iter().map(|_| SegmentSums::default()).collect();
    let mut expected: HashMap<(usize, Unit), usize> = HashMap::new();
@@ -719,7 +719,7 @@ fn sum_units<T: Borrow<PlannedTerm>>(terms: &[T], postings: &[PostingSlices<'_>]
          let key = (term.segment_index, term.field.as_str(), term.variant.as_str(), group);
          let entry = groups.entry(key).or_insert_with(|| {
             let segment = &term.segment.reader.entry;
-            let size = if term.unit == Unit::Child { segment.child_count } else { segment.doc_count };
+            let size = if term.unit == Unit::Chunk { segment.chunk_count } else { segment.doc_count };
 
             GroupBest { term, best: Accumulator::new(size as usize, bound) }
          });
@@ -751,26 +751,26 @@ fn sum_units<T: Borrow<PlannedTerm>>(terms: &[T], postings: &[PostingSlices<'_>]
    sums
 }
 
-/// Score each child that the given postings hold, as `score_documents` scores it before
-/// children fold into their documents: the same sums, in the same order, so a child scores
+/// Score each chunk that the given postings hold, as `score_documents` scores it before
+/// chunks fold into their documents: the same sums, in the same order, so a chunk scores
 /// the same bits here as in retrieval (docs/query.md#passages). The terms are one
-/// segment's child-unit terms, in plan order. Returns the child ordinals and their scores.
-pub(crate) fn score_children(terms: &[&PlannedTerm], postings: &[PostingSlices<'_>], segments: &[Arc<SegmentState>]) -> Vec<(u32, f64)> {
+/// segment's chunk-unit terms, in plan order. Returns the chunk ordinals and their scores.
+pub(crate) fn score_chunks(terms: &[&PlannedTerm], postings: &[PostingSlices<'_>], segments: &[Arc<SegmentState>]) -> Vec<(u32, f64)> {
    let mut scores = Vec::new();
 
    for segment_sums in sum_units(terms, postings, segments) {
-      if let Some(children) = &segment_sums.children {
-         scores.extend(children.iter());
+      if let Some(chunks) = &segment_sums.chunks {
+         scores.extend(chunks.iter());
       }
-      segment_sums.documents.into_iter().chain(segment_sums.children).for_each(Accumulator::release);
+      segment_sums.documents.into_iter().chain(segment_sums.chunks).for_each(Accumulator::release);
    }
 
    scores
 }
 
 /// Score documents from postings: every contribution, (weight x impact) / impactScale, is
-/// added to its unit in plan order, then children collapse into their documents with the
-/// breadth bonus (docs/ranking.md#document-and-child-scores). Alternatives of one word add
+/// added to its unit in plan order, then chunks collapse into their documents with the
+/// breadth bonus (docs/ranking.md#document-and-chunk-scores). Alternatives of one word add
 /// only the unit's best, after the other terms.
 ///
 /// Returns every matched document's score, unfiltered by eligibility.
@@ -781,55 +781,55 @@ pub fn score_documents(
    schema: &IndexSchema,
 ) -> Vec<LexicalScore> {
    let cap = schema.collapse.breadth_bonus.cap;
-   let per_extra_child = schema.collapse.breadth_bonus.per_extra_child;
+   let per_extra_chunk = schema.collapse.breadth_bonus.per_extra_chunk;
 
    let sums = sum_units(terms, postings, segments);
    let mut scores: Vec<LexicalScore> = Vec::new();
 
    for (segment_index, segment_sums) in sums.iter().enumerate() {
       let segment = &segments[segment_index];
-      let best = collapse_children(segment_sums.children.as_ref(), segment);
+      let best = collapse_chunks(segment_sums.chunks.as_ref(), segment);
       let documents = segment_sums.documents.as_ref();
 
-      let push_collapsed = |scores: &mut Vec<LexicalScore>, ordinal: u32, child_best: &ChildBest| {
+      let push_collapsed = |scores: &mut Vec<LexicalScore>, ordinal: u32, chunk_best: &ChunkBest| {
          let document_score = documents.map(|documents| documents.get(ordinal)).unwrap_or(0.0);
-         let multiplier = 1.0 + js_min(cap, per_extra_child * (child_best.matching as f64 - 1.0));
+         let multiplier = 1.0 + js_min(cap, per_extra_chunk * (chunk_best.matching as f64 - 1.0));
 
          scores.push(LexicalScore {
             segment_index,
             ordinal,
-            score: document_score + (child_best.score * multiplier),
-            best_child_index: Some(child_best.child - segment.get_child_range(ordinal).start),
+            score: document_score + (chunk_best.score * multiplier),
+            best_chunk_index: Some(chunk_best.chunk - segment.get_chunk_range(ordinal).start),
          });
       };
 
       // Documents in first-met order: document-unit matches first, then documents only
-      // their children matched.
+      // their chunks matched.
       let Some(documents) = documents else {
-         for (ordinal, child_best) in &best {
-            push_collapsed(&mut scores, *ordinal, child_best);
+         for (ordinal, chunk_best) in &best {
+            push_collapsed(&mut scores, *ordinal, chunk_best);
          }
          continue;
       };
 
-      let collapsed: HashMap<u32, ChildBest> = best.iter().copied().collect();
+      let collapsed: HashMap<u32, ChunkBest> = best.iter().copied().collect();
 
       for (ordinal, score) in documents.iter() {
          match collapsed.get(&ordinal) {
-            Some(child_best) => push_collapsed(&mut scores, ordinal, child_best),
-            None => scores.push(LexicalScore { segment_index, ordinal, score, best_child_index: None }),
+            Some(chunk_best) => push_collapsed(&mut scores, ordinal, chunk_best),
+            None => scores.push(LexicalScore { segment_index, ordinal, score, best_chunk_index: None }),
          }
       }
 
-      for (ordinal, child_best) in &best {
+      for (ordinal, chunk_best) in &best {
          if !documents.is_touched(*ordinal) {
-            push_collapsed(&mut scores, *ordinal, child_best);
+            push_collapsed(&mut scores, *ordinal, chunk_best);
          }
       }
    }
 
    for segment_sums in sums {
-      segment_sums.documents.into_iter().chain(segment_sums.children).for_each(Accumulator::release);
+      segment_sums.documents.into_iter().chain(segment_sums.chunks).for_each(Accumulator::release);
    }
 
    scores

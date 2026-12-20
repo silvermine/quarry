@@ -64,9 +64,9 @@ similarity are not comparable numbers. First place on either list is worth a fix
 second place is worth a little less, and so on. This is reciprocal rank fusion (RRF). RRF
 needs no calibration between the two scores and no tuning for each index.
 
-**Documents, not chunks.** Quarry indexes a long document as children (passages), and
-keyword matches and vector matches are frequently on children. The **collector** folds
-children into their parent documents while it collects. It keeps the best child for deep
+**Documents, not chunks.** Quarry indexes a long document as chunks (passages), and
+keyword matches and vector matches are frequently on chunks. The **collector** folds
+chunks into their parent documents while it collects. It keeps the best chunk for deep
 links. As a result, a request for 10 results always gets 10 distinct documents. The
 collector also drops every document that the caller is not permitted to see, before the
 document can take a place in the results. To do this, it uses the exact permission
@@ -84,7 +84,7 @@ predicate.
 | Term | Meaning |
 | --- | --- |
 | Depth | The request's `depth`: by default max(100, `from` + `k`), within the bounds of [Request](query.md#request). Each retrieval list keeps its best `depth` documents, except a vector list that `vectorDepth` lowers ([Query](query.md#depth)) |
-| Unit | What a field indexes: a document (document-unit field) or a child (child-unit field), per the schema's `unit` |
+| Unit | What a field indexes: a document (document-unit field) or a chunk (chunk-unit field), per the schema's `unit` |
 | Term | One posting list being read: one (segment, field variant, token). The same token in two segments is two terms, because each segment has its own dictionary, postings, and `impactScale` |
 | Weight | For field variant `f.v`: `boosts[f.v]` if the request gives one, otherwise the schema's weight for that variant |
 | Contribution | A posting's score: (weight × impact) / impactScale in `f64`, where impactScale is that of the posting's segment |
@@ -111,11 +111,11 @@ All scoring arithmetic is IEEE 754 binary64 (`f64`) with the default rounding (r
 nearest, ties to even). To calculate a contribution, the engine calculates the product
 weight × impact, and then divides it by impactScale. The engine also calculates every
 other value in this document in `f64`, in the order in which its formula is written. These
-values are bounds, child and document scores, the breadth-bonus multiplier, similarities,
+values are bounds, chunk and document scores, the breadth-bonus multiplier, similarities,
 fused scores, phrase bonuses, and recency factors.
 
 Floating-point addition is not associative, so the order of a sum is important. The score
-of a document or a child is the sum of its contributions in **plan order**, which is the
+of a document or a chunk is the sum of its contributions in **plan order**, which is the
 order of terms in [the plan](#the-plan). It is never the order in which reads complete.
 Two facts follow:
 
@@ -139,8 +139,8 @@ term goes through at most these roundings:
 | Operation | Roundings |
 | --- | --- |
 | A contribution, or a term's or block's bound: the product weight × impact, then the division by impactScale | 2 |
-| A child-unit bound's factor: the sum 1 + cap, then the product with it | 2 more |
-| The breadth multiplier on a child's score: perExtraChild × (n(*d*) − 1), the sum with 1, then the product with it | 3 more |
+| A chunk-unit bound's factor: the sum 1 + cap, then the product with it | 2 more |
+| The breadth multiplier on a chunk's score: perExtraChunk × (n(*d*) − 1), the sum with 1, then the product with it | 3 more |
 | The additions of one score or one bound, at most *n* − 1 in all | *n* − 1 more |
 | A candidate's partial score taken times 1 + cap in its bound: the sum, then the product | 2 more |
 
@@ -153,38 +153,38 @@ inside the margin of 2⁻⁴⁰. For this reason, a segment with more than 4,000
 plan is scored exhaustively. The other segments of the query still skip
 ([Rounds 1 and 2](#rounds-1-and-2)).
 
-## Document and child scores
+## Document and chunk scores
 
-The postings of a text field carry document ordinals for a document-unit field, and child
-ordinals for a child-unit field. The engine finds the document of a child from the
-segment's child map, by binary search over `firstChild`
+The postings of a text field have document ordinals for a document-unit field, and chunk
+ordinals for a chunk-unit field. The engine finds the document of a chunk from the
+segment's chunk map, by binary search over `firstChunk`
 ([Conventions](formats/README.md)).
 
 ```text
-child score     c(x) = Σ contributions of child-unit fields' postings for child x
+chunk score     c(x) = Σ contributions of chunk-unit fields' postings for chunk x
 document score  s(d) = Σ contributions of document-unit fields' postings for d
-                       + max over d's children x of c(x) × (1 + min(cap, perExtraChild × (n(d) − 1)))
-                       where n(d) = the number of distinct children of d with c(x) > 0
+                       + max over d's chunks x of c(x) × (1 + min(cap, perExtraChunk × (n(d) − 1)))
+                       where n(d) = the number of distinct chunks of d with c(x) > 0
 ```
 
-Each Σ is taken in plan order ([Arithmetic](#arithmetic)). `cap` and `perExtraChild` are
+Each Σ is taken in plan order ([Arithmetic](#arithmetic)). `cap` and `perExtraChunk` are
 the schema's `collapse.breadthBonus` ([Schema](schema.md)). Both are 0 by default. When
-both are 0, the child-level score of a document is the score of its best child. The best
-child represents the parent, which is the robust choice for passage retrieval.
+both are 0, the chunk-level score of a document is the score of its best chunk. The best
+chunk represents the parent, which is the robust choice for passage retrieval.
 
-A positive bonus rewards a document that matches in several children, but only up to
+A positive bonus rewards a document that matches in several chunks, but only up to
 `cap`. The bonus is never an unbounded sum, because such a sum lets long documents win by
-volume. A document with no matching child has only its document-unit score.
+volume. A document with no matching chunk has only its document-unit score.
 
-The bonus decreases pruning. When `cap` is greater than 0, the bound of a child-unit term
+The bonus decreases pruning. When `cap` is greater than 0, the bound of a chunk-unit term
 is multiplied by 1 + `cap`, so fewer blocks and terms are safely below θ. If a document
-survives with unread child blocks, the engine reads those blocks before the final order
+survives with unread chunk blocks, the engine reads those blocks before the final order
 (see [why the result is exact](#why-the-result-is-exact)).
 
-The **lexical best child** of a document is the child *x* with the largest c(*x*), when
-any of its children has c(*x*) > 0. A tie goes to the lower child ordinal. A document that
-has no matched child has no lexical best child.
-[Passages](query.md#passages) give c(*x*) of the best children of each returned hit.
+The **lexical best chunk** of a document is the chunk *x* with the largest c(*x*), when
+any of its chunks has c(*x*) > 0. A tie goes to the lower chunk ordinal. A document that
+has no matched chunk has no lexical best chunk.
+[Passages](query.md#passages) give c(*x*) of the best chunks of each returned hit.
 
 ## Lexical retrieval
 
@@ -310,14 +310,14 @@ of the source variant. Producers never send them ([Producers](producers.md#valid
 ```text
 common words   for each segment and pair variant: the source variant's tokens found in more
                   than commonShare of the segment's units (documents for a document-unit
-                  field, children for a child-unit field); the maxCommonWords most frequent
+                  field, chunks for a chunk-unit field); the maxCommonWords most frequent
                   of them, ties to the token that sorts first; recorded in the segment
                   entry's pairWords
 pair(a, b)     the token that sorts first by UTF-16 code units, then U+0000, then the other;
                   so pair(a, b) = pair(b, a)
 neighbors      two source positions that hold tokens, with only empty positions between them,
                   and at most maxEmptyBetween of those
-indexed        in each value or child, for each two neighbors, for each combination (tᵢ, tⱼ)
+indexed        in each value or chunk, for each two neighbors, for each combination (tᵢ, tⱼ)
                   of their alternatives with tᵢ ≠ tⱼ and at least one of them common:
                   pair(tᵢ, tⱼ), once per two neighbors, and all at one position; an empty
                   position has no alternatives, so it pairs with nothing
@@ -399,7 +399,7 @@ left out       in pairs mode, a planned term of the source variant whose token i
 ### Rounds 1 and 2
 
 ```text
-bounds      ub(t) = (weight × maxImpact) / impactScale, times 1 + cap for a child-unit term
+bounds      ub(t) = (weight × maxImpact) / impactScale, times 1 + cap for a chunk-unit term
                when the breadth-bonus cap is greater than 0; a block's bound scales the same way
             P_g[i] as in the plan, over segment g's terms only
 exhaustive  for each segment with more than 4,000 terms in the plan:
@@ -409,7 +409,7 @@ exhaustive  for each segment with more than 4,000 terms in the plan:
 round 1     read in full every posting list of at most 32 KiB; read only the head of longer lists
             read each segment's visibility data (the permission groups the claims name, found
                through the permission index; filter columns, tombstones; the index and the
-               child map come from the segment metadata read in C3) if it is not cached
+               chunk map come from the segment metadata read in C3) if it is not cached
             accumulate the full lists into document scores
             θ = the depth-th best score among documents that pass tombstones, filters, and
                permissions, after collapse; 0 if fewer qualify
@@ -424,15 +424,15 @@ round 2     for each segment g not scored exhaustively:
                   is safely below θ
             accumulate; recompute θ
 round 2B    only with a breadth-bonus cap greater than 0: for every candidate whose bound is
-               not safely below θ, fetch the child-unit blocks covering its children that
+               not safely below θ, fetch the chunk-unit blocks covering its chunks that
                were not fetched; accumulate; recompute θ
 final       drop any candidate whose bound is safely below θ, where its bound is its score +
                Σ ub of its segment's terms not yet applied to it, with its score taken
-               times 1 + cap when a child-unit term is among them
+               times 1 + cap when a chunk-unit term is among them
 ```
 
 A block "holds a posting of" a candidate when the candidate's ordinal is in the ordinal
-range of the block. For a child-unit field, the ordinal of one of the candidate's children
+range of the block. For a chunk-unit field, the ordinal of one of the candidate's chunks
 must be in that range. The range starts after the last ordinal of the previous block, and
 ends at the last ordinal of this block, inclusive. The skip table gives those ranges, so
 the engine does not fetch the blocks to get them. The engine coalesces the blocks that a
@@ -494,19 +494,19 @@ These rules keep lexical retrieval exactly equal to scoring every posting:
      has a posting in a pruned block is below θ whether or not that posting is counted.
      Thus the final rule of round 2 drops the candidate, and no surviving candidate has an
      under-counted score. A candidate that is in the ordinal range of the block but has no
-     posting there is not affected. For a child-unit field, the pruned children are left
+     posting there is not affected. For a chunk-unit field, the pruned chunks are left
      out of the maximum of their documents, and a document can still qualify through
-     another child. If its best child was pruned, its true score is below θ. If its best
-     child was not pruned, its maximum and its best child do not change.
+     another chunk. If its best chunk was pruned, its true score is below θ. If its best
+     chunk was not pruned, its maximum and its best chunk do not change.
    * **The breadth bonus scales the bounds and completes the counts.** With a positive
-     cap, n(*d*) counts every matching child. Thus a child whose own score is below θ can
+     cap, n(*d*) counts every matching chunk. Thus a chunk whose own score is below θ can
      still raise the multiplier of its document. Three rules keep the result exact. First,
-     every child-unit bound is multiplied by 1 + cap, the most that the multiplier can
+     every chunk-unit bound is multiplied by 1 + cap, the most that the multiplier can
      add. Thus a pruned block still holds only units that cannot reach θ by themselves.
-     Second, a candidate with unread child blocks can gain postings and multiplier, so its
+     Second, a candidate with unread chunk blocks can gain postings and multiplier, so its
      bound also takes its partial score times 1 + cap. Third, a pruned block can hold a
-     weak child of a document that survives through a stronger child. For this reason,
-     round 2B reads every unread child block of every candidate that can still reach θ.
+     weak chunk of a document that survives through a stronger chunk. For this reason,
+     round 2B reads every unread chunk block of every candidate that can still reach θ.
      Each returned document then has the exhaustive n(*d*), and thus the exhaustive score.
 
 ### Prefilters
@@ -538,7 +538,7 @@ decide eligibility.
 
 The rows of the vector field are stored in partition order. Each row has a 1-bit sign
 signature, an int8 rescore copy of its leading dimensions, and a row map entry that gives
-its document and child ([Vector formats](formats/vectors.md)). The engine does these
+its document and chunk ([Vector formats](formats/vectors.md)). The engine does these
 steps:
 
    1. It compares the query with the centroid of each partition.
@@ -567,7 +567,7 @@ scan probed rows, skipping every row whose document (by row map) is not eligible
    keep the oversample rows nearest by Hamming distance, ties to the lower row, and at
    most vectorRowsPerDocument rows of any one document
 rescore those rows: dot(int8 row, int8 query) / 127²
-fold each row into the document collector by row map (max per document; best child kept),
+fold each row into the document collector by row map (max per document; best chunk kept),
    then, with vectorBreadthDecay > 0, add the breadth bonus
 reads: read the probed rows' row map entries with their signatures, in the same round, never
        the whole row map; merge probed binary ranges at most 64 KiB apart, probed row map
@@ -619,10 +619,10 @@ reads: read the probed rows' row map entries with their signatures, in the same 
      ([bounded memory](builder.md#bounded-memory)).
    * **The vector score** of a document is the maximum int8 similarity over its rescored
      rows, unless the breadth bonus below adds to it. The row with that maximum gives the
-     vector best child of the document. A document has no vector best child when the child
+     vector best chunk of the document. A document has no vector best chunk when the chunk
      index in the row map is `0xFFFFFFFF`, which is a vector that belongs to the document
      itself. When several rows of a document share the maximum, the lower row gives the
-     best child.
+     best chunk.
    * **The breadth bonus** lets a document with several close rows outrank a document with
      one closer row. With `vectorBreadthDecay` (*r*) above 0, a document scores s₁ + *r* ×
      (s₂ − *f*) + *r*² × (s₃ − *f*) + …, over its rescored rows from most similar to least
@@ -632,9 +632,9 @@ reads: read the probed rows' row map entries with their signatures, in the same 
      the floor, decayed, and the floor test still depends on the best row alone. In the
      below-floor fallback, the other rows still count only above the floor. The rows are
      the rows that the selection kept, so `vectorRowsPerDocument` bounds the bonus, and a
-     long document cannot gain without limit. The best row still gives the best child. The
+     long document cannot gain without limit. The best row still gives the best chunk. The
      default, 0, scores a document by its best row alone. Word fields have their own form,
-     `collapse.breadthBonus` ([Schema](schema.md)), which counts matching children,
+     `collapse.breadthBonus` ([Schema](schema.md)), which counts matching chunks,
      because a word match has no similarity to weigh.
    * **Ties are broken deterministically.** Hamming ties go to the lower row number in the
      segment, whatever the source of the scanned bytes. Partition ties go to the lower
@@ -650,12 +650,12 @@ They never depend on read timing, caching, or coalescing.
 
 Every candidate goes through the collector. The collector keeps a list of the best
 documents found so far, keyed by document. For each document, it keeps the aggregate
-score, the best-evidence child, and the eligibility result.
+score, the best-evidence chunk, and the eligibility result.
 
    * **Each list has its own collector.** The lexical list and the vector list are
      collected separately and fused afterward. Eligibility is checked one time per
      document, and both lists share the result.
-   * **Collapse occurs during collection.** Child matches fold into their documents as
+   * **Collapse occurs during collection.** Chunk matches fold into their documents as
      they are collected. The collector never truncates a chunk-ranked list afterward. This
      rule guarantees `depth` distinct documents.
    * **Eligibility comes before insertion.** A document enters a list only if it is
@@ -750,7 +750,7 @@ fused(d)        = Σ over lists holding d of weight × credit(d)
      impact. Variants of one field add, because a field that holds a word holds it in each
      of its variants. Fields do not add. Thus a document that holds every word in the best
      field earns almost the full weight. A match in a second field, or a
-     [breadth bonus](#document-and-child-scores), moves the document toward the limit of
+     [breadth bonus](#document-and-chunk-scores), moves the document toward the limit of
       1. The same match in a field of a quarter of the weight earns about a quarter.
    * **Pair terms.** The ceiling counts only the [pair terms](#pair-terms) of consecutive
      words, because one document can hold all of those at one time. The other pair terms
@@ -770,24 +770,24 @@ fused(d)        = Σ over lists holding d of weight × credit(d)
      value below 1 does the opposite. The value depends on the corpus, so the default is
      1.
 
-**Best child.** Each list can give a document a child: its lexical best child
-([Document and child scores](#document-and-child-scores)) or its vector best child
-([Vector retrieval](#the-algorithm)). A list gives no child when no child of the document
-has c(*x*) > 0, or when the vector row belongs to the document itself. The best child of a
-document is the child from the list that ranks the document best, among the lists that
-give it a child:
+**Best chunk.** Each list can give a document a chunk: its lexical best chunk
+([Document and chunk scores](#document-and-chunk-scores)) or its vector best chunk
+([Vector retrieval](#the-algorithm)). A list gives no chunk when no chunk of the document
+has c(*x*) > 0, or when the vector row belongs to the document itself. The best chunk of a
+document is the chunk from the list that ranks the document best, among the lists that
+give it a chunk:
 
-   * Its lexical best child, if only the lexical list gives a child, or if its lexical
+   * Its lexical best chunk, if only the lexical list gives a chunk, or if its lexical
      rank is better than or equal to its vector rank
-   * Its vector best child, if only the vector list gives a child, or if its vector rank
+   * Its vector best chunk, if only the vector list gives a chunk, or if its vector rank
      is better
 
-A list that gives no child never removes the child of another list. Thus a document that a
-document-unit vector field ranks first keeps the child that its words matched. A document
-has no best child only when no list gives one.
+A list that gives no chunk never removes the chunk of another list. Thus a document that a
+document-unit vector field ranks first keeps the chunk that its words matched. A document
+has no best chunk only when no list gives one.
 
-An [extra word list](#extra-word-lists) gives its own lexical best child, from its own
-fields. On equal ranks, the earlier list gives the child: the lexical list, the exact
+An [extra word list](#extra-word-lists) gives its own lexical best chunk, from its own
+fields. On equal ranks, the earlier list gives the chunk: the lexical list, the exact
 list, the vector list, and then the extra word lists in request order.
 
 ## Similarity scoring
@@ -818,8 +818,8 @@ another field of the request's `vectors` instead:
 
 ```text
 no row          the document has no row in the entry's field: for a document-unit field, it
-                   sent no vector for the field; for a child-unit field, none of its
-                   children sent one (it has no children, or none with the field)
+                   sent no vector for the field; for a chunk-unit field, none of its
+                   chunks sent one (it has no chunks, or none with the field)
 fallback        for each document d with no row, in the fallback field's list, at or above
                    the entry's floor: fused(d) += weight × (s − floor) / (1 − floor)
                    with the entry's own weight and floor, and s its similarity in the
@@ -935,7 +935,7 @@ eligible        eligible(d) for the request, and d passes each of the entry's fi
 words           for an all-words entry: one word for each position that holds a token in any
                    of the entry's variants; its forms are the tokens of that position in
                    each variant, with their alternatives
-holds           d holds a word when any field of the entry, in d or in any child of d, holds
+holds           d holds a word when any field of the entry, in d or in any chunk of d, holds
                    any form of the word in the variant of that form
 holders         for an all-words entry: the documents that hold every word
                 for an exact entry: the documents d for which, in some field f of the entry
@@ -1073,9 +1073,9 @@ variant is exact.
 A document is an **exact match** when every word of every exact variant for which the
 request sends tokens is present in that variant of at least one searched field. An empty
 position is no word, so it needs no match. The word can be in the document itself or in
-any of its children. A word with alternatives is present when any of them is present. Each
+any of its chunks. A word with alternatives is present when any of them is present. Each
 word is tested independently: one word can be in one field and another word in a
-different field, or in a different child, and the document still matches. The test uses
+different field, or in a different chunk, and the document still matches. The test uses
 only the tokens that the request sent, so the derived tokens of a pair variant never count
 toward it. Exact matching is a test of presence, so it never changes a score.
 
@@ -1162,11 +1162,11 @@ phrase          for each d in the top `window` by fused score (only these can ga
      one pair. Ties in fused score at the edge of the window break by the rules of the
      final order below, so the window is well defined.
    * Positions are 0-based [token position](producers.md#token-positions) indexes in one
-     field value, or in one child for a child-unit field. A word with alternatives
+     field value, or in one chunk for a chunk-unit field. A word with alternatives
      occupies every position that holds any of them, in the query and in the document, so
      alternatives add no distance. By default, an
      [empty position](producers.md#empty-positions) is a position, so it adds one position
-     of distance. Two tokens co-occur only in one value or one child, never across a child
+     of distance. Two tokens co-occur only in one value or one chunk, never across a chunk
      boundary.
    * **Empty positions between words.** With `phrase.maxEmptyBetween` = k above 0, both
      modes count a distance in steps of up to k + 1 positions, in every searched field. In
@@ -1178,12 +1178,12 @@ phrase          for each d in the top `window` by fused score (only these can ga
      with an empty position at each separator. With k = 1, such a text gets the
      distances of a text with none. A text that has empty positions only at some
      boundaries, such as at punctuation, gets its other distances divided by k + 1.
-   * **Only the best child counts.** For a child-unit field, both modes look only in the
-     best child of the document ([Fusion](#fusion)), which is the child where the query's
-     words matched best. For a document with no best child, both modes check every child.
-     A result shows the best child, so the bonus should reward words that are together in
-     that child. Also, judged relevance data ranks better with this rule than with the
-     best pair in any child.
+   * **Only the best chunk counts.** For a chunk-unit field, both modes look only in the
+     best chunk of the document ([Fusion](#fusion)), which is the chunk where the query's
+     words matched best. For a document with no best chunk, both modes check every chunk.
+     A result shows the best chunk, so the bonus should reward words that are together in
+     that chunk. Also, judged relevance data ranks better with this rule than with the
+     best pair in any chunk.
    * **Field weights.** By default, a phrase earns the same bonus in every field. With
      `phrase.fieldWeighted`, both modes multiply the credit of a pair by the share of the
      field where the pair matched. That share is the weight of the field variant
@@ -1207,7 +1207,7 @@ adjacent        pairs = for each positions-enabled variant v with two or more qu
                    totalPairs = their count
                 a pair of variant v matches in a searched field f of d (one of the
                    request's fields) with v positions-enabled if some position p of tᵢ has
-                   a position q of tⱼ with p < q ≤ p + k + 1 in the same value or child
+                   a position q of tⱼ with p < q ≤ p + k + 1 in the same value or chunk
                 credit = the largest share(f) among the fields where the pair matches, or
                    0 when it matches in none
                 bonus(d) = (phraseWeight × Σ credit over the pairs) / totalPairs
@@ -1223,7 +1223,7 @@ pairs           for each positions-enabled variant v with two or more distinct q
 neighbor        a pair is a query neighbor when uⱼ follows uᵢ somewhere in tokens[v], with at
                    most k = phrase.maxEmptyBetween empty positions, and nothing else, between
                    them
-cost            in one value or child, with positions P of uᵢ and Q of uⱼ, and steps
+cost            in one value or chunk, with positions P of uᵢ and Q of uⱼ, and steps
                    s(x) = ⌈x / (k + 1)⌉:
                    the least, over p in P and q in Q, of s(q − p) − 1 when q > p, s(p − q) when
                    q < p, or 1 when q = p (an in-order neighbor costs 0, a swapped neighbor or a
@@ -1233,8 +1233,8 @@ per field       for each searched field f with v positions-enabled whose segment
                    holds both words:
                    w(f) = idf(uᵢ) + idf(uⱼ), with df from the segment's dictionary entries, the
                       most common held alternative's for a word with several, and
-                      N the segment's units (documents or children), at least df
-                   cost(f) = the least cost over d's values or children in f; ∞ if none holds both
+                      N the segment's units (documents or chunks), at least df
+                   cost(f) = the least cost over d's values or chunks in f; ∞ if none holds both
                    prox(f) = share(f) × (1 / (1 + cost(f))) when cost(f) < phrase.maxGap,
                              otherwise 0
 per pair        w = the largest w(f), or 0 when no field qualifies
@@ -1272,10 +1272,10 @@ position groups of those blocks in round 3. The blocks are:
 
    * For a document-unit field, the one block whose ordinal range contains the ordinal of
      the document.
-   * For a child-unit field, the block that holds the ordinal of the best child.
-   * For a child-unit field and a document with no best child, every block whose ordinal
-     range intersects the child range of the document, firstChild[*d*] to
-     firstChild[*d* + 1] − 1. The children of the document can span several blocks.
+   * For a chunk-unit field, the block that holds the ordinal of the best chunk.
+   * For a chunk-unit field and a document with no best chunk, every block whose ordinal
+     range intersects the chunk range of the document, firstChunk[*d*] to
+     firstChunk[*d* + 1] − 1. The chunks of the document can span several blocks.
 
 A group lists positions for every posting in the block, in posting order. Thus the engine
 needs the postings of that block to find the entries of the candidate. If round 1 or 2 did
@@ -1412,7 +1412,7 @@ Specifically:
      skipping (non-essential terms), block pruning, and any extra θ-raising round must
      return exactly the lexical list that scoring every posting of every searched term
      returns: the same documents, in the same order, with the same scores and the same
-     best children.
+     best chunks.
    * **Prefilters must never change results.** The permission index, and indexed keyword
      filters when they are built, must return exactly what an evaluation of the permission
      predicate and every filter on every document returns.
@@ -1443,8 +1443,8 @@ prefilters, and no caches. It is small enough to be obviously correct. It uses t
       * The document count
       * A skewed (Zipf-like) vocabulary, so that some terms are very common and many are
         rare
-      * Document-unit and child-unit fields
-      * Documents with many children
+      * Document-unit and chunk-unit fields
+      * Documents with many chunks
       * Several field variants with different weights
       * Pair variants
       * Multiple segments (a base plus deltas)
@@ -1460,13 +1460,13 @@ prefilters, and no caches. It is small enough to be obviously correct. It uses t
         not
       * Documents whose score equals θ, and bounds within a few units in the last place of
         θ
-      * Breadth-bonus caps of 0 and greater than 0, with long child-unit lists so that a
+      * Breadth-bonus caps of 0 and greater than 0, with long chunk-unit lists so that a
         positive cap still prunes
       * Segments just under and over the 4,000-term limit, in queries where one segment is
         scored exhaustively while others skip
       * Boosts that reorder field weights
       * Requests with and without `fields`
-      * Children whose postings span several blocks
+      * Chunks whose postings span several blocks
       * Claims or filters that make most of the corpus ineligible, including most vector
         rows near the query
    3. **Generate random requests**: token counts from 1 to many, repeated tokens, filters,
@@ -1475,7 +1475,7 @@ prefilters, and no caches. It is small enough to be obviously correct. It uses t
       modes, and requests with and without a vector.
    4. **Compare.** For every request, the engine's lexical list must equal the reference's
       list exactly: document IDs, order, scores bit for bit (given the fixed summation
-      order above), and best children. The fused, phrase-adjusted, recency-adjusted,
+      order above), and best chunks. The fused, phrase-adjusted, recency-adjusted,
       pinned, and paged response must equal the reference's response when the reference
       uses the engine's vector list. Separately, the engine's vector list must equal the
       list of a reference that skips ineligible rows, and then runs the vector algorithm

@@ -15,7 +15,7 @@ use crate::errors::{QuarryError, Result};
 use crate::formats::fast_values::FastValueKind;
 use crate::formats::lexical::term_key::{is_valid_field_name, is_valid_variant_name};
 use crate::formats::permissions::{Claim, DefaultVisibility, MAX_ATTRIBUTES};
-use crate::schema::canonical_json::get_canonical_hash_of;
+use crate::schema::canonical_json::get_canonical_hash;
 
 /// The most documents a retrieval list keeps, and the largest phrase rescore window. A
 /// deep word list feeds a large rescore window; the window's cost grows with the
@@ -30,6 +30,10 @@ pub const MAX_RESULTS: usize = 1000;
 /// it.
 pub const MAX_EMPTY_BETWEEN: u32 = 8;
 
+/// The keys that a document store row holds beside its stored values: the ordinal, the ID,
+/// and the chunk list, under its name since 0.9 and before (docs/formats/document-store.md).
+pub const RESERVED_ROW_KEYS: [&str; 4] = ["ord", "id", "chunks", "children"];
+
 /// The longest run of empty positions a schema can name as the end of a value.
 pub const MAX_VALUE_GAP: u32 = 1_000;
 
@@ -38,7 +42,8 @@ pub const MAX_VALUE_GAP: u32 = 1_000;
 pub enum Unit {
    #[default]
    Document,
-   Child,
+   #[serde(alias = "child")]
+   Chunk,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,7 +150,7 @@ impl Default for Partitioning {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct VectorFieldInput {
-   #[serde(default = "default_child")]
+   #[serde(default = "default_chunk")]
    unit: Unit,
    dims: u32,
    #[serde(default)]
@@ -658,8 +663,8 @@ impl Default for Bm25 {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BreadthBonus {
-   #[serde(default)]
-   pub per_extra_child: f64,
+   #[serde(default, alias = "perExtraChild")]
+   pub per_extra_chunk: f64,
    #[serde(default)]
    pub cap: f64,
 }
@@ -995,6 +1000,12 @@ fn check_structure(schema: &IndexSchema, problems: &mut Vec<String>) {
 
    for (i, name) in schema.stored.iter().enumerate() {
       check_range(problems, &format!("stored.{i}"), !name.is_empty(), "must not be empty");
+      check_range(
+         problems,
+         &format!("stored.{i}"),
+         !RESERVED_ROW_KEYS.contains(&name.as_str()),
+         &format!("must not be {name}, which a document store row holds itself"),
+      );
    }
 
    let bm25 = &schema.bm25;
@@ -1003,7 +1014,7 @@ fn check_structure(schema: &IndexSchema, problems: &mut Vec<String>) {
    check_bm25(problems, "bm25", bm25);
    check_range(problems, "collapse.key", schema.collapse.key == "document", "must be document");
    check_range(problems, "collapse.aggregate", schema.collapse.aggregate == "max", "must be max");
-   check_range(problems, "collapse.breadthBonus.perExtraChild", bonus.per_extra_child >= 0.0, "must be at least 0");
+   check_range(problems, "collapse.breadthBonus.perExtraChunk", bonus.per_extra_chunk >= 0.0, "must be at least 0");
    check_range(problems, "collapse.breadthBonus.cap", bonus.cap >= 0.0, "must be at least 0");
 
    if let Some(recency) = &schema.adjustments.recency {
@@ -1205,8 +1216,8 @@ fn check_ranking_defaults(schema: &IndexSchema, problems: &mut Vec<String>) {
    }
 
    for (name, field) in &schema.fields {
-      if field.as_text().is_some_and(|text| text.unit == Unit::Child && text.variants.values().any(|variant| variant.word_counts)) {
-         problems.push(format!("child-unit field {name} cannot keep wordCounts"));
+      if field.as_text().is_some_and(|text| text.unit == Unit::Chunk && text.variants.values().any(|variant| variant.word_counts)) {
+         problems.push(format!("chunk-unit field {name} cannot keep wordCounts"));
       }
 
       for (variant, config) in field.as_text().iter().flat_map(|text| text.variants.iter()) {
@@ -1378,7 +1389,27 @@ pub fn parse_index_schema<V: Borrow<Value>>(input: V) -> Result<IndexSchema> {
 /// A schema's hash: SHA-256 of its RFC 8785 canonical JSON, after defaults are filled in,
 /// so two spellings of the same schema hash alike. Written `sha256:` plus lowercase hex.
 pub fn get_schema_hash(schema: &IndexSchema) -> String {
-   get_canonical_hash_of(schema).expect("a parsed schema always serializes")
+   let mut json = serde_json::to_value(schema).expect("a parsed schema always serializes");
+
+   write_hashed_words(&mut json);
+   get_canonical_hash(&json).expect("a parsed schema always serializes")
+}
+
+/// Hashes keep the words of the versions before "chunk" replaced "child", so that the
+/// hash of every existing index stays the same and no producer or build sees a schema
+/// change after an upgrade.
+fn write_hashed_words(json: &mut Value) {
+   let units = json["fields"].as_object_mut().into_iter().flat_map(|fields| fields.values_mut()).filter_map(|field| field.get_mut("unit"));
+
+   for unit in units.filter(|unit| unit.as_str() == Some("chunk")) {
+      *unit = Value::from("child");
+   }
+
+   if let Some(bonus) = json.pointer_mut("/collapse/breadthBonus").and_then(Value::as_object_mut) {
+      if let Some(share) = bonus.remove("perExtraChunk") {
+         bonus.insert("perExtraChild".to_string(), share);
+      }
+   }
 }
 
 /// Fill in the defaults serde cannot express on its own, for a schema deserialized as
@@ -1460,8 +1491,8 @@ fn default_kmeans_passes() -> u32 {
    4
 }
 
-fn default_child() -> Unit {
-   Unit::Child
+fn default_chunk() -> Unit {
+   Unit::Chunk
 }
 
 fn default_predicate() -> String {
@@ -1595,7 +1626,7 @@ mod tests {
               "title": { "kind": "text", "variants": { "loose": { "weight": 2 }, "exact": { "weight": 4, "exact": true } } },
               "body": {
                   "kind": "text",
-                  "unit": "child",
+                  "unit": "chunk",
                   "variants": { "pair": { "weight": 1, "pairsOf": "exact" }, "exact": { "weight": 1, "exact": true } },
               },
               "vec": { "kind": "vector", "dims": 64 },
@@ -1607,7 +1638,7 @@ mod tests {
       assert_eq!(list_text_field_variants(&schema), vec!["body.exact", "body.pair", "title.exact", "title.loose"]);
       assert_eq!(list_exact_variants(&schema).len(), 1);
       assert_eq!(schema.fields["vec"].as_vector().unwrap().rescore_dims, 64);
-      assert_eq!(schema.fields["vec"].as_vector().unwrap().unit, Unit::Child);
+      assert_eq!(schema.fields["vec"].as_vector().unwrap().unit, Unit::Chunk);
       assert!(schema.fields["when"].is_fast());
       assert_eq!(schema.query_defaults.k, 10);
       assert_eq!(schema.bm25.k1, 1.2);
@@ -1658,5 +1689,40 @@ mod tests {
    fn rejects_unknown_properties() {
       assert!(parse_index_schema(serde_json::json!({ "fields": {}, "extra": 1 })).is_err());
       assert!(parse_index_schema(serde_json::json!({ "fields": { "a": { "kind": "keyword", "nope": true } } })).is_err());
+   }
+
+   #[test]
+   fn reads_the_old_unit_words_and_keeps_their_hash() {
+      let schema_of = |unit: &str, share: &str| {
+         parse_index_schema(serde_json::json!({
+            "fields": {
+               "body": { "kind": "text", "unit": unit, "variants": { "exact": { "weight": 1 } } },
+               "passage": { "kind": "vector", "dims": 32 },
+               "title": { "kind": "text", "variants": { "exact": { "weight": 2 } } },
+            },
+            "collapse": { "key": "document", "aggregate": "max", "breadthBonus": { share: 0.1, "cap": 0.3 } },
+         }))
+         .unwrap()
+      };
+      let old = schema_of("child", "perExtraChild");
+      let new = schema_of("chunk", "perExtraChunk");
+      // The hash that versions before the rename gave this schema.
+      let hash = "sha256:930a5ec22c2e3f675b073933de82c9c79028cf48c8a1cf75e6b15c9e7ed499eb";
+
+      assert_eq!(old.fields["body"].as_text().unwrap().unit, Unit::Chunk);
+      assert_eq!(old.collapse.breadth_bonus.per_extra_chunk, 0.1);
+      assert_eq!((get_schema_hash(&old), get_schema_hash(&new)), (hash.to_string(), hash.to_string()));
+      assert_eq!(serde_json::to_value(&new).unwrap()["fields"]["body"]["unit"], "chunk");
+   }
+
+   #[test]
+   fn refuses_a_stored_name_that_a_document_store_row_holds_itself() {
+      for name in RESERVED_ROW_KEYS {
+         let error = parse_index_schema(serde_json::json!({ "fields": {}, "stored": [ "title", name ] })).unwrap_err().to_string();
+
+         assert!(error.contains(&format!("stored.1 must not be {name}, which a document store row holds itself")), "{error}");
+      }
+
+      assert!(parse_index_schema(serde_json::json!({ "fields": {}, "stored": [ "title", "chunkCount" ] })).is_ok());
    }
 }

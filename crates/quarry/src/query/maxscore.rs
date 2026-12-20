@@ -133,12 +133,12 @@ fn get_applied_postings(state: &TermState<'_>) -> AppliedPostings {
 }
 
 /// Flag the units of every candidate in one segment: the candidates themselves, or all
-/// their children.
+/// their chunks.
 fn get_candidate_units(term: &PlannedTerm, segment: &SegmentState, candidates: &[&LexicalScore]) -> Vec<u8> {
    let doc_count = segment.reader.entry.doc_count;
 
    let size =
-      if term.unit == Unit::Child && doc_count > 0 { segment.get_child_range(doc_count - 1).end as usize } else { doc_count as usize };
+      if term.unit == Unit::Chunk && doc_count > 0 { segment.get_chunk_range(doc_count - 1).end as usize } else { doc_count as usize };
 
    let mut flags = vec![0u8; size];
 
@@ -270,9 +270,9 @@ fn get_theta(sorted: &[LexicalScore], depth: usize) -> f64 {
 }
 
 /// Get how much the breadth bonus can multiply a term's contribution: up to 1 + cap for a
-/// child-unit term, whose best child the bonus multiplies, and 1 for a document-unit term.
+/// chunk-unit term, whose best chunk the bonus multiplies, and 1 for a document-unit term.
 fn get_bonus_factor(term: &PlannedTerm, schema: &IndexSchema) -> f64 {
-   if term.unit == Unit::Child {
+   if term.unit == Unit::Chunk {
       return 1.0 + schema.collapse.breadth_bonus.cap;
    }
 
@@ -472,21 +472,21 @@ fn list_missing_blocks(candidate: &LexicalScore, states: &[TermState<'_>]) -> Ve
 }
 
 /// Bound a candidate's full score from its partial one: add the upper bound of every term
-/// with a block covering the candidate that was not fetched. When a child-unit term is
-/// missing, more matching children could also raise the breadth bonus on the best child
+/// with a block covering the candidate that was not fetched. When a chunk-unit term is
+/// missing, more matching chunks could also raise the breadth bonus on the best chunk
 /// already counted, so the partial score itself may grow by up to the cap.
 fn get_score_bound(candidate: &LexicalScore, states: &[TermState<'_>], context: &LexicalContext<'_>) -> f64 {
-   let mut is_child_missing = false;
+   let mut is_chunk_missing = false;
    let mut missing = 0.0;
 
    for state in states {
       if is_missing(state, candidate) {
-         is_child_missing = is_child_missing || state.term.unit == Unit::Child;
+         is_chunk_missing = is_chunk_missing || state.term.unit == Unit::Chunk;
          missing += state.ub;
       }
    }
 
-   let partial = if is_child_missing { candidate.score * (1.0 + context.schema.collapse.breadth_bonus.cap) } else { candidate.score };
+   let partial = if is_chunk_missing { candidate.score * (1.0 + context.schema.collapse.breadth_bonus.cap) } else { candidate.score };
 
    partial + missing
 }
@@ -532,11 +532,11 @@ fn apply_reads(states: &mut [TermState<'_>], reads: Vec<(usize, ListRead)>) {
    }
 }
 
-/// With a breadth bonus, a pruned block can hold a weak child of a strong document: the
-/// document survives, but its matching-child count, and so its multiplier, is short. Read
-/// the child-unit blocks that every candidate still able to reach θ is missing, so every
+/// With a breadth bonus, a pruned block can hold a weak chunk of a strong document: the
+/// document survives, but its matching-chunk count, and so its multiplier, is short. Read
+/// the chunk-unit blocks that every candidate still able to reach θ is missing, so every
 /// returned score is the exhaustive one.
-async fn complete_child_counts(states: &mut [TermState<'_>], context: &LexicalContext<'_>) -> Result<()> {
+async fn complete_chunk_counts(states: &mut [TermState<'_>], context: &LexicalContext<'_>) -> Result<()> {
    let mut scores = score_applied(states, context);
 
    scores.retain(|score| context.is_eligible(score));
@@ -553,7 +553,7 @@ async fn complete_child_counts(states: &mut [TermState<'_>], context: &LexicalCo
       }
 
       for (index, blocks) in list_missing_blocks(candidate, states) {
-         if states[index].term.unit == Unit::Child {
+         if states[index].term.unit == Unit::Chunk {
             wanted.entry(index).or_default().extend(blocks);
          }
       }
@@ -603,7 +603,7 @@ pub async fn retrieve_lexical(context: &LexicalContext<'_>) -> Result<Vec<Lexica
    apply_reads(&mut states, reads);
 
    if context.schema.collapse.breadth_bonus.cap > 0.0 {
-      complete_child_counts(&mut states, context).await?;
+      complete_chunk_counts(&mut states, context).await?;
    }
 
    Ok(list_survivors(&states, context))
@@ -645,7 +645,7 @@ mod tests {
 
    #[test]
    fn theta_is_the_depth_th_score_or_zero() {
-      let score = |value: f64| LexicalScore { segment_index: 0, ordinal: 0, score: value, best_child_index: None };
+      let score = |value: f64| LexicalScore { segment_index: 0, ordinal: 0, score: value, best_chunk_index: None };
 
       assert_eq!(get_theta(&[score(3.0), score(2.0)], 2), 2.0);
       assert_eq!(get_theta(&[score(3.0)], 2), 0.0);

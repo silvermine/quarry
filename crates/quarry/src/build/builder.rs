@@ -649,7 +649,7 @@ pub struct BuilderOptions {
    /// Whether `durable` and `serving` are one store, so that no object needs a copy.
    pub has_one_tier: bool,
 
-   /// The most units (documents plus children) one segment of a rebuild, merge, or
+   /// The most units (documents plus chunks) one segment of a rebuild, merge, or
    /// transaction over the caps holds, which bounds the builder's memory.
    pub max_segment_units: Option<usize>,
 

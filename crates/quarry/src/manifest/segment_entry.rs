@@ -122,12 +122,13 @@ pub struct SegmentEntry {
    pub kind: SegmentKind,
    pub ord_base: u32,
    pub doc_count: u32,
-   pub child_count: u32,
+   #[serde(alias = "childCount")]
+   pub chunk_count: u32,
    pub impact_scale: f64,
    #[serde(default)]
    pub field_stats: IndexMap<String, FieldStats>,
-   #[serde(default)]
-   pub children: Option<String>,
+   #[serde(default, alias = "children")]
+   pub chunks: Option<String>,
    pub idmap: String,
    pub dict: DictionaryRef,
    pub postings: Vec<String>,
@@ -151,18 +152,19 @@ pub struct SegmentEntry {
    #[serde(default)]
    pub words: Option<String>,
 
-   /// The character spans of document-unit and child-unit text fields, when the schema
+   /// The character spans of document-unit and chunk-unit text fields, when the schema
    /// keeps spans for any (docs/formats/document-store.md#spans-bssn).
    #[serde(default)]
    pub spans: Option<SpansRef>,
-   #[serde(default)]
-   pub child_spans: Option<SpansRef>,
+   #[serde(default, alias = "childSpans")]
+   pub chunk_spans: Option<SpansRef>,
    pub objects: IndexMap<String, ObjectRecord>,
 }
 
 /// The keys a manifest reader validates, which it lists first when it carries an entry
-/// forward; every other key follows in its stored order.
-const PARSED_KEYS: [&str; 8] = ["id", "kind", "ordBase", "docCount", "childCount", "impactScale", "idmap", "objects"];
+/// forward; every other key follows in its stored order. An entry written before the
+/// rename to "chunk" has `childCount`, and keeps it.
+const PARSED_KEYS: [&str; 9] = ["id", "kind", "ordBase", "docCount", "chunkCount", "childCount", "impactScale", "idmap", "objects"];
 
 /// A freshly written entry with its `source`, serialized in the writer's key order.
 struct WrittenEntry<'a> {
@@ -179,7 +181,7 @@ impl Serialize for WrittenEntry<'_> {
       map.serialize_entry("kind", &entry.kind)?;
       map.serialize_entry("ordBase", &entry.ord_base)?;
       map.serialize_entry("docCount", &entry.doc_count)?;
-      map.serialize_entry("childCount", &entry.child_count)?;
+      map.serialize_entry("chunkCount", &entry.chunk_count)?;
       map.serialize_entry("impactScale", &entry.impact_scale)?;
       map.serialize_entry("fieldStats", &entry.field_stats)?;
       map.serialize_entry("idmap", &entry.idmap)?;
@@ -196,8 +198,8 @@ impl Serialize for WrittenEntry<'_> {
 
       map.serialize_entry("objects", &entry.objects)?;
 
-      if let Some(children) = &entry.children {
-         map.serialize_entry("children", children)?;
+      if let Some(chunks) = &entry.chunks {
+         map.serialize_entry("chunks", chunks)?;
       }
 
       if let Some(pair_words) = &entry.pair_words {
@@ -220,8 +222,8 @@ impl Serialize for WrittenEntry<'_> {
          map.serialize_entry("spans", spans)?;
       }
 
-      if let Some(spans) = &entry.child_spans {
-         map.serialize_entry("childSpans", spans)?;
+      if let Some(spans) = &entry.chunk_spans {
+         map.serialize_entry("chunkSpans", spans)?;
       }
 
       map.end()
@@ -280,7 +282,7 @@ impl SegmentEntry {
 
       roles.insert(&self.dict.blocks, ObjectRole::Dictionary);
       roles.insert(&self.docstore.rows, ObjectRole::StoredFields);
-      roles.extend(self.spans.iter().chain(&self.child_spans).map(|spans| (spans.data.as_str(), ObjectRole::StoredFields)));
+      roles.extend(self.spans.iter().chain(&self.chunk_spans).map(|spans| (spans.data.as_str(), ObjectRole::StoredFields)));
       roles.extend(self.postings.iter().map(|path| (path.as_str(), ObjectRole::Postings)));
       roles.extend(self.positions.iter().map(|path| (path.as_str(), ObjectRole::Positions)));
       for vectors in self.vectors.values() {

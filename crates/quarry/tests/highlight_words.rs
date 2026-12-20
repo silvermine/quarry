@@ -19,14 +19,14 @@ fn get_schema() -> Value {
    json!({
       "fields": {
          "title": { "kind": "text", "variants": { "exact": { "weight": 1.0, "positions": true } } },
-         "body": { "kind": "text", "unit": "child", "variants": { "exact": { "weight": 1.0, "positions": true } } },
+         "body": { "kind": "text", "unit": "chunk", "variants": { "exact": { "weight": 1.0, "positions": true } } },
          "site": { "kind": "keyword", "fast": true },
       },
    })
 }
 
-/// Ten documents of one child each. In titles, "the" is in every one, "ferry" in two, and
-/// "harbor" and "haven" in one. In bodies, "harbor" is in every child and "the" in one.
+/// Ten documents of one chunk each. In titles, "the" is in every one, "ferry" in two, and
+/// "harbor" and "haven" in one. In bodies, "harbor" is in every chunk and "the" in one.
 fn get_documents() -> Vec<Value> {
    (0..DOCUMENTS)
       .map(|index| {
@@ -43,7 +43,7 @@ fn get_documents() -> Vec<Value> {
          json!({
             "id": format!("d{index}"),
             "fields": { "title": { "exact": title } },
-            "children": [ { "key": "c0", "fields": { "body": { "exact": body } } } ],
+            "chunks": [ { "key": "c0", "fields": { "body": { "exact": body } } } ],
          })
       })
       .collect()
@@ -152,7 +152,7 @@ async fn each_field_marks_the_words_by_its_own_idf() {
    assert_eq!(list_common(&response, "title.exact"), vec![(0, true), (1, false)]);
    assert_eq!(list_common(&response, "body.exact"), vec![(0, false), (1, true)]);
 
-   // Children are the units of the body: one child per document here.
+   // Chunks are the units of the body: one chunk per document here.
    assert_eq!(get_words(&response, "body.exact")[1].1, get_idf(10.0));
 }
 

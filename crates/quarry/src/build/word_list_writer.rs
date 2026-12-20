@@ -1,5 +1,5 @@
 //! Builds a segment's word list (docs/formats/word-list.md): for each listed variant, every
-//! word some counted document holds, in any text field or child, with the number of
+//! word some counted document holds, in any text field or chunk, with the number of
 //! counted documents that hold it, overall and per facet value. A document counts only when
 //! the schema's word-list claims can see it, so a suggestion never names a word that only
 //! documents hidden from those claims hold.
@@ -85,7 +85,7 @@ pub fn build_word_list(documents: &[SegmentDocument], schema: &IndexSchema, visi
       facets.dedup();
 
       for (variant, words) in settings.variants.iter().zip(variants.iter_mut()) {
-         let texts = std::iter::once(&document.text).chain(document.children.iter().map(|child| &child.text));
+         let texts = std::iter::once(&document.text).chain(document.chunks.iter().map(|chunk| &chunk.text));
 
          held.clear();
          held.extend(
@@ -127,7 +127,7 @@ mod tests {
    use serde_json::json;
 
    use super::*;
-   use crate::build::segment_writer::{write_segment, SegmentChild, SegmentWriteOptions};
+   use crate::build::segment_writer::{write_segment, SegmentChunk, SegmentWriteOptions};
    use crate::formats::permissions::Audience;
    use crate::formats::token_position::TokenPosition;
    use crate::formats::word_list::decode_word_list;
@@ -138,7 +138,7 @@ mod tests {
       parse_index_schema(json!({
          "fields": {
             "title": { "kind": "text", "unit": "document", "variants": { "exact": { "weight": 1.0, "positions": true } } },
-            "content": { "kind": "text", "unit": "child", "variants": { "exact": { "weight": 1.0 } } },
+            "content": { "kind": "text", "unit": "chunk", "variants": { "exact": { "weight": 1.0 } } },
             "site": { "kind": "keyword", "fast": true, "indexed": true },
             "audiences": { "kind": "permission", "defaultVisibility": "public" },
          },
@@ -157,10 +157,10 @@ mod tests {
          version: 1,
          text: IndexMap::from([("title".to_string(), tokens(title))]),
          keywords: IndexMap::from([("site".to_string(), vec![site.to_string()])]),
-         children: chunks
+         chunks: chunks
             .iter()
             .enumerate()
-            .map(|(index, chunk)| SegmentChild {
+            .map(|(index, chunk)| SegmentChunk {
                key: format!("c{index}"),
                text: IndexMap::from([("content".to_string(), tokens(chunk))]),
                ..Default::default()

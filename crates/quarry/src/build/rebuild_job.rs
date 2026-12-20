@@ -476,13 +476,13 @@ pub fn validate_survivor(document: &SegmentDocument, schema: &IndexSchema) -> st
       check_vector(field, row, Unit::Document)?;
    }
 
-   for child in &document.children {
-      for (field, variants) in &child.text {
-         check_text(field, variants, Unit::Child)?;
+   for chunk in &document.chunks {
+      for (field, variants) in &chunk.text {
+         check_text(field, variants, Unit::Chunk)?;
       }
 
-      for (field, row) in &child.vector_rows {
-         check_vector(field, row, Unit::Child)?;
+      for (field, row) in &chunk.vector_rows {
+         check_vector(field, row, Unit::Chunk)?;
       }
    }
 
@@ -1815,13 +1815,13 @@ mod tests {
       }
 
       fn document(index: usize) -> Value {
-         let vector = |child: usize| -> Vec<f32> { (0..32).map(|k| ((index * 7 + child * 3 + k) % 11) as f32 - 5.0).collect() };
-         let children: Vec<Value> = (0..index % 3 + 1)
-            .map(|child| {
+         let vector = |chunk: usize| -> Vec<f32> { (0..32).map(|k| ((index * 7 + chunk * 3 + k) % 11) as f32 - 5.0).collect() };
+         let chunks: Vec<Value> = (0..index % 3 + 1)
+            .map(|chunk| {
                json!({
-                  "key": format!("p{child}"),
-                  "fields": { "body": { "exact": [ "rain", format!("b{}", (index + child) % 7) ] } },
-                  "vectors": { "passage": encode_vector_value(&vector(child)) },
+                  "key": format!("p{chunk}"),
+                  "fields": { "body": { "exact": [ "rain", format!("b{}", (index + chunk) % 7) ] } },
+                  "vectors": { "passage": encode_vector_value(&vector(chunk)) },
                })
             })
             .collect();
@@ -1832,7 +1832,7 @@ mod tests {
                "title": { "exact": [ "storm", format!("w{}", index % 5), "storm", format!("x{index}") ] },
                "tags": [ format!("t{}", index % 3) ],
             },
-            "children": children,
+            "chunks": chunks,
             "stored": { "title": format!("T{index}") },
          })
       }
@@ -1847,9 +1847,9 @@ mod tests {
          let schema = parse_index_schema(json!({
             "fields": {
                "title": { "kind": "text", "variants": { "exact": { "weight": 1 }, "pair": { "weight": 1, "pairsOf": "exact" } } },
-               "body": { "kind": "text", "unit": "child", "variants": { "exact": { "weight": 1 } } },
+               "body": { "kind": "text", "unit": "chunk", "variants": { "exact": { "weight": 1 } } },
                "tags": { "kind": "keyword", "fast": true },
-               "passage": { "kind": "vector", "unit": "child", "dims": 32, "partitioning": { "minRows": MIN_ROWS, "maxPartitions": 3 } },
+               "passage": { "kind": "vector", "unit": "chunk", "dims": 32, "partitioning": { "minRows": MIN_ROWS, "maxPartitions": 3 } },
                "audiences": { "kind": "permission", "defaultVisibility": "public", "attributes": {} },
             },
             "stored": [ "title" ],

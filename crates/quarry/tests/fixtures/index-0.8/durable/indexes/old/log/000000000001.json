@@ -1,0 +1,250 @@
+{
+ "formatVersion": 1,
+ "index": "old",
+ "epoch": 1,
+ "parentEpoch": null,
+ "kind": "rebuild",
+ "createdAt": "2026-12-20T04:52:51Z",
+ "builder": "build-b9392d6ed76c",
+ "schema": {
+  "fields": {
+   "title": {
+    "kind": "text",
+    "unit": "document",
+    "variants": {
+     "exact": {
+      "weight": 2,
+      "positions": true,
+      "exact": false,
+      "spans": true,
+      "commonShare": 0.05,
+      "maxCommonWords": 256
+     }
+    }
+   },
+   "body": {
+    "kind": "text",
+    "unit": "child",
+    "variants": {
+     "exact": {
+      "weight": 1,
+      "positions": true,
+      "exact": false,
+      "spans": true,
+      "commonShare": 0.05,
+      "maxCommonWords": 256
+     }
+    }
+   },
+   "chunkVector": {
+    "kind": "vector",
+    "unit": "child",
+    "dims": 32,
+    "rescoreDims": 32,
+    "partitioning": {
+     "minRows": 50000,
+     "maxPartitions": 768,
+     "kmeansPasses": 4
+    }
+   }
+  },
+  "stored": [],
+  "bm25": {
+   "k1": 1.2,
+   "b": 0.5
+  },
+  "collapse": {
+   "key": "document",
+   "aggregate": "max",
+   "breadthBonus": {
+    "perExtraChild": 0.1,
+    "cap": 0.2
+   }
+  },
+  "tieBreak": [],
+  "adjustments": {},
+  "queryDefaults": {
+   "k": 10,
+   "rescoreWindow": 100,
+   "rrfK": 60,
+   "vectorScanTarget": 48000,
+   "phraseWeight": 0.032,
+   "phraseMode": "proximity",
+   "match": "loose",
+   "synonymWeight": 0.5,
+   "commonWords": "pairs",
+   "commonWordsShare": 0.2,
+   "maxExpansions": 16
+  }
+ },
+ "schemaHash": "sha256:c0c41f0f56627f3516f097d790876133901d4dc45f6da5afd93aea56ab2a43a0",
+ "termKeySalt": 0,
+ "state": "state/3Niun1vm9Qg9zFtPSndjkDOCAM0.json",
+ "stats": {
+  "docCount": 2,
+  "childCount": 3,
+  "fieldAvgLen": {
+   "body.exact": 3.3333333333333335,
+   "title.exact": 2.5
+  }
+ },
+ "deletes": "deletes/3Niumwr0T8dQ1Wnc9JJZOx7n3wj.bin",
+ "segments": [
+  {
+   "id": "3NiumpXeeOYpaFRRReuFz5IOtwB",
+   "kind": "base",
+   "ordBase": 0,
+   "docCount": 2,
+   "childCount": 3,
+   "impactScale": 206.80552549596928,
+   "fieldStats": {
+    "body.exact": {
+     "tokens": 10,
+     "units": 3
+    },
+    "title.exact": {
+     "tokens": 5,
+     "units": 2
+    }
+   },
+   "idmap": "idmap.bin",
+   "dict": {
+    "index": "dict/index.bin",
+    "blocks": "dict/blocks.bin",
+    "terms": 13
+   },
+   "postings": [
+    "post/0000.bin"
+   ],
+   "positions": [
+    "pos/0000.bin"
+   ],
+   "fast": {},
+   "vectors": {
+    "chunkVector": {
+     "rows": 3,
+     "dims": 32,
+     "i8Dims": 32,
+     "partitions": 0,
+     "binary": "vec/chunkVector/binary.bin",
+     "i8": "vec/chunkVector/i8.bin",
+     "rowmap": "vec/chunkVector/rowmap.bin"
+    }
+   },
+   "docstore": {
+    "rowsPerGroup": 128,
+    "groups": 1,
+    "rows": "doc/rows.bin",
+    "offsets": "doc/offsets.bin"
+   },
+   "source": {
+    "rowGroups": [
+     {
+      "key": "src/0000.json.gz",
+      "fromOrd": 0,
+      "toOrd": 1
+     }
+    ]
+   },
+   "objects": {
+    "post/0000.bin": {
+     "bytes": 57,
+     "crc64nvme": "M3bAyP4pMes="
+    },
+    "pos/0000.bin": {
+     "bytes": 45,
+     "crc64nvme": "dqGhNR7y39U="
+    },
+    "dict/blocks.bin": {
+     "bytes": 536,
+     "crc64nvme": "oi+oqs2EyhU="
+    },
+    "dict/index.bin": {
+     "bytes": 40,
+     "crc64nvme": "LHFJVCYg7P4="
+    },
+    "idmap.bin": {
+     "bytes": 64,
+     "crc64nvme": "b4KLPZGKMNc="
+    },
+    "vec/chunkVector/binary.bin": {
+     "bytes": 28,
+     "crc64nvme": "o16DqTP6/5Y="
+    },
+    "vec/chunkVector/i8.bin": {
+     "bytes": 112,
+     "crc64nvme": "w7Xuz5O1szs="
+    },
+    "vec/chunkVector/rowmap.bin": {
+     "bytes": 40,
+     "crc64nvme": "Ovl7Q8Ujn7I="
+    },
+    "doc/rows.bin": {
+     "bytes": 99,
+     "crc64nvme": "JtcKqqzAVOA="
+    },
+    "doc/spans.bin": {
+     "bytes": 24,
+     "crc64nvme": "Y+VtSN8hjfc="
+    },
+    "doc/child-spans.bin": {
+     "bytes": 39,
+     "crc64nvme": "1Bt34LO80IU="
+    },
+    "src/0000.json.gz": {
+     "bytes": 304,
+     "crc64nvme": "avKCJgGf44Y="
+    },
+    "meta.bin": {
+     "bytes": 219,
+     "crc64nvme": "kU7CIjfiqYI="
+    }
+   },
+   "children": "children.bin",
+   "meta": "meta.bin",
+   "spans": {
+    "unitsPerGroup": 128,
+    "groups": 1,
+    "fields": [
+     "title.exact"
+    ],
+    "data": "doc/spans.bin",
+    "offsets": "doc/span-offsets.bin"
+   },
+   "childSpans": {
+    "unitsPerGroup": 128,
+    "groups": 1,
+    "fields": [
+     "body.exact"
+    ],
+    "data": "doc/child-spans.bin",
+    "offsets": "doc/child-span-offsets.bin"
+   }
+  }
+ ],
+ "objects": {
+  "state/3Niun1vm9Qg9zFtPSndjkDOCAM0.json": {
+   "bytes": 179,
+   "crc64nvme": "+nXPBd9uMr8="
+  },
+  "deletes/3Niumwr0T8dQ1Wnc9JJZOx7n3wj.bin": {
+   "bytes": 46,
+   "crc64nvme": "O72qDvkWugE="
+  },
+  "shared/3Niun1TidCqkgI8drPzilQhJJjw/dict-index.bin": {
+   "bytes": 40,
+   "crc64nvme": "WOeUBXjOpZ0="
+  },
+  "shared/3Niun1TidCqkgI8drPzilQhJJjw/dict-blocks.bin": {
+   "bytes": 618,
+   "crc64nvme": "QyW6B8V7xVo="
+  }
+ },
+ "sharedDictionary": {
+  "index": "shared/3Niun1TidCqkgI8drPzilQhJJjw/dict-index.bin",
+  "blocks": "shared/3Niun1TidCqkgI8drPzilQhJJjw/dict-blocks.bin",
+  "segments": [
+   "3NiumpXeeOYpaFRRReuFz5IOtwB"
+  ]
+ }
+}

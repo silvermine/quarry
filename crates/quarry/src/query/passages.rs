@@ -1,5 +1,5 @@
-//! Passages (docs/query.md#passages): the best children of a returned hit, each with its
-//! scores and highlights, and how many of its children matched.
+//! Passages (docs/query.md#passages): the best chunks of a returned hit, each with its
+//! scores and highlights, and how many of its chunks matched.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use crate::formats::lexical::term_key::get_term_key;
 use crate::formats::token_position::{list_distinct_word_indexes, list_distinct_words, TokenPosition};
 use crate::query::highlight::{build_highlight, list_highlight_fields, Highlight, HighlightField};
 use crate::query::idf::get_idf;
-use crate::query::lexical::{score_children, PlannedTerm, PostingSlices};
+use crate::query::lexical::{score_chunks, PlannedTerm, PostingSlices};
 use crate::query::phrase::{get_positioned_field, read_range_postings, SelectedPostings};
 use crate::query::request::{NormalizedRequest, PassageOptions, MAX_MATCH_DETAIL_WORDS};
 use crate::query::segment_state::SegmentState;
@@ -29,54 +29,54 @@ const REPEAT_SHARE: f64 = 0.5;
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HitPassages {
-   /// How many children the document has.
-   pub children: u32,
+   /// How many chunks the document has.
+   pub chunks: u32,
 
    /// How many of them have a `wordScore` above 0.
    pub matched: u32,
 
-   /// The median `score` of the matched children, when any matched.
+   /// The median `score` of the matched chunks, when any matched.
    #[serde(skip_serializing_if = "Option::is_none")]
    pub median: Option<f64>,
 
-   /// The best matched children, best first.
+   /// The best matched chunks, best first.
    pub best: Vec<Passage>,
 }
 
-/// One child of a hit.
+/// One chunk of a hit.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Passage {
-   /// The child's index within its document, as highlight `child` gives it.
+   /// The chunk's index within its document, as highlight `chunk` gives it.
    pub index: u32,
 
-   /// The child's document store reference, `{ key, anchor? }`, as `bestChild` gives it.
+   /// The chunk's document store reference, `{ key, anchor? }`, as `bestChunk` gives it.
    #[serde(skip_serializing_if = "Option::is_none")]
-   pub child: Option<serde_json::Value>,
+   pub chunk: Option<serde_json::Value>,
 
-   /// Whether the child holds the whole query as an in-order phrase.
+   /// Whether the chunk holds the whole query as an in-order phrase.
    pub whole_phrase: bool,
 
-   /// The score that orders the passages after `preferred` and `wholePhrase`: the child's
+   /// The score that orders the passages after `preferred` and `wholePhrase`: the chunk's
    /// best share among the field variants, or `wordScore` for a query with no pair.
    pub score: f64,
 
-   /// The child score that retrieval gives the child.
+   /// The chunk score that retrieval gives the chunk.
    pub word_score: f64,
 
    /// In the field variant where it is highest, the IDF of the heaviest phrase that the
-   /// child holds, divided by the IDF of every query position, from 0 to 1.
+   /// chunk holds, divided by the IDF of every query position, from 0 to 1.
    pub phrase_share: f64,
 
-   /// How many distinct words of `prefer` the child holds.
+   /// How many distinct words of `prefer` the chunk holds.
    pub preferred: u32,
 
-   /// The child's highlights, when the request asks for highlights.
+   /// The chunk's highlights, when the request asks for highlights.
    #[serde(skip_serializing_if = "Option::is_none")]
    pub highlights: Option<Vec<Highlight>>,
 }
 
-/// One searched child-unit field variant whose positions order the passages.
+/// One searched chunk-unit field variant whose positions order the passages.
 struct PlannedText {
    field_variant: String,
 
@@ -111,7 +111,7 @@ pub struct PassagePlan {
    has_pairs: bool,
 }
 
-/// Plan the order of passages: each searched child-unit field variant with positions and
+/// Plan the order of passages: each searched chunk-unit field variant with positions and
 /// tokens, with the first 64 words of its tokens, as `matchDetails` limits words.
 pub fn plan_passages(schema: &IndexSchema, request: &NormalizedRequest, held_tokens: &Tokens) -> PassagePlan {
    let mut variants: Vec<&String> = held_tokens.keys().collect();
@@ -121,9 +121,9 @@ pub fn plan_passages(schema: &IndexSchema, request: &NormalizedRequest, held_tok
 
    for field in &request.fields {
       for variant in &variants {
-         let is_child = get_positioned_field(schema, field, variant).is_some_and(|text| text.unit == Unit::Child);
+         let is_chunk = get_positioned_field(schema, field, variant).is_some_and(|text| text.unit == Unit::Chunk);
 
-         if is_child {
+         if is_chunk {
             texts.push(plan_text(field, variant, &held_tokens[variant.as_str()], schema, request.phrase.max_empty_between));
          }
       }
@@ -197,11 +197,11 @@ type TermReads<'a> = IndexMap<(String, &'a str), (Option<&'a PlannedTerm>, bool)
 
 /// What a hit read for its passages, in one round.
 pub struct PassageReads<'a> {
-   child_terms: Vec<&'a PlannedTerm>,
+   chunk_terms: Vec<&'a PlannedTerm>,
    fields: Vec<HighlightField<'a>>,
    reads: TermReads<'a>,
 
-   /// The index in `reads` of each of `child_terms`.
+   /// The index in `reads` of each of `chunk_terms`.
    term_indexes: Vec<usize>,
 
    /// Each read's document frequency and postings, `None` when the segment lacks the term.
@@ -209,17 +209,17 @@ pub struct PassageReads<'a> {
    groups: HashMap<u32, Arc<Bytes>>,
 }
 
-/// List the terms to read for a hit: the child-unit terms of the plan, then the terms of
-/// the highlighted child-unit fields and of the passage plan's texts, with positions.
-/// Returns them with the index of each child term among them.
+/// List the terms to read for a hit: the chunk-unit terms of the plan, then the terms of
+/// the highlighted chunk-unit fields and of the passage plan's texts, with positions.
+/// Returns them with the index of each chunk term among them.
 fn list_reads<'a>(
-   child_terms: &[&'a PlannedTerm],
+   chunk_terms: &[&'a PlannedTerm],
    fields: &[HighlightField<'_>],
    held_tokens: &'a Tokens,
    plan: &'a PassagePlan,
 ) -> (TermReads<'a>, Vec<usize>) {
    let mut reads = TermReads::new();
-   let indexes = child_terms
+   let indexes = chunk_terms
       .iter()
       .map(|term| {
          let entry = reads.entry((format!("{}.{}", term.field, term.variant), term.token.as_str()));
@@ -245,7 +245,7 @@ fn list_reads<'a>(
    (reads, indexes)
 }
 
-/// Read one term's postings in the child range, with its document frequency: from the
+/// Read one term's postings in the chunk range, with its document frequency: from the
 /// plan's entry, or after a dictionary lookup for a term that the plan does not search.
 async fn read_term(
    segment: &SegmentState,
@@ -268,17 +268,17 @@ async fn read_term(
 }
 
 /// Read what a hit's passages need, all in one round: the postings of every term in the
-/// hit's child range, positions for the terms that order or highlight, and the span groups
+/// hit's chunk range, positions for the terms that order or highlight, and the span groups
 /// of the range for the highlighted field variants that keep spans.
 pub async fn read_passages<'a>(input: &PassageInput<'a>) -> Result<PassageReads<'a>> {
    let segment = &input.segments[input.segment_index];
-   let range = segment.get_child_range(input.ordinal);
-   let child_terms: Vec<&PlannedTerm> =
-      input.terms.iter().filter(|term| term.segment_index == input.segment_index && term.unit == Unit::Child).collect();
+   let range = segment.get_chunk_range(input.ordinal);
+   let chunk_terms: Vec<&PlannedTerm> =
+      input.terms.iter().filter(|term| term.segment_index == input.segment_index && term.unit == Unit::Chunk).collect();
    let highlight = input.highlight.unwrap_or(&[]);
    let fields: Vec<HighlightField<'a>> =
-      list_highlight_fields(segment, highlight, input.held_tokens, input.schema).into_iter().filter(|field| field.is_child).collect();
-   let (reads, term_indexes) = list_reads(&child_terms, &fields, input.held_tokens, input.plan);
+      list_highlight_fields(segment, highlight, input.held_tokens, input.schema).into_iter().filter(|field| field.is_chunk).collect();
+   let (reads, term_indexes) = list_reads(&chunk_terms, &fields, input.held_tokens, input.plan);
    let postings = try_join_all(reads.iter().map(|((field_variant, token), (planned, has_positions))| {
       read_term(segment, field_variant, token, *planned, range.start, range.end, *has_positions)
    }));
@@ -291,17 +291,17 @@ pub async fn read_passages<'a>(input: &PassageInput<'a>) -> Result<PassageReads<
    };
    let (postings, groups) = futures::try_join!(postings, groups)?;
 
-   Ok(PassageReads { child_terms, fields, reads, term_indexes, postings, groups: groups.into_iter().collect() })
+   Ok(PassageReads { chunk_terms, fields, reads, term_indexes, postings, groups: groups.into_iter().collect() })
 }
 
-/// Count, for each child, the distinct words of `prefer` that it holds in a planned term
+/// Count, for each chunk, the distinct words of `prefer` that it holds in a planned term
 /// of the word's own variant: the request's own tokens, not a synonym or a pair.
-fn count_preferred(prefer: &Tokens, child_terms: &[&PlannedTerm], postings: &[&SelectedPostings]) -> HashMap<u32, u32> {
+fn count_preferred(prefer: &Tokens, chunk_terms: &[&PlannedTerm], postings: &[&SelectedPostings]) -> HashMap<u32, u32> {
    let mut counts: HashMap<u32, u32> = HashMap::new();
 
    for (variant, positions) in prefer {
       for word in list_distinct_words(positions) {
-         let holders: HashSet<u32> = child_terms
+         let holders: HashSet<u32> = chunk_terms
             .iter()
             .zip(postings)
             .filter(|(term, _)| term.synonym.is_none() && &term.variant == variant && word.tokens().contains(&term.token))
@@ -334,7 +334,7 @@ fn get_median(mut scores: Vec<f64>) -> Option<f64> {
 }
 
 /// How much a word's repeats saturate, from 0 at one occurrence towards 1, as BM25
-/// saturates term frequency with k1, but without the length of the child.
+/// saturates term frequency with k1, but without the length of the chunk.
 fn get_saturation(frequency: usize, k1: f64) -> f64 {
    let extra = frequency.saturating_sub(1) as f64;
 
@@ -355,28 +355,28 @@ struct HitText<'p> {
    /// The IDF of the query positions before each position of `sequence`, and of all.
    prefix: Vec<f64>,
 
-   /// The most that a child can score: every word saturated, and the whole query a phrase.
+   /// The most that a chunk can score: every word saturated, and the whole query a phrase.
    most: f64,
 }
 
-/// How one child holds a text's words.
+/// How one chunk holds a text's words.
 struct TextMatch {
-   /// The child's score in the text, as a share of `most`.
+   /// The chunk's score in the text, as a share of `most`.
    share: f64,
 
-   /// The IDF of the heaviest phrase that the child holds, as a share of all positions.
+   /// The IDF of the heaviest phrase that the chunk holds, as a share of all positions.
    phrase: f64,
    is_whole: bool,
 
-   /// How many positions of the child's words the pass went over.
+   /// How many positions of the chunk's words the pass went over.
    positions: usize,
 }
 
-/// A word's sorted positions in one child, from the postings of its forms.
-fn list_child_positions(forms: &[&SelectedPostings], child: u32) -> Vec<u32> {
+/// A word's sorted positions in one chunk, from the postings of its forms.
+fn list_chunk_positions(forms: &[&SelectedPostings], chunk: u32) -> Vec<u32> {
    let mut positions: Vec<u32> = forms
       .iter()
-      .filter_map(|postings| postings.ordinals.binary_search(&child).ok().map(|index| postings.get_positions(index)))
+      .filter_map(|postings| postings.ordinals.binary_search(&chunk).ok().map(|index| postings.get_positions(index)))
       .flatten()
       .copied()
       .collect();
@@ -389,19 +389,19 @@ fn list_child_positions(forms: &[&SelectedPostings], child: u32) -> Vec<u32> {
 /// A query position that no run reaches.
 const NO_START: u8 = u8::MAX;
 
-/// Measure how a child holds a text: its words with their repeats, and its heaviest phrase.
-/// One pass over the child's positions, in order: at each position, a run ends at each
+/// Measure how a chunk holds a text: its words with their repeats, and its heaviest phrase.
+/// One pass over the chunk's positions, in order: at each position, a run ends at each
 /// query position of the word there, and starts where the run that ends at the query
 /// position before it, at most one step earlier, starts. Thus the work grows with the
-/// positions of the child, not with their product.
-fn match_text(hit_text: &HitText<'_>, child: u32, step: u32) -> TextMatch {
+/// positions of the chunk, not with their product.
+fn match_text(hit_text: &HitText<'_>, chunk: u32, step: u32) -> TextMatch {
    let text = hit_text.text;
    let last = text.sequence.len() - 1;
    let mut words = 0.0;
    let mut held: Vec<(u32, usize)> = Vec::new();
 
    for (word, forms) in hit_text.forms.iter().enumerate() {
-      let positions = list_child_positions(forms, child);
+      let positions = list_chunk_positions(forms, chunk);
 
       if !positions.is_empty() {
          words += hit_text.idfs[word] * (1.0 + (REPEAT_SHARE * get_saturation(positions.len(), text.k1)));
@@ -470,10 +470,10 @@ fn plan_hit_texts<'p>(plan: &'p PassagePlan, by_key: &HashMap<(&str, &str), (u32
 const POSITIONS_PER_YIELD: usize = 1 << 16;
 
 /// Order a hit's passages and give the best `k`, from what `read_passages` read: every
-/// child is scored as retrieval scores children, then measured against the plan.
+/// chunk is scored as retrieval scores chunks, then measured against the plan.
 pub async fn list_passages(input: &PassageInput<'_>, read: &PassageReads<'_>) -> Result<HitPassages> {
    let segment = &input.segments[input.segment_index];
-   let range = segment.get_child_range(input.ordinal);
+   let range = segment.get_chunk_range(input.ordinal);
    let empty = SelectedPostings::default();
    let by_key: HashMap<(&str, &str), (u32, &SelectedPostings)> = read
       .reads
@@ -488,10 +488,10 @@ pub async fn list_passages(input: &PassageInput<'_>, read: &PassageReads<'_>) ->
    let slices: Vec<PostingSlices<'_>> =
       term_postings.iter().map(|postings| PostingSlices { ordinals: &postings.ordinals, impacts: &postings.impacts }).collect();
 
-   let preferred = count_preferred(&input.options.prefer, &read.child_terms, &term_postings);
+   let preferred = count_preferred(&input.options.prefer, &read.chunk_terms, &term_postings);
    let matched: Vec<(u32, f64)> =
-      score_children(&read.child_terms, &slices, input.segments).into_iter().filter(|(_, score)| *score > 0.0).collect();
-   let hit_texts = plan_hit_texts(input.plan, &by_key, segment.reader.entry.child_count as f64);
+      score_chunks(&read.chunk_terms, &slices, input.segments).into_iter().filter(|(_, score)| *score > 0.0).collect();
+   let hit_texts = plan_hit_texts(input.plan, &by_key, segment.reader.entry.chunk_count as f64);
 
    // Each passage with the sum of its shares over the texts, which breaks a tie of its best
    // share: the typed form in an exact variant comes before the stem alone. A query with no
@@ -512,7 +512,7 @@ pub async fn list_passages(input: &PassageInput<'_>, read: &PassageReads<'_>) ->
       let best = found.iter().map(|found| found.share).fold(0.0, f64::max);
       let passage = Passage {
          index: ordinal - range.start,
-         child: None,
+         chunk: None,
          whole_phrase: found.iter().any(|found| found.is_whole),
          score: if input.plan.has_pairs { best } else { word_score },
          word_score,
@@ -537,12 +537,12 @@ pub async fn list_passages(input: &PassageInput<'_>, read: &PassageReads<'_>) ->
    let mut best: Vec<Passage> = ranked.into_iter().take(input.options.k).map(|(passage, _)| passage).collect();
 
    for passage in best.iter_mut().filter(|_| input.highlight.is_some()) {
-      let child = range.start + passage.index;
+      let chunk = range.start + passage.index;
       let built = read.fields.iter().map(|field| {
          let request = &input.held_tokens[field.variant];
-         let matches = list_child_matches(field, child, request, &by_key);
+         let matches = list_chunk_matches(field, chunk, request, &by_key);
          let group =
-            field.spans.and_then(|(store, _)| read.groups.get(&(child / store.units_per_group))).map(|group| (group.as_ref(), child));
+            field.spans.and_then(|(store, _)| read.groups.get(&(chunk / store.units_per_group))).map(|group| (group.as_ref(), chunk));
 
          build_highlight(field, None, matches, request, true, group)
       });
@@ -550,14 +550,14 @@ pub async fn list_passages(input: &PassageInput<'_>, read: &PassageReads<'_>) ->
       passage.highlights = Some(built.filter_map(Result::transpose).collect::<Result<Vec<_>>>()?);
    }
 
-   Ok(HitPassages { children: range.end - range.start, matched, median, best })
+   Ok(HitPassages { chunks: range.end - range.start, matched, median, best })
 }
 
-/// A child's matches in a field variant, as `build_highlight` takes them: each position
+/// A chunk's matches in a field variant, as `build_highlight` takes them: each position
 /// that holds a form of a word, with the word's index and the form's.
-fn list_child_matches(
+fn list_chunk_matches(
    field: &HighlightField<'_>,
-   child: u32,
+   chunk: u32,
    request: &[TokenPosition],
    read: &HashMap<(&str, &str), (u32, &SelectedPostings)>,
 ) -> Vec<(u32, u32, usize)> {
@@ -568,7 +568,7 @@ fn list_child_matches(
          let Some((_, postings)) = read.get(&(field.field_variant.as_str(), token.as_str())) else {
             continue;
          };
-         let Ok(index) = postings.ordinals.binary_search(&child) else {
+         let Ok(index) = postings.ordinals.binary_search(&chunk) else {
             continue;
          };
 

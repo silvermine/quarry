@@ -27,9 +27,9 @@ pub struct PhraseCandidate {
    pub segment: Arc<SegmentState>,
    pub ordinal: u32,
 
-   /// The document's best child: when set, phrase matching reads only that child, where
+   /// The document's best chunk: when set, phrase matching reads only that chunk, where
    /// the query's words matched best (docs/ranking.md#phrase-rescore).
-   pub child_index: Option<u32>,
+   pub chunk_index: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,16 +104,16 @@ pub(crate) fn get_pair_proximity(cost: f64, max_gap: f64) -> f64 {
 /// share one read.
 const PREFETCH_GAP_BYTES: u64 = 4096;
 
-pub(crate) fn get_candidate_range(candidate: &PhraseCandidate, is_child: bool) -> OrdinalRange {
-   if !is_child {
+pub(crate) fn get_candidate_range(candidate: &PhraseCandidate, is_chunk: bool) -> OrdinalRange {
+   if !is_chunk {
       return OrdinalRange { start: candidate.ordinal, end: candidate.ordinal + 1 };
    }
 
-   let range = candidate.segment.get_child_range(candidate.ordinal);
+   let range = candidate.segment.get_chunk_range(candidate.ordinal);
 
-   match candidate.child_index {
+   match candidate.chunk_index {
       None => OrdinalRange { start: range.start, end: range.end },
-      Some(child) => OrdinalRange { start: range.start + child, end: range.start + child + 1 },
+      Some(chunk) => OrdinalRange { start: range.start + chunk, end: range.start + chunk + 1 },
    }
 }
 
@@ -346,10 +346,10 @@ type UnitList = Vec<(u32, UnitPositions)>;
 
 type UnitSlice = [(u32, UnitPositions)];
 
-/// One word of a pair in one positioned field: whether that field indexes children, and
+/// One word of a pair in one positioned field: whether that field indexes chunks, and
 /// the window's terms (field variant and token) for each of the word's alternatives.
 struct WindowWord {
-   is_child: bool,
+   is_chunk: bool,
    terms: Vec<usize>,
 }
 
@@ -387,7 +387,7 @@ struct PlanBuilder<'a> {
 }
 
 impl<'a> PlanBuilder<'a> {
-   fn add_word(&mut self, field_variant: &str, is_child: bool, tokens: &'a [String]) -> usize {
+   fn add_word(&mut self, field_variant: &str, is_chunk: bool, tokens: &'a [String]) -> usize {
       if let Some(&index) = self.word_index.get(&(field_variant.to_string(), tokens)) {
          return index;
       }
@@ -402,7 +402,7 @@ impl<'a> PlanBuilder<'a> {
          })
          .collect();
 
-      self.words.push(WindowWord { is_child, terms });
+      self.words.push(WindowWord { is_chunk, terms });
       self.word_index.insert((field_variant.to_string(), tokens), self.words.len() - 1);
       self.words.len() - 1
    }
@@ -437,9 +437,9 @@ fn plan_window<'a>(pairs: &'a [PhrasePair], schema: &IndexSchema, request: &Norm
          };
 
          let field_variant = format!("{}.{}", name, pair.variant);
-         let is_child = field.unit == Unit::Child;
-         let first = builder.add_word(&field_variant, is_child, &pair.first);
-         let second = builder.add_word(&field_variant, is_child, &pair.second);
+         let is_chunk = field.unit == Unit::Chunk;
+         let first = builder.add_word(&field_variant, is_chunk, &pair.first);
+         let second = builder.add_word(&field_variant, is_chunk, &pair.second);
 
          fields.push(PairField { first, second, share: get_field_weight(field, &field_variant, &pair.variant, request) });
       }
@@ -646,11 +646,11 @@ fn merge_units(lists: &[&UnitList]) -> UnitList {
    ordinals.into_iter().enumerate().map(|(index, unit)| (unit, UnitPositions { group: group.clone(), index })).collect()
 }
 
-/// List the candidates' unit ranges, for document or child units: ascending, without
+/// List the candidates' unit ranges, for document or chunk units: ascending, without
 /// empty ones.
-fn list_candidate_ranges(members: &[&PhraseCandidate], is_child: bool) -> Vec<OrdinalRange> {
+fn list_candidate_ranges(members: &[&PhraseCandidate], is_chunk: bool) -> Vec<OrdinalRange> {
    let mut ranges: Vec<OrdinalRange> =
-      members.iter().map(|member| get_candidate_range(member, is_child)).filter(|range| range.start < range.end).collect();
+      members.iter().map(|member| get_candidate_range(member, is_chunk)).filter(|range| range.start < range.end).collect();
 
    ranges.sort_unstable_by_key(|range| range.start);
    ranges
@@ -663,27 +663,27 @@ async fn read_segment_words(
    plan: &WindowPlan<'_>,
    members: &[&PhraseCandidate],
 ) -> Result<Vec<Option<SegmentWord>>> {
-   let child_terms: Vec<bool> = {
-      let mut is_child = vec![false; plan.terms.len()];
+   let chunk_terms: Vec<bool> = {
+      let mut is_chunk = vec![false; plan.terms.len()];
 
-      for word in plan.words.iter().filter(|word| word.is_child) {
+      for word in plan.words.iter().filter(|word| word.is_chunk) {
          for &term in &word.terms {
-            is_child[term] = true;
+            is_chunk[term] = true;
          }
       }
-      is_child
+      is_chunk
    };
-   let has_children = child_terms.iter().any(|&is_child| is_child);
+   let has_chunks = chunk_terms.iter().any(|&is_chunk| is_chunk);
    let document_ranges = list_candidate_ranges(members, false);
-   let child_ranges = if has_children { list_candidate_ranges(members, true) } else { Vec::new() };
-   let (document_ranges, child_ranges) = (&document_ranges, &child_ranges);
+   let chunk_ranges = if has_chunks { list_candidate_ranges(members, true) } else { Vec::new() };
+   let (document_ranges, chunk_ranges) = (&document_ranges, &chunk_ranges);
 
-   let reads = try_join_all(plan.terms.iter().zip(&child_terms).map(|((field_variant, token), &is_child)| async move {
+   let reads = try_join_all(plan.terms.iter().zip(&chunk_terms).map(|((field_variant, token), &is_chunk)| async move {
       let Some(entry) = segment.reader.find_term(get_term_key(field_variant, token, 0)).await? else {
          return Ok::<_, QuarryError>(None);
       };
 
-      let units = read_term_units(segment, &entry, if is_child { child_ranges } else { document_ranges }).await?;
+      let units = read_term_units(segment, &entry, if is_chunk { chunk_ranges } else { document_ranges }).await?;
 
       Ok(Some((entry.document_frequency, Arc::new(units))))
    }))
@@ -751,9 +751,9 @@ struct SegmentScorer {
 impl SegmentScorer {
    fn new(segment: &SegmentState, plan: &WindowPlan<'_>, words: Vec<Option<SegmentWord>>, mode: PhraseMode) -> SegmentScorer {
       let doc_count = segment.reader.entry.doc_count;
-      let child_count = if doc_count > 0 { segment.get_child_range(doc_count - 1).end } else { 0 };
+      let chunk_count = if doc_count > 0 { segment.get_chunk_range(doc_count - 1).end } else { 0 };
       let get_weight = |field: &PairField| {
-         let units = if plan.words[field.first].is_child { child_count } else { doc_count } as f64;
+         let units = if plan.words[field.first].is_chunk { chunk_count } else { doc_count } as f64;
 
          match (&words[field.first], &words[field.second]) {
             (Some(first), Some(second)) => {
@@ -774,14 +774,14 @@ impl SegmentScorer {
    /// segment's field holds the word in none of its forms.
    fn list_word_units<'a>(&'a self, candidate: &PhraseCandidate, plan: &WindowPlan<'_>) -> Vec<Option<&'a UnitSlice>> {
       let document_range = get_candidate_range(candidate, false);
-      let child_range = get_candidate_range(candidate, true);
+      let chunk_range = get_candidate_range(candidate, true);
 
       plan
          .words
          .iter()
          .zip(&self.words)
          .map(|(word, held)| {
-            let range = if word.is_child { child_range } else { document_range };
+            let range = if word.is_chunk { chunk_range } else { document_range };
 
             held.as_ref().filter(|_| range.start < range.end).map(|held| list_units_in(&held.units, range))
          })
@@ -839,7 +839,7 @@ impl SegmentScorer {
 
    /// A candidate's phrase bonus (adjacent mode): (phraseWeight x matchedPairs) /
    /// totalPairs, where a pair matches when, in any searched positions-enabled field, the
-   /// second word follows the first within one step within one value or one child, and
+   /// second word follows the first within one step within one value or one chunk, and
    /// counts as the largest share among the fields where it matches.
    fn get_phrase_bonus(&self, candidate: &PhraseCandidate, plan: &WindowPlan<'_>, request: &NormalizedRequest) -> f64 {
       let units = self.list_word_units(candidate, plan);

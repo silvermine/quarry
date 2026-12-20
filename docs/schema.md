@@ -35,7 +35,7 @@ phrase rescoring to reach it. A pair of adjacent common words is rare enough to 
 weight. [Ranking](ranking.md#pair-terms) specifies how common words are chosen and how
 queries form pair tokens.
 
-The schema also names how child entries collapse into their documents (collapse), the
+The schema also names how chunk entries collapse into their documents (collapse), the
 tie-break fields for the final order, optional score adjustments such as recency, and
 defaults for query-time parameters. Every value in the example below shows one possible
 schema, not engine behavior.
@@ -99,7 +99,7 @@ with two attributes.
       },
       "content": {
          "kind": "text",
-         "unit": "child",
+         "unit": "chunk",
          "variants": {
             "exact": { "weight": 1.0, "positions": true, "exact": true },
             "loose": { "weight": 0.5 },
@@ -111,7 +111,7 @@ with two attributes.
       "site": { "kind": "keyword", "fast": true, "indexed": true },
       "chunkVector": {
          "kind": "vector",
-         "unit": "child",
+         "unit": "chunk",
          "dims": 1024,
          "partitioning": { "minRows": 50000, "maxPartitions": 768, "kmeansPasses": 4 }
       },
@@ -127,7 +127,7 @@ with two attributes.
    },
    "stored": [ "title", "url", "contentType", "snippet" ],
    "bm25": { "k1": 1.2, "b": 0.5 },
-   "collapse": { "key": "document", "aggregate": "max", "breadthBonus": { "perExtraChild": 0.0, "cap": 0.0 } },
+   "collapse": { "key": "document", "aggregate": "max", "breadthBonus": { "perExtraChunk": 0.0, "cap": 0.0 } },
    "tieBreak": [ { "field": "publicationDate", "order": "desc" } ],
    "adjustments": {
       "recency": {
@@ -160,7 +160,7 @@ match `[a-z][a-z0-9_]*`. Names that begin with an underscore are reserved for th
 
 | Option | Applies to | Meaning |
 | --- | --- | --- |
-| `unit` | `text`, `vector` | `document` or `child`; see [units](#units-documents-and-children) |
+| `unit` | `text`, `vector` | `document` or `chunk`; see [units](#units-documents-and-chunks) |
 | `variants` | `text` | Map of variant name to its options |
 | `weight` | text variant | Default query-time weight of the variant |
 | `positions` | text variant | `true` to store [positions](formats/lexical.md#positions-bsps) for phrase rescoring; default `false` |
@@ -188,25 +188,25 @@ match `[a-z][a-z0-9_]*`. Names that begin with an underscore are reserved for th
 A schema declares at most one `permission` field. An index whose schema declares none has
 no document-level security.
 
-## Units: documents and children
+## Units: documents and chunks
 
-`unit` is `document` (one value per document) or `child` (one value per child entry, such
-as a passage). A document lists its children in its upsert operation. Each child has a
-`key` that is unique within the document and an `anchor` for deep links
+`unit` is `document` (one value per document) or `chunk` (one value per chunk entry, such
+as a passage). A document lists its chunks in its upsert operation. Each chunk has a `key`
+that is unique within the document and an `anchor` for deep links
 ([producers](producers.md)).
 
-Child-unit text fields index [child ordinals](formats/README.md#ordinals), so their
-impacts are computed per child, and *N* and df count children. Child-unit vector fields
-store one row per child. At query time the collector collapses children into their
-documents. A document's score from child-unit fields is the score of its best child,
-optionally increased by a bounded breadth bonus. The result reports the best child, so a
-caller can link directly to it ([ranking](ranking.md#document-and-child-scores)). The
-collector collapses children during collection; it does not truncate a child-ranked list
+Chunk-unit text fields index [chunk ordinals](formats/README.md#ordinals), so their
+impacts are computed per chunk, and *N* and df count chunks. Chunk-unit vector fields
+store one row per chunk. At query time the collector collapses chunks into their
+documents. A document's score from chunk-unit fields is the score of its best chunk,
+optionally increased by a bounded breadth bonus. The result reports the best chunk, so a
+caller can link directly to it ([ranking](ranking.md#document-and-chunk-scores)). The
+collector collapses chunks during collection; it does not truncate a chunk-ranked list
 afterward. This guarantees that a request for *k* results returns *k* distinct documents.
 
 The breadth bonus has a query-time cost. When its `cap` is greater than 0, a query does no
 term skipping and no block skipping. It reads every necessary posting list whole and
-scores every posting, because a child too weak to matter alone can still increase the
+scores every posting, because a chunk too weak to matter alone can still increase the
 bonus of its document ([ranking](ranking.md#why-the-result-is-exact)). Skipping applies
 only when `cap` is 0, the default.
 
@@ -214,9 +214,9 @@ only when `cap` is 0, the default.
 
 | Key | Meaning |
 | --- | --- |
-| `stored` | Names of the values kept in the [document store](formats/document-store.md) for display. The values come from each operation's `stored` object, and the names need not be declared fields |
+| `stored` | Names of the values kept in the [document store](formats/document-store.md) for display. The values come from each operation's `stored` object, and the names need not be declared fields, but cannot be `ord`, `id`, `chunks`, or `children` ([validation](#validation)) |
 | `bm25` | `k1` (default 1.2) and `b` (default 0.5), included in impacts at build time; a text variant can override either ([field options](#field-options)). The `b` default normalizes length less than the textbook 0.75, so a long passage that holds the query does not rank below short fields that only mention its words |
-| `collapse` | `key` (`document`, the unit children fold into), `aggregate` (`max`: a document's child score is its best child's), and `breadthBonus` (`perExtraChild` and `cap`: a multiplier of 1 + min(`cap`, `perExtraChild` × (matching children − 1)) on the best child's score; zeros disable it; a `cap` above 0 loosens pruning, since bounds grow by 1 + `cap`) |
+| `collapse` | `key` (`document`, the unit chunks fold into), `aggregate` (`max`: a document's chunk score is its best chunk's), and `breadthBonus` (`perExtraChunk` and `cap`: a multiplier of 1 + min(`cap`, `perExtraChunk` × (matching chunks − 1)) on the best chunk's score; zeros disable it; a `cap` above 0 decreases pruning, since bounds grow by 1 + `cap`) |
 | `tieBreak` | `date` or `number` fields declared `fast: true`, each with `order` `asc` or `desc`, that order documents with equal scores before the final tie-break on document `id` |
 | `adjustments.recency` | A score multiplier of max(`floor`, 0.5 ^ (age / `halfLifeDays`)), with age in days from the document's date `field` to the epoch's `createdAt`. It applies to documents that match `appliesTo`, a condition (`field` and `anyOf`) on a keyword field |
 | `queryDefaults` | Defaults for request parameters: `k` (results per page), `rescoreWindow` (phrase rescore candidates), `rrfK` (the reciprocal rank fusion constant), `vectorScanTarget` (vector rows to scan), `vectorOversample` (8) and `vectorRowsPerDocument` (4) (vector rows to rescore), `vectorBreadthDecay` (0; [Ranking](ranking.md#vector-retrieval)), `phraseWeight`, `phraseMode` (`adjacent` or `proximity`), `phraseEnabled` (`true`), `phraseMaxGap` (4), `phraseInOrderShare` (0.25), `phraseMaxEmptyBetween` (0, from 0 to 8), `phraseFieldWeighted` (`false`), `match` (`loose`, `exactFirst`, `exactWordsFirst`, or `exact`; any but `loose` needs an `exact` variant), `lexicalWeight` and `vectorWeight` (1), `depth`, `vectorDepth` (none by default; [Query](query.md#depth)), `fusionMethod` (`rrf`, `minMax`, `zScore`, or `scoreShare`, default `rrf`; [Ranking](ranking.md#fusion)), `shareExponent` (1, greater than 0), `belowFloor` (`drop` or `nearest`, default `drop`), `unknownWord` (none by default; [Ranking](ranking.md#unknown-words)), `synonymsEnabled` (`true`), `fieldMatch` ([Ranking](ranking.md#field-matching)), `minimumShouldMatch` ([Word rules](query.md#word-rules)), `recency` (a recency rule that replaces `adjustments.recency`; none by default; [Ranking](ranking.md#recency-rules)), `synonymWeight` (0.5), `commonWords` (`score` or `pairs`, default `pairs`), `commonWordsShare` (0.2; see [Ranking](ranking.md#leaving-common-words-to-their-pairs)), and `maxExpansions` (16, the maximum number of alternatives that one matched term contributes; see [Synonyms](synonyms.md)) |
@@ -265,7 +265,12 @@ validated against the same limits ([query execution](query.md#request)):
      pair variant. A pair variant cannot have `positions`, because a pair token carries no
      word order that phrase rescoring can check. Only a pair variant can have
      `maxEmptyBetween`.
-   * `breadthBonus.perExtraChild` and `breadthBonus.cap` are finite and at least 0.
+   * `breadthBonus.perExtraChunk` and `breadthBonus.cap` are finite and at least 0.
+   * No `stored` name is `ord`, `id`, `chunks`, or `children`. A
+     [document store row](formats/document-store.md#row-groups) holds these keys itself,
+     beside the stored values, so a stored value with such a name would collide with them.
+     An index whose schema breaks this rule is still read, but no producer can send that
+     schema again.
    * Every field named in `tieBreak`, in `adjustments.recency.field`, or in
      `adjustments.recency.appliesTo` is declared `fast: true`. A `tieBreak` field is a
      `date` or `number` field, the recency `field` is a `date` field, and the `appliesTo`
@@ -296,9 +301,12 @@ builder builds it as one or more new base segments under the new schema.
 Every other transaction is validated against the live schema as its operations are
 written. Its commit record names that schema by its `schemaHash`: `sha256:` and the
 hexadecimal SHA-256 digest of the schema's canonical JSON, in the
-[JSON Canonicalization Scheme][rfc8785]. A builder rejects (quarantines) a transaction
-whose hash differs from the manifest's. This occurs when the schema changed while the
-transaction was open.
+[JSON Canonicalization Scheme][rfc8785]. The hash writes `"unit": "chunk"` as `"child"`
+and `perExtraChunk` as `perExtraChild`, the names before version 0.9, so the hash of an
+existing index does not change
+([names before "chunk"](formats/README.md#names-before-chunk)). A builder rejects
+(quarantines) a transaction whose hash differs from the manifest's. This occurs when the
+schema changed while the transaction was open.
 
 A change to a stored default, such as a variant's `weight` or a `queryDefaults` value,
 therefore also needs a replace. To try a different value without a replace, send the value

@@ -179,7 +179,7 @@ the index needs them:
 
    * The manifest.
    * Each segment's [metadata](formats/README.md#segment-metadata): one object that holds
-     the dictionary index, the vector partition directories, the child map, the permission
+     the dictionary index, the vector partition directories, the chunk map, the permission
      index and string table, and the row group offsets.
    * Recently used dictionary blocks.
 
@@ -202,7 +202,7 @@ Thrashing costs latency, never correctness.
 
 ## The block model
 
-All index data is divided into blocks. A block is a chunk of bytes, stored as its own
+All index data is divided into blocks. A block is a run of bytes, stored as its own
 object or as a byte range inside a larger object. Two rules keep the design simple:
 
    * **A block is immutable.** After it is written, it never changes. An update creates
@@ -244,7 +244,7 @@ Blocks are grouped into segments, and segments into epochs:
 
    * A **segment** is a self-contained miniature index over its own documents. It has its
      own term dictionary, postings, positions, fast-value columns, vectors, document
-     store, permission index and groups, child map, and document ID map. It has its own
+     store, permission index and groups, chunk map, and document ID map. It has its own
      dense ordinal space that starts at 0. The manifest gives each segment an `ordBase`,
      so the index-wide ordinal of a document is `ordBase` plus its local ordinal. A
      **base** segment holds most of an index. **Delta** segments hold the documents that
@@ -345,7 +345,7 @@ core, wakes builders.
 | `formats` | Encoding and decoding of every binary and JSON object: the file header, varints, term keys, KSUIDs, checksums, the dictionaries, postings, positions, fast values, vector matrices, row map, partition directory, segment metadata, document store, document ID map, delete versions, permission index and groups, and tombstones | [Format conventions](formats/README.md) and the documents under [formats](formats/README.md) |
 | `manifest` | The manifest model and its rules, the state object, the commit log, settings and their validation, and the reader protocol for finding and pinning an epoch | [Manifest](formats/manifest.md), [builder](builder.md), and [query](query.md) |
 | `query` | The search and get entry points: request validation and defaults, planning, dependent rounds, lexical retrieval and skipping, vector retrieval, fusion, phrase rescore, recency, pins, final ordering, facets, field collapse, highlight positions, and the document-store page read | [Query execution](query.md) and [ranking](ranking.md) |
-| `query/collector` | The document-keyed top-*k* collector: eligibility (tombstones, filters, and the permission predicate), child-to-parent collapse, the floor θ, and tie-breaks | [Ranking](ranking.md) and [permissions](formats/permissions.md) |
+| `query/collector` | The document-keyed top-*k* collector: eligibility (tombstones, filters, and the permission predicate), chunk-to-parent collapse, the floor θ, and tie-breaks | [Ranking](ranking.md) and [permissions](formats/permissions.md) |
 | `build` | The build entry point: the builder loop, rebuild, merge, delta, advance, and rollback epochs, the watermark and its window, settings order, claims and failed claims, back-pressure, the version rule, quarantine, segment writing, partition build, mirroring, and commit | [Builder](builder.md) and [producers](producers.md) |
 | `gc` | The collection entry point: the retention set, gc markers, grace periods, the deletion of log entries, data objects, claims, reports, commit records and their parts, and orphaned parts folders, and the daily serving-tier sweep | [Garbage collection](garbage-collection.md) |
 | `cache` | The raw-block LRU, the parsed-object cache, hot-index admission, resident structures, range coalescing, and tier fallback | This document |

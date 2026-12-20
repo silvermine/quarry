@@ -103,7 +103,7 @@ indexes/{indexId}/
       meta.bin                               segment metadata: the sections below marked * (BSMB)
       *dict/index.bin                        dictionary index: each block's key range (BSDX); * in deltas
       dict/blocks.bin                        term dictionary blocks, back to back (BSDI)
-      *children.bin                          child map (BSCM)
+      *chunks.bin                            chunk map (BSCM)
       idmap.bin                              document ID map (BSIM)
       post/{nnnn}.bin                        posting files of about 8 MB (BSPO)
       pos/{nnnn}.bin                         position files (BSPS)
@@ -117,8 +117,8 @@ indexes/{indexId}/
       *doc/offsets.bin                       each row group's byte range in doc/rows.bin (BSRO)
       doc/spans.bin                          span groups of document-unit fields (BSSN)
       *doc/span-offsets.bin                  each span group's byte range in doc/spans.bin (BSRO)
-      doc/child-spans.bin                    span groups of child-unit fields (BSSN)
-      *doc/child-span-offsets.bin            each span group's byte range in doc/child-spans.bin (BSRO)
+      doc/chunk-spans.bin                    span groups of chunk-unit fields (BSSN)
+      *doc/chunk-span-offsets.bin            each span group's byte range in doc/chunk-spans.bin (BSRO)
       src/{nnnn}.json.gz                     source rows, read only by merges (durable tier only)
       *aud/index.bin                         permission index: the audience groups (BSPX)
       aud/groups.bin                         audience records and document bitmaps (BSPG)
@@ -147,7 +147,7 @@ table tells where each object is specified:
 | Dictionaries, postings, positions | [Lexical formats](formats/lexical.md) |
 | Fast-value columns and string tables | [Fast values](formats/fast-values.md) |
 | Vector matrices, row map, partition directory | [Vectors](formats/vectors.md) |
-| Document store, ID map, child map, delete versions | [Document store](formats/document-store.md) |
+| Document store, ID map, chunk map, delete versions | [Document store](formats/document-store.md) |
 | Permission index, groups, and string table | [Permissions](formats/permissions.md) |
 | Tombstone bitmaps | [Tombstones](formats/tombstones.md) |
 

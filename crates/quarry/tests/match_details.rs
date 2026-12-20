@@ -25,7 +25,7 @@ fn get_schema() -> Value {
             "kind": "text",
             "variants": { "exact": { "weight": 1.0, "positions": true, "wordCounts": true, "valueGap": 2 } },
          },
-         "body": { "kind": "text", "unit": "child", "variants": { "exact": { "weight": 1.0, "positions": true } } },
+         "body": { "kind": "text", "unit": "chunk", "variants": { "exact": { "weight": 1.0, "positions": true } } },
          "titleVector": { "kind": "vector", "unit": "document", "dims": DIMS },
       },
    })
@@ -47,7 +47,7 @@ fn get_documents() -> Vec<Value> {
             "phrases": { "exact": [ "night", "ferry", null, null, "harbor", "ferry", "returns" ] },
          },
          "vectors": { "titleVector": get_vector(0) },
-         "children": [
+         "chunks": [
             { "key": "p0", "fields": { "body": { "exact": [ "the", "ferry", "returns", "to", "harbor" ] } } },
             { "key": "p1", "fields": { "body": { "exact": [ "quiet", "water" ] } } },
          ],
@@ -150,10 +150,10 @@ async fn measures_each_field_and_reports_the_weights_once() {
 
    assert_eq!((phrases["similarity"].clone(), phrases["value"].clone()), (json!(1.0), json!(1)));
 
-   // The best child holds every word, and only "ferry returns" are in order.
+   // The best chunk holds every word, and only "ferry returns" are in order.
    let body = get_field(&fields, "body");
 
-   assert_eq!((body["child"].clone(), body["coverage"].clone(), body["inOrder"].clone()), (json!(0), json!(1.0), json!(0.5)));
+   assert_eq!((body["chunk"].clone(), body["coverage"].clone(), body["inOrder"].clone()), (json!(0), json!(1.0), json!(0.5)));
    assert!(body.get("similarity").is_none());
 
    // A title with only the commonest word covers only its weight.
@@ -253,7 +253,7 @@ fn get_variant_schema() -> Value {
                "stem": { "weight": 1.0, "positions": true },
             },
          },
-         "body": { "kind": "text", "unit": "child", "variants": { "exact": { "weight": 1.0, "positions": true } } },
+         "body": { "kind": "text", "unit": "chunk", "variants": { "exact": { "weight": 1.0, "positions": true } } },
       },
    })
 }
@@ -270,7 +270,7 @@ async fn build_two_segments() -> Engine {
    let mut replace = producer.begin_replace("test", Some(parse_index_schema(get_variant_schema()).unwrap()), Some(1)).await.unwrap();
    let mut base = make_titled("base", &["running", "fast", "ferry"], &["run", "fast", "ferry"]);
 
-   base["children"] = json!([ { "key": "p0", "fields": { "body": { "exact": [ "fast" ] } } } ]);
+   base["chunks"] = json!([ { "key": "p0", "fields": { "body": { "exact": [ "fast" ] } } } ]);
    replace.upsert_value(&base, Some(1)).unwrap();
 
    for index in 0..30 {
@@ -329,7 +329,7 @@ async fn weights_sum_every_segment_and_a_limited_word_keeps_its_joined_forms() {
 }
 
 #[tokio::test]
-async fn alternatives_long_requests_and_child_fields_follow_their_own_rules() {
+async fn alternatives_long_requests_and_chunk_fields_follow_their_own_rules() {
    let engine = build_two_segments().await;
    let mut tokens = vec![json!(["ferry", "ferries"])];
 
@@ -346,7 +346,7 @@ async fn alternatives_long_requests_and_child_fields_follow_their_own_rules() {
    let response = search(&engine, request).await;
    let summary = serde_json::to_value(&response.match_details).unwrap();
 
-   // A child-unit field counts children: one of one holds "fast".
+   // A chunk-unit field counts chunks: one of one holds "fast".
    assert_near(&summary["words"][0]["weights"]["body.exact"], get_idf(1.0, 1.0), 1e-12);
    assert_eq!(get_field(&get_fields(&response, "base"), "body")["coverage"], json!(1.0));
 }

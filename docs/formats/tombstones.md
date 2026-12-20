@@ -17,8 +17,8 @@ standard format, so the file has no Quarry [file header](README.md#file-header).
 Tombstone files are stored at `tombstones/{ksuid}/{segmentId}.roar`. Each builder attempt
 that writes tombstone files has its own folder, so two attempts never write the same name.
 For each segment that has tombstones, the `tombstones` map of the manifest gives the key
-of the file, the number of tombstoned documents (`count`), and the number of children that
-those documents have (`childCount`) ([manifest](manifest.md#tombstone-entries)).
+of the file, the number of tombstoned documents (`count`), and the number of chunks that
+those documents have (`chunkCount`) ([manifest](manifest.md#tombstone-entries)).
 
 ## Rules
 
@@ -33,7 +33,7 @@ those documents have (`childCount`) ([manifest](manifest.md#tombstone-entries)).
    * The collector drops a candidate whose ordinal is set, in the same step as filters and
      the permission predicate. Vector retrieval skips the rows of the document before its
      Hamming selection ([ranking](../ranking.md#vector-retrieval)).
-   * `stats.docCount` and `stats.childCount` exclude tombstoned documents and their
-     children ([recomputing stats](manifest.md#recomputing-stats)).
+   * `stats.docCount` and `stats.chunkCount` exclude tombstoned documents and their
+     chunks ([recomputing stats](manifest.md#recomputing-stats)).
 
 [roaring-spec]: https://github.com/RoaringBitmap/RoaringFormatSpec

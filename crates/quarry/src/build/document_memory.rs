@@ -71,12 +71,12 @@ fn audience(audience: &Audience) -> usize {
 
 /// Estimate the memory of a document as a builder holds it.
 pub fn get_document_bytes(document: &SegmentDocument) -> usize {
-   let children = list(&document.children, |child| {
-      text(&child.key)
-         + child.anchor.as_deref().map_or(0, text)
-         + map(&child.text, tokens)
-         + vectors(&child.vectors, &child.vector_rows)
-         + spans(&child.spans)
+   let chunks = list(&document.chunks, |chunk| {
+      text(&chunk.key)
+         + chunk.anchor.as_deref().map_or(0, text)
+         + map(&chunk.text, tokens)
+         + vectors(&chunk.vectors, &chunk.vector_rows)
+         + spans(&chunk.spans)
    });
    let entries =
       list(&document.entries, |entry| list(&entry.audiences, audience) + map(&entry.fields, |values| list(values, |value| text(value))));
@@ -88,7 +88,7 @@ pub fn get_document_bytes(document: &SegmentDocument) -> usize {
       + map(&document.keywords, |values| list(values, |value| text(value)))
       + map(&document.values, |_| 0)
       + vectors(&document.vectors, &document.vector_rows)
-      + children
+      + chunks
       + stored
       + list(&document.audiences, audience)
       + entries
@@ -104,20 +104,20 @@ mod tests {
       let plain = SegmentDocument { id: "a".to_string(), ..SegmentDocument::default() };
       let words: Vec<TokenPosition> = vec![TokenPosition::One("harbor".to_string()); 1000];
       let tokens: Tokens = [("exact".to_string(), words)].into_iter().collect();
-      let child = crate::build::segment_writer::SegmentChild {
+      let chunk = crate::build::segment_writer::SegmentChunk {
          key: "c".to_string(),
          text: [("body".to_string(), tokens.clone())].into_iter().collect(),
          ..Default::default()
       };
       let with_text = SegmentDocument { text: [("title".to_string(), tokens)].into_iter().collect(), ..plain.clone() };
-      let with_child = SegmentDocument { children: vec![child], ..plain.clone() };
+      let with_chunk = SegmentDocument { chunks: vec![chunk], ..plain.clone() };
       let with_stored =
          SegmentDocument { stored: [("doc".to_string(), Value::String("x".repeat(40_000)))].into_iter().collect(), ..plain.clone() };
       let with_vector = SegmentDocument { vectors: [("v".to_string(), vec![0.0; 10_000])].into_iter().collect(), ..plain.clone() };
       let base = get_document_bytes(&plain);
 
       // Each position is 24 bytes, and the word takes a block of 16.
-      for (document, expected) in [(with_text, 40_000), (with_child, 40_000), (with_stored, 40_000), (with_vector, 40_000)] {
+      for (document, expected) in [(with_text, 40_000), (with_chunk, 40_000), (with_stored, 40_000), (with_vector, 40_000)] {
          let extra = get_document_bytes(&document) - base;
 
          assert!((expected..expected + 1_000).contains(&extra), "{extra}");

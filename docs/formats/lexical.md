@@ -64,7 +64,7 @@ that question for every base segment in the same read. A cold worker would also 
 get each filter before the filter saved a read. Delta segments are small, and their
 dictionary reads are few.
 
-**A posting list** is the list, for one token, of every unit (document or child) that
+**A posting list** is the list, for one token, of every unit (document or chunk) that
 contains the token. Quarry stores one extra byte with each entry, the impact. The impact
 is the full relevance score of that token for that unit, calculated one time at build time
 and quantized to an integer from 1 to 255. At query time, the only score arithmetic of the
@@ -164,7 +164,7 @@ reader parses nothing.
 | Offset | Size | Type | Field |
 | --- | --- | --- | --- |
 | 0 | 8 | u64 | Term key |
-| 8 | 4 | u32 | Document frequency in this segment: the number of units (documents or children) with at least one posting |
+| 8 | 4 | u32 | Document frequency in this segment: the number of units (documents or chunks) with at least one posting |
 | 12 | 1 | u8 | Maximum impact of any posting for the term |
 | 13 | 1 | u8 | Flags: bit 0 set for a blocked list; bit 1 set when the term has positions; other bits 0 |
 | 14 | 2 | u16 | Posting file index into the segment's `postings` list |
@@ -247,7 +247,7 @@ is larger than about 8 MB. The builder then starts the next file. The record cou
 header is the number of posting lists in the file.
 
 The ordinals in a list are segment-local document ordinals, or
-[child ordinals](README.md#ordinals) for a child-unit field. They are strictly ascending.
+[chunk ordinals](README.md#ordinals) for a chunk-unit field. They are strictly ascending.
 The impact of every posting is between 1 and 255.
 
 ### Unblocked lists
@@ -329,8 +329,8 @@ s(t,d) = \mathrm{idf}(t)\cdot\frac{\mathrm{tf}(t,d)\,(k_1 + 1)}{\mathrm{tf}(t,d)
 
 The terms are:
 
-   * *N* and df count units: documents for a document-unit field, children for a
-     child-unit field. df(*t*) is the number of units with at least one occurrence of *t*
+   * *N* and df count units: documents for a document-unit field, chunks for a
+     chunk-unit field. df(*t*) is the number of units with at least one occurrence of *t*
      in the field variant.
    * tf(*t*, *d*) is the number of positions that hold *t* in the field variant of unit
      *d*.
@@ -363,7 +363,7 @@ its own units. It chooses the common words of each pair variant from its own uni
 **The delta rule.** A delta build cannot see the postings of the whole index, so it uses
 index-wide statistics from the parent manifest:
 
-   * *N* is the parent's `stats.docCount` (or `stats.childCount` for a child-unit field),
+   * *N* is the parent's `stats.docCount` (or `stats.chunkCount` for a chunk-unit field),
      which counts only live documents.
    * df is the sum of the df of every existing segment for the term, plus the df of the
      delta.
@@ -390,7 +390,7 @@ For each posting in its block, in posting order, a group holds a varint count *c
 *c* varint position deltas. The first delta is the position itself, and each other delta
 is the gap from the previous position. Positions are 0-based
 [token position](../producers.md#token-positions) indexes within one field value, or, for
-a child-unit field, within one child.
+a chunk-unit field, within one chunk.
 
 ```text
 group[j]   for each posting in block j:
@@ -404,8 +404,8 @@ To check a candidate of a document-unit field:
    2. Get that one group.
    3. Read through the group to the posting of the candidate.
 
-For a child-unit field, the children of the candidate document are child ordinals
-firstChild[*d*] to firstChild[*d* + 1] − 1, and they can be in more than one block. Get
-the group of every block whose ordinal range intersects that child range. The ordinal
+For a chunk-unit field, the chunks of the candidate document are chunk ordinals
+firstChunk[*d*] to firstChunk[*d* + 1] − 1, and they can be in more than one block. Get
+the group of every block whose ordinal range intersects that chunk range. The ordinal
 range of a block starts after the last ordinal of the previous block and ends at its own
 last ordinal, inclusive.

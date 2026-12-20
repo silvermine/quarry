@@ -1,6 +1,6 @@
 //! Property checks of the order of passages (docs/query.md#passages), over many generated
-//! cases in one index with the default BM25: queries of 2 to 6 words, children much
-//! shorter and much longer than the average child, query words that no child holds, and
+//! cases in one index with the default BM25: queries of 2 to 6 words, chunks much
+//! shorter and much longer than the average chunk, query words that no chunk holds, and
 //! three layouts: one field variant, two variants of one field with different IDF, and two
 //! fields.
 
@@ -79,7 +79,7 @@ fn add_filler(random: &mut Random, words: &mut Vec<String>, count: usize) {
 
 /// The words of the given parts, each part a run of words kept together, with filler
 /// before, between, and after the parts, so that no two parts are neighbors. Half are
-/// long, with about 80 more words of filler; the average child of the index has about 15.
+/// long, with about 80 more words of filler; the average chunk of the index has about 15.
 fn lay_out(random: &mut Random, parts: &[Vec<String>]) -> Vec<String> {
    let pad = if random.is_one_in(2) { 80 / (parts.len() + 1) } else { 1 };
    let mut words = Vec::new();
@@ -94,22 +94,22 @@ fn lay_out(random: &mut Random, parts: &[Vec<String>]) -> Vec<String> {
    words
 }
 
-/// What one child holds: its parts in `body`, whether `body.exact` holds the other form of
+/// What one chunk holds: its parts in `body`, whether `body.exact` holds the other form of
 /// each query word, and its parts in `side`, with the `Fields` layout.
-struct Child {
+struct Chunk {
    key: &'static str,
    body: Vec<Vec<String>>,
    is_other_form: bool,
    side: Vec<Vec<String>>,
 }
 
-impl Child {
-   fn new(key: &'static str, body: Vec<Vec<String>>) -> Child {
-      Child { key, body, is_other_form: false, side: Vec::new() }
+impl Chunk {
+   fn new(key: &'static str, body: Vec<Vec<String>>) -> Chunk {
+      Chunk { key, body, is_other_form: false, side: Vec::new() }
    }
 
-   fn with_side(self, side: Vec<Vec<String>>) -> Child {
-      Child { side, ..self }
+   fn with_side(self, side: Vec<Vec<String>>) -> Chunk {
+      Chunk { side, ..self }
    }
 
    fn to_json(&self, random: &mut Random, layout: Layout) -> Value {
@@ -139,14 +139,14 @@ fn scatter(words: &[String], count: usize) -> Vec<Vec<String>> {
    (0..count).flat_map(|_| words.iter().rev().map(|word| vec![word.clone()])).collect()
 }
 
-/// Background documents set the IDF: common words in most children, and in `body.stem`
-/// one query word of a random case in each child, so that the stems of the query words are
+/// Background documents set the IDF: common words in most chunks, and in `body.stem`
+/// one query word of a random case in each chunk, so that the stems of the query words are
 /// more common than their exact forms.
 fn make_background(random: &mut Random) -> Vec<Value> {
    (0..300)
       .map(|index| {
-         let children: Vec<Value> = (0..4)
-            .map(|child| {
+         let chunks: Vec<Value> = (0..4)
+            .map(|chunk| {
                let mut words = Vec::new();
 
                add_filler(random, &mut words, 12);
@@ -158,11 +158,11 @@ fn make_background(random: &mut Random) -> Vec<Value> {
                stem.push(format!("c{}w{}", random.below(4 * CASES * LAYOUTS.len()), random.below(6)));
                add_filler(random, &mut side, 12);
                side.extend(COMMON.iter().map(|word| word.to_string()));
-               json!({ "key": format!("b{child}"), "fields": { "body": { "exact": words, "stem": stem }, "side": { "exact": side } } })
+               json!({ "key": format!("b{chunk}"), "fields": { "body": { "exact": words, "stem": stem }, "side": { "exact": side } } })
             })
             .collect();
 
-         json!({ "id": format!("background{index}"), "fields": { "case": [ "background" ] }, "children": children })
+         json!({ "id": format!("background{index}"), "fields": { "case": [ "background" ] }, "chunks": chunks })
       })
       .collect()
 }
@@ -176,49 +176,49 @@ struct Case {
 }
 
 enum Check {
-   /// This child comes first, and is the only one that holds the whole phrase.
+   /// This chunk comes first, and is the only one that holds the whole phrase.
    WholeFirst(&'static str),
 
-   /// The children come in this order, each before the next.
+   /// The chunks come in this order, each before the next.
    Before(Vec<&'static str>),
 
    /// The order is that of `wordScore`, and `score` is `wordScore`.
    Lexical,
 }
 
-/// Makes one case of a rule: its children, its query, and its check.
-type MakeCase = fn(&mut Random, usize, Layout) -> (Vec<Child>, Vec<String>, Check);
+/// Makes one case of a rule: its chunks, its query, and its check.
+type MakeCase = fn(&mut Random, usize, Layout) -> (Vec<Chunk>, Vec<String>, Check);
 
 fn make_words(case: usize, count: usize) -> Vec<String> {
    (0..count).map(|word| format!("c{case}w{word}")).collect()
 }
 
-/// Rule 1: the whole query as an in-order phrase comes before every child without it,
-/// whatever the repeats, also before a child that holds all but one word as a phrase.
-fn make_whole_case(random: &mut Random, case: usize, _layout: Layout) -> (Vec<Child>, Vec<String>, Check) {
+/// Rule 1: the whole query as an in-order phrase comes before every chunk without it,
+/// whatever the repeats, also before a chunk that holds all but one word as a phrase.
+fn make_whole_case(random: &mut Random, case: usize, _layout: Layout) -> (Vec<Chunk>, Vec<String>, Check) {
    let words = make_words(case, random.between(2, 6));
-   let mut children = vec![Child::new("whole", vec![words.clone()])];
+   let mut chunks = vec![Chunk::new("whole", vec![words.clone()])];
 
    for rival in ["repeats0", "repeats1", "repeats2"] {
       let parts = scatter(&words, random.between(1, 8));
 
-      children.push(Child::new(rival, parts.clone()).with_side(parts));
+      chunks.push(Chunk::new(rival, parts.clone()).with_side(parts));
    }
 
    let mut parts = vec![words[..words.len() - 1].to_vec()];
 
    parts.extend(scatter(&words, random.between(1, 8)));
-   children.push(Child::new("almost", parts.clone()).with_side(parts));
+   chunks.push(Chunk::new("almost", parts.clone()).with_side(parts));
 
-   (children, words, Check::WholeFirst("whole"))
+   (chunks, words, Check::WholeFirst("whole"))
 }
 
-/// Rule 2: of children that hold the same words once each, a longer part of the query as
+/// Rule 2: of chunks that hold the same words once each, a longer part of the query as
 /// a phrase comes before a shorter part inside it, and both come before the words apart.
 /// With two variants, the longer part is at times in the stem only, the exact variant
 /// holding other forms. With two fields, the longer part is in `body` only, and the
 /// shorter part in both fields.
-fn make_part_case(random: &mut Random, case: usize, layout: Layout) -> (Vec<Child>, Vec<String>, Check) {
+fn make_part_case(random: &mut Random, case: usize, layout: Layout) -> (Vec<Chunk>, Vec<String>, Check) {
    let words = make_words(case, random.between(3, 6));
    let shorter = random.between(2, words.len() - 1);
    let parts_of = |length: usize| {
@@ -227,14 +227,14 @@ fn make_part_case(random: &mut Random, case: usize, layout: Layout) -> (Vec<Chil
       parts.extend(scatter(&words[length..], 1));
       parts
    };
-   let mut longer = Child::new("longer", parts_of(shorter + 1));
+   let mut longer = Chunk::new("longer", parts_of(shorter + 1));
 
    longer.is_other_form = matches!(layout, Layout::Variants) && random.is_one_in(2);
 
-   let children = vec![
+   let chunks = vec![
       longer,
-      Child::new("shorter", parts_of(shorter)).with_side(parts_of(shorter)),
-      Child::new("apart", scatter(&words, 1)).with_side(scatter(&words, 1)),
+      Chunk::new("shorter", parts_of(shorter)).with_side(parts_of(shorter)),
+      Chunk::new("apart", scatter(&words, 1)).with_side(scatter(&words, 1)),
    ];
    let mut query = words.clone();
 
@@ -242,12 +242,12 @@ fn make_part_case(random: &mut Random, case: usize, layout: Layout) -> (Vec<Chil
       query.push(format!("c{case}unheld"));
    }
 
-   (children, query, Check::Before(vec!["longer", "shorter", "apart"]))
+   (chunks, query, Check::Before(vec!["longer", "shorter", "apart"]))
 }
 
-/// Rule 3: a child of only very common words, as a run and repeated, never comes before a
-/// child that holds the rare words once each, apart.
-fn make_common_case(random: &mut Random, case: usize, _layout: Layout) -> (Vec<Child>, Vec<String>, Check) {
+/// Rule 3: a chunk of only very common words, as a run and repeated, never comes before a
+/// chunk that holds the rare words once each, apart.
+fn make_common_case(random: &mut Random, case: usize, _layout: Layout) -> (Vec<Chunk>, Vec<String>, Check) {
    let rare = make_words(case, random.between(1, 3));
    let common: Vec<String> = COMMON[..random.between(1, 3)].iter().map(|word| word.to_string()).collect();
    let mut query = Vec::new();
@@ -263,19 +263,19 @@ fn make_common_case(random: &mut Random, case: usize, _layout: Layout) -> (Vec<C
 
    let held_common: Vec<String> = query.iter().filter(|word| common.contains(word)).cloned().collect();
    let repeats: Vec<Vec<String>> = (0..random.between(1, 8)).map(|_| held_common.clone()).collect();
-   let children = vec![Child::new("common", repeats.clone()).with_side(repeats), Child::new("rare", scatter(&rare, 1))];
+   let chunks = vec![Chunk::new("common", repeats.clone()).with_side(repeats), Chunk::new("rare", scatter(&rare, 1))];
 
-   (children, query, Check::Before(vec!["rare", "common"]))
+   (chunks, query, Check::Before(vec!["rare", "common"]))
 }
 
 /// Rule 4: with one word, the order is that of the lexical score.
-fn make_one_word_case(random: &mut Random, case: usize, _layout: Layout) -> (Vec<Child>, Vec<String>, Check) {
+fn make_one_word_case(random: &mut Random, case: usize, _layout: Layout) -> (Vec<Chunk>, Vec<String>, Check) {
    const KEYS: [&str; 5] = ["one0", "one1", "one2", "one3", "one4"];
 
    let word = make_words(case, 1);
-   let children = KEYS.iter().map(|key| Child::new(key, scatter(&word, random.between(1, 8)))).collect();
+   let chunks = KEYS.iter().map(|key| Chunk::new(key, scatter(&word, random.between(1, 8)))).collect();
 
-   (children, word, Check::Lexical)
+   (chunks, word, Check::Lexical)
 }
 
 async fn build(documents: &[Value]) -> Engine {
@@ -284,8 +284,8 @@ async fn build(documents: &[Value]) -> Engine {
    let variant = json!({ "weight": 1.0, "positions": true });
    let schema = json!({
       "fields": {
-         "body": { "kind": "text", "unit": "child", "variants": { "exact": variant, "stem": variant } },
-         "side": { "kind": "text", "unit": "child", "variants": { "exact": variant } },
+         "body": { "kind": "text", "unit": "chunk", "variants": { "exact": variant, "stem": variant } },
+         "side": { "kind": "text", "unit": "chunk", "variants": { "exact": variant } },
          "case": { "kind": "keyword", "fast": true, "indexed": true },
       },
    });
@@ -322,7 +322,7 @@ fn to_request(case: &Case) -> Value {
 
 fn check(case: &Case, passages: &Value) {
    let best = passages["best"].as_array().unwrap();
-   let keys: Vec<&str> = best.iter().map(|passage| passage["child"]["key"].as_str().unwrap()).collect();
+   let keys: Vec<&str> = best.iter().map(|passage| passage["chunk"]["key"].as_str().unwrap()).collect();
    let place = |key: &str| keys.iter().position(|listed| *listed == key).unwrap_or_else(|| panic!("{}: no {key} in {keys:?}", case.id));
    let context = format!("{} ({:?}): {passages}", case.id, case.layout);
 
@@ -359,11 +359,11 @@ async fn passages_follow_the_four_rules_of_their_order() {
       for (place, layout) in LAYOUTS.iter().enumerate() {
          for index in 0..CASES {
             let number = (((kind * LAYOUTS.len()) + place) * CASES) + index;
-            let (children, words, check) = make(&mut random, number, *layout);
+            let (chunks, words, check) = make(&mut random, number, *layout);
             let id = format!("case{number}");
-            let children: Vec<Value> = children.iter().map(|child| child.to_json(&mut random, *layout)).collect();
+            let chunks: Vec<Value> = chunks.iter().map(|chunk| chunk.to_json(&mut random, *layout)).collect();
 
-            documents.push(json!({ "id": id, "fields": { "case": [ id ] }, "children": children }));
+            documents.push(json!({ "id": id, "fields": { "case": [ id ] }, "chunks": chunks }));
             cases.push(Case { id, layout: *layout, words, check });
          }
       }

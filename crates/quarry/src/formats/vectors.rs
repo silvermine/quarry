@@ -8,7 +8,7 @@ use crate::errors::{QuarryError, Result};
 use crate::formats::byte_writer::ByteWriter;
 use crate::formats::header::{read_header, read_header_versions, write_header, write_header_version, Magic, HEADER_SIZE};
 
-pub const NO_CHILD: u32 = 0xffff_ffff;
+pub const NO_CHUNK: u32 = 0xffff_ffff;
 
 const INT8_MAX: i32 = 127;
 const MIN_PARTITIONS: usize = 64;
@@ -115,12 +115,12 @@ pub fn get_int8_similarity(rows: &[u8], row_offset: usize, query: &[i8]) -> f64 
    sum as f64 / (INT8_MAX * INT8_MAX) as f64
 }
 
-/// A vector row's owner: the segment-local document ordinal and the child index within
-/// that document, or `NO_CHILD` when the vector belongs to the document itself.
+/// A vector row's owner: the segment-local document ordinal and the chunk index within
+/// that document, or `NO_CHUNK` when the vector belongs to the document itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowOwner {
    pub document_ordinal: u32,
-   pub child_index: u32,
+   pub chunk_index: u32,
 }
 
 #[inline]
@@ -155,7 +155,7 @@ pub fn encode_row_map(owners: &[RowOwner]) -> Vec<u8> {
 
    for owner in owners {
       writer.write_u32(owner.document_ordinal);
-      writer.write_u32(owner.child_index);
+      writer.write_u32(owner.chunk_index);
    }
 
    writer.into_bytes()
@@ -173,7 +173,7 @@ pub fn parse_row_map(bytes: &[u8]) -> Result<Vec<RowOwner>> {
       .map(|i| {
          let at = HEADER_SIZE + (8 * i);
 
-         RowOwner { document_ordinal: u32_at(bytes, at), child_index: u32_at(bytes, at + 4) }
+         RowOwner { document_ordinal: u32_at(bytes, at), chunk_index: u32_at(bytes, at + 4) }
       })
       .collect())
 }
@@ -563,13 +563,13 @@ mod tests {
    fn parses_row_map_and_partition_directory() {
       let mut map = header(b"BSVM", 2);
 
-      for value in [7u32, NO_CHILD, 9, 3] {
+      for value in [7u32, NO_CHUNK, 9, 3] {
          map.extend_from_slice(&value.to_le_bytes());
       }
 
       assert_eq!(
          parse_row_map(&map).unwrap(),
-         vec![RowOwner { document_ordinal: 7, child_index: NO_CHILD }, RowOwner { document_ordinal: 9, child_index: 3 },]
+         vec![RowOwner { document_ordinal: 7, chunk_index: NO_CHUNK }, RowOwner { document_ordinal: 9, chunk_index: 3 },]
       );
 
       let mut dir = header(b"BSVP", 2);
@@ -690,7 +690,7 @@ mod tests {
 
    #[test]
    fn encodes_matrices_and_row_maps() {
-      let owners = [RowOwner { document_ordinal: 4, child_index: NO_CHILD }, RowOwner { document_ordinal: 5, child_index: 2 }];
+      let owners = [RowOwner { document_ordinal: 4, chunk_index: NO_CHUNK }, RowOwner { document_ordinal: 5, chunk_index: 2 }];
       let signatures = encode_signature_matrix(&[1, 2, 3, 4], 1);
       let rescore = encode_rescore_matrix(&[-1, 127], 1);
 

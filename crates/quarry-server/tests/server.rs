@@ -253,7 +253,7 @@ async fn searches_suggests_and_gets() {
    let passages = harness.post("/v1/indexes/test/search", json!({ "tokens": { "exact": [ "harbor" ] }, "passages": { "k": 2 } })).await;
 
    assert_eq!(passages.status, StatusCode::OK, "{}", passages.body);
-   assert_eq!(passages.body["hits"][0]["passages"], json!({ "children": 0, "matched": 0, "best": [] }));
+   assert_eq!(passages.body["hits"][0]["passages"], json!({ "chunks": 0, "matched": 0, "best": [] }));
 
    let refused = harness.post("/v1/indexes/test/search", json!({ "tokens": { "exact": [ "harbor" ] }, "passages": { "k": 0 } })).await;
 

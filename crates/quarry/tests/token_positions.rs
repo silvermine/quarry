@@ -574,17 +574,17 @@ async fn reversed_and_repeated_words_cross_empty_positions_as_in_a_flat_text() {
 }
 
 #[tokio::test]
-async fn a_child_unit_field_crosses_empty_positions_as_a_document_field_does() {
+async fn a_chunk_unit_field_crosses_empty_positions_as_a_document_field_does() {
    let schema = json!({
       "fields": {
          "title": { "kind": "text", "unit": "document", "variants": { "forms": { "weight": 1.0, "positions": true } } },
-         "body": { "kind": "text", "unit": "child", "variants": { "forms": { "weight": 1.0, "positions": true } } },
+         "body": { "kind": "text", "unit": "chunk", "variants": { "forms": { "weight": 1.0, "positions": true } } },
       },
    });
-   let with_child = |id: &str, forms: Value| json!({ "id": id, "fields": { "title": { "forms": [id] } }, "children": [{ "key": "c", "fields": { "body": { "forms": forms } } }] });
-   let mut documents = vec![with_child("flat", json!(["run", "fast"])), with_child("gap", json!(["run", null, "fast"]))];
+   let with_chunk = |id: &str, forms: Value| json!({ "id": id, "fields": { "title": { "forms": [id] } }, "chunks": [{ "key": "c", "fields": { "body": { "forms": forms } } }] });
+   let mut documents = vec![with_chunk("flat", json!(["run", "fast"])), with_chunk("gap", json!(["run", null, "fast"]))];
 
-   documents.extend((0..6).map(|index| with_child(&format!("extra{index}"), json!([format!("extra{index}")]))));
+   documents.extend((0..6).map(|index| with_chunk(&format!("extra{index}"), json!([format!("extra{index}")]))));
 
    let engine = build_engine_with(schema, documents).await;
 

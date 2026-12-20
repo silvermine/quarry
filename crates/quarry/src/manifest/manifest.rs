@@ -46,14 +46,16 @@ impl EpochKind {
 pub struct TombstoneEntry {
    pub key: String,
    pub count: u64,
-   pub child_count: u64,
+   #[serde(alias = "childCount")]
+   pub chunk_count: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManifestStats {
    pub doc_count: f64,
-   pub child_count: f64,
+   #[serde(alias = "childCount")]
+   pub chunk_count: f64,
    pub field_avg_len: IndexMap<String, f64>,
 }
 
@@ -192,11 +194,11 @@ pub fn compute_stats(segments: &[SegmentEntry], tombstones: Option<&IndexMap<Str
 
    let dead: Vec<&TombstoneEntry> = tombstones.map(|entries| entries.values().collect()).unwrap_or_default();
    let documents: f64 = segments.iter().map(|segment| f64::from(segment.doc_count)).sum();
-   let children: f64 = segments.iter().map(|segment| f64::from(segment.child_count)).sum();
+   let chunks: f64 = segments.iter().map(|segment| f64::from(segment.chunk_count)).sum();
    let dead_documents: f64 = dead.iter().map(|entry| entry.count as f64).sum();
-   let dead_children: f64 = dead.iter().map(|entry| entry.child_count as f64).sum();
+   let dead_chunks: f64 = dead.iter().map(|entry| entry.chunk_count as f64).sum();
 
-   ManifestStats { doc_count: documents - dead_documents, child_count: children - dead_children, field_avg_len }
+   ManifestStats { doc_count: documents - dead_documents, chunk_count: chunks - dead_chunks, field_avg_len }
 }
 
 /// Formats a time as a manifest's `createdAt`: ISO 8601 UTC to whole seconds,
@@ -230,5 +232,15 @@ mod tests {
       assert_eq!(get_epoch_from_log_key("indexes/a/log/000000000012.json.crc"), None);
       assert_eq!(get_epoch_from_log_key("indexes/a/xlog/000000000012.json"), Some(12));
       assert_eq!(parse_created_at_millis("2026-11-02T06:20:02Z").unwrap(), 1793600402000);
+   }
+
+   #[test]
+   fn reads_the_chunk_counts_that_versions_before_0_9_wrote() {
+      let tombstone: TombstoneEntry = serde_json::from_value(serde_json::json!({ "key": "t", "count": 2, "childCount": 7 })).unwrap();
+      let stats: ManifestStats = serde_json::from_value(serde_json::json!({ "docCount": 3, "childCount": 9, "fieldAvgLen": {} })).unwrap();
+
+      assert_eq!((tombstone.count, tombstone.chunk_count), (2, 7));
+      assert_eq!(stats.chunk_count, 9.0);
+      assert_eq!(serde_json::to_value(&tombstone).unwrap()["chunkCount"], 7);
    }
 }

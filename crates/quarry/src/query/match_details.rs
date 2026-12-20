@@ -35,7 +35,7 @@ pub struct FieldDetails {
    pub field: String,
    pub variant: String,
    #[serde(skip_serializing_if = "Option::is_none")]
-   pub child: Option<u32>,
+   pub chunk: Option<u32>,
    pub coverage: f64,
    #[serde(skip_serializing_if = "Option::is_none")]
    pub strength: Option<f64>,
@@ -521,18 +521,18 @@ fn get_field_similarity(
    Ok(best)
 }
 
-/// The unit a hit is measured in for a field: the document, or its best child; `None` for
-/// a child-unit field when the hit has no best child.
+/// The unit a hit is measured in for a field: the document, or its best chunk; `None` for
+/// a chunk-unit field when the hit has no best chunk.
 fn get_measured_unit(hit: &MeasuredHit<'_>, measured: &MeasuredField) -> Option<u32> {
-   let is_child = measured.unit == Unit::Child;
+   let is_chunk = measured.unit == Unit::Chunk;
 
-   if is_child && hit.best_child.is_none() {
+   if is_chunk && hit.best_chunk.is_none() {
       return None;
    }
 
-   let candidate = PhraseCandidate { segment: hit.segment.clone(), ordinal: hit.ordinal, child_index: hit.best_child };
+   let candidate = PhraseCandidate { segment: hit.segment.clone(), ordinal: hit.ordinal, chunk_index: hit.best_chunk };
 
-   Some(get_candidate_range(&candidate, is_child).start())
+   Some(get_candidate_range(&candidate, is_chunk).start())
 }
 
 fn measure_field(plan: &MatchPlan, hit: &MeasuredHit<'_>, field: usize, reads: &PageReads, columns: &PageColumns) -> Result<FieldDetails> {
@@ -540,7 +540,7 @@ fn measure_field(plan: &MatchPlan, hit: &MeasuredHit<'_>, field: usize, reads: &
    let mut details = FieldDetails {
       field: measured.field.clone(),
       variant: measured.variant.clone(),
-      child: None,
+      chunk: None,
       coverage: 0.0,
       strength: None,
       proximity: None,
@@ -560,7 +560,7 @@ fn measure_field(plan: &MatchPlan, hit: &MeasuredHit<'_>, field: usize, reads: &
    let held_weight: f64 = measured.weights.iter().zip(&held).filter(|(_, word)| word.is_held).map(|(weight, _)| weight).sum();
    let strength: f64 = measured.weights.iter().zip(&held).map(|(weight, word)| weight * word.share).sum();
 
-   details.child = hit.best_child.filter(|_| measured.unit == Unit::Child);
+   details.chunk = hit.best_chunk.filter(|_| measured.unit == Unit::Chunk);
    details.coverage = if total > 0.0 { held_weight / total } else { 0.0 };
    details.strength = Some(if total > 0.0 { strength / (total * (measured.k1 + 1.0)) } else { 0.0 });
 
@@ -585,7 +585,7 @@ pub struct MeasuredHit<'a> {
    pub segment: &'a Arc<SegmentState>,
    pub segment_index: usize,
    pub ordinal: u32,
-   pub best_child: Option<u32>,
+   pub best_chunk: Option<u32>,
    pub vectors: IndexMap<String, f64>,
 }
 

@@ -763,7 +763,7 @@ pub struct NormalizedRequest {
    /// What to measure of each returned hit's match, when the request asks for it.
    pub match_details: Option<MatchDetails>,
 
-   /// How many of each returned hit's best children to give, when the request asks.
+   /// How many of each returned hit's best chunks to give, when the request asks.
    pub passages: Option<PassageOptions>,
 
    /// The fast keyword field whose values results are collapsed by, one result per value.
@@ -843,10 +843,10 @@ pub struct WordLimit {
 /// What a request's passages give (docs/query.md#passages).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PassageOptions {
-   /// How many of the best children to give.
+   /// How many of the best chunks to give.
    pub k: usize,
 
-   /// Words that put the children that hold them first, as tokens by variant.
+   /// Words that put the chunks that hold them first, as tokens by variant.
    pub prefer: Tokens,
 }
 
@@ -871,7 +871,7 @@ fn resolve_passages(request: &SearchRequest, tokens: &Tokens, k: usize) -> Resul
       return Err(invalid("passages needs tokens"));
    }
 
-   // Passages score every child of every hit, so the page bounds their work.
+   // Passages score every chunk of every hit, so the page bounds their work.
    if k > MAX_PASSAGE_HITS {
       return Err(invalid(format!(
          "a request with passages returns at most {MAX_PASSAGE_HITS} hits, and its k (sent or queryDefaults.k) is {k}"

@@ -9,7 +9,7 @@ use crate::schema::index_schema::Unit;
 pub const BLOCK_GAP_BYTES: u64 = 4096;
 
 /// An inclusive range of unit ordinals. Signed, because an empty range is written
-/// `last < first`, and a document without children has `last == -1`.
+/// `last < first`, and a document without chunks has `last == -1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnitRange {
    pub first: i64,
@@ -46,13 +46,13 @@ pub fn get_block_range(head: &BlockedListHead, block_index: usize) -> UnitRange 
 }
 
 /// Get the unit ordinals a document can have postings under for a term: the document
-/// itself, or its children's range (empty for a document without children).
+/// itself, or its chunks' range (empty for a document without chunks).
 pub fn get_unit_range(term: &PlannedTerm, ordinal: u32) -> UnitRange {
    if term.unit == Unit::Document {
       return UnitRange { first: ordinal as i64, last: ordinal as i64 };
    }
 
-   let range = term.segment.get_child_range(ordinal);
+   let range = term.segment.get_chunk_range(ordinal);
 
    UnitRange { first: range.start as i64, last: range.end as i64 - 1 }
 }

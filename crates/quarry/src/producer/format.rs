@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value};
 
-use crate::build::segment_writer::{SegmentChild, SegmentDocument, Tokens};
+use crate::build::segment_writer::{SegmentChunk, SegmentDocument, Tokens};
 use crate::errors::QuarryError;
 use crate::formats::permissions::{AccessEntry, Audience, AudienceAttribute};
 use crate::formats::spans::{find_span_problem, FieldSpans, SpanList};
@@ -139,17 +139,17 @@ pub enum FieldValue {
    Number(f64),
 }
 
-/// A child entry, such as a passage, for child-unit fields.
+/// A chunk entry, such as a passage, for chunk-unit fields.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Child {
+pub struct Chunk {
    pub key: String,
    pub anchor: Option<String>,
 
-   /// Child-unit text fields: field, then each variant's tokens in order.
+   /// Chunk-unit text fields: field, then each variant's tokens in order.
    pub fields: IndexMap<String, Tokens>,
    pub vectors: IndexMap<String, Vec<f32>>,
 
-   /// Child-unit text fields' character spans: field, then variant, then one per position.
+   /// Chunk-unit text fields' character spans: field, then variant, then one per position.
    pub spans: FieldSpans,
 }
 
@@ -161,7 +161,7 @@ pub struct Document {
 
    /// Document-unit vector fields.
    pub vectors: IndexMap<String, Vec<f32>>,
-   pub children: Vec<Child>,
+   pub chunks: Vec<Chunk>,
    pub stored: Map<String, Value>,
    pub audiences: Vec<Audience>,
 
@@ -241,27 +241,27 @@ fn encode_spans(spans: &FieldSpans) -> Value {
    serde_json::to_value(spans).expect("spans always serialize")
 }
 
-fn encode_child(child: &Child) -> Value {
+fn encode_chunk(chunk: &Chunk) -> Value {
    let mut object = Map::new();
 
-   object.insert("key".to_string(), Value::String(child.key.clone()));
+   object.insert("key".to_string(), Value::String(chunk.key.clone()));
 
-   if let Some(anchor) = &child.anchor {
+   if let Some(anchor) = &chunk.anchor {
       object.insert("anchor".to_string(), Value::String(anchor.clone()));
    }
 
-   if !child.fields.is_empty() {
-      let fields = child.fields.iter().map(|(name, tokens)| (name.clone(), encode_tokens(tokens))).collect();
+   if !chunk.fields.is_empty() {
+      let fields = chunk.fields.iter().map(|(name, tokens)| (name.clone(), encode_tokens(tokens))).collect();
 
       object.insert("fields".to_string(), Value::Object(fields));
    }
 
-   if !child.vectors.is_empty() {
-      object.insert("vectors".to_string(), encode_vectors(&child.vectors));
+   if !chunk.vectors.is_empty() {
+      object.insert("vectors".to_string(), encode_vectors(&chunk.vectors));
    }
 
-   if !child.spans.is_empty() {
-      object.insert("spans".to_string(), encode_spans(&child.spans));
+   if !chunk.spans.is_empty() {
+      object.insert("spans".to_string(), encode_spans(&chunk.spans));
    }
 
    Value::Object(object)
@@ -295,8 +295,8 @@ pub fn encode_upsert(document: &Document, version: u64) -> Value {
       object.insert("vectors".to_string(), encode_vectors(&document.vectors));
    }
 
-   if !document.children.is_empty() {
-      object.insert("children".to_string(), Value::Array(document.children.iter().map(encode_child).collect()));
+   if !document.chunks.is_empty() {
+      object.insert("chunks".to_string(), Value::Array(document.chunks.iter().map(encode_chunk).collect()));
    }
 
    if !document.spans.is_empty() {
@@ -423,11 +423,11 @@ struct ShapeCheck<'a> {
    issues: Vec<Issue<'a>>,
 }
 
-fn child_path<'a>(path: &[PathSegment<'a>], segment: PathSegment<'a>) -> Vec<PathSegment<'a>> {
-   let mut child = path.to_vec();
+fn join_path<'a>(path: &[PathSegment<'a>], segment: PathSegment<'a>) -> Vec<PathSegment<'a>> {
+   let mut joined = path.to_vec();
 
-   child.push(segment);
-   child
+   joined.push(segment);
+   joined
 }
 
 impl<'a> ShapeCheck<'a> {
@@ -498,7 +498,7 @@ impl<'a> ShapeCheck<'a> {
             };
 
             for (key, item) in object {
-               entry(self, child_path(&path, PathSegment::Key(key)), item);
+               entry(self, join_path(&path, PathSegment::Key(key)), item);
             }
          }
          other => self.invalid_type(path, "record", other),
@@ -540,16 +540,16 @@ impl<'a> ShapeCheck<'a> {
       }
    }
 
-   fn child(&mut self, path: Vec<PathSegment<'a>>, value: &'a Value) {
+   fn chunk(&mut self, path: Vec<PathSegment<'a>>, value: &'a Value) {
       let Some(object) = self.object(&path, value) else {
          return;
       };
 
-      self.string(child_path(&path, PathSegment::Key("key")), object.get("key"), true, true);
-      self.string(child_path(&path, PathSegment::Key("anchor")), object.get("anchor"), false, false);
-      self.record(child_path(&path, PathSegment::Key("fields")), object.get("fields"), None);
-      self.record(child_path(&path, PathSegment::Key("vectors")), object.get("vectors"), Some(ShapeCheck::string_entry));
-      self.record(child_path(&path, PathSegment::Key("spans")), object.get("spans"), None);
+      self.string(join_path(&path, PathSegment::Key("key")), object.get("key"), true, true);
+      self.string(join_path(&path, PathSegment::Key("anchor")), object.get("anchor"), false, false);
+      self.record(join_path(&path, PathSegment::Key("fields")), object.get("fields"), None);
+      self.record(join_path(&path, PathSegment::Key("vectors")), object.get("vectors"), Some(ShapeCheck::string_entry));
+      self.record(join_path(&path, PathSegment::Key("spans")), object.get("spans"), None);
       self.unrecognized(path, object, &["key", "anchor", "fields", "vectors", "spans"]);
    }
 
@@ -581,7 +581,7 @@ impl<'a> ShapeCheck<'a> {
       };
 
       for (index, audience) in audiences.iter().enumerate() {
-         self.audience(child_path(&path, PathSegment::Index(index)), audience);
+         self.audience(join_path(&path, PathSegment::Index(index)), audience);
       }
 
       if audiences.len() > MAX_AUDIENCES {
@@ -594,8 +594,8 @@ impl<'a> ShapeCheck<'a> {
          return;
       };
 
-      self.audiences(child_path(&path, PathSegment::Key("audiences")), object.get("audiences"));
-      self.record(child_path(&path, PathSegment::Key("fields")), object.get("fields"), Some(ShapeCheck::keywords_entry));
+      self.audiences(join_path(&path, PathSegment::Key("audiences")), object.get("audiences"));
+      self.record(join_path(&path, PathSegment::Key("fields")), object.get("fields"), Some(ShapeCheck::keywords_entry));
       self.unrecognized(path, object, &["audiences", "fields"]);
    }
 
@@ -604,9 +604,9 @@ impl<'a> ShapeCheck<'a> {
          return;
       };
 
-      self.string(child_path(&path, PathSegment::Key("type")), object.get("type"), true, false);
-      self.string(child_path(&path, PathSegment::Key("value")), object.get("value"), false, false);
-      self.record(child_path(&path, PathSegment::Key("attributes")), object.get("attributes"), Some(ShapeCheck::attribute_entry));
+      self.string(join_path(&path, PathSegment::Key("type")), object.get("type"), true, false);
+      self.string(join_path(&path, PathSegment::Key("value")), object.get("value"), false, false);
+      self.record(join_path(&path, PathSegment::Key("attributes")), object.get("attributes"), Some(ShapeCheck::attribute_entry));
       self.unrecognized(path, object, &["type", "value", "attributes"]);
    }
 
@@ -629,7 +629,7 @@ impl<'a> ShapeCheck<'a> {
          return self.unrecognized(vec![], object, &["id", "op", "version"]);
       }
 
-      self.upsert_body(object, &["id", "op", "version", "fields", "vectors", "children", "stored", "audiences", "entries", "spans"]);
+      self.upsert_body(object, &["id", "op", "version", "fields", "vectors", "chunks", "stored", "audiences", "entries", "spans"]);
    }
 
    /// Check a document: an upsert without its `op` and `version`.
@@ -639,7 +639,7 @@ impl<'a> ShapeCheck<'a> {
       };
 
       self.string(vec![PathSegment::Key("id")], object.get("id"), true, true);
-      self.upsert_body(object, &["id", "fields", "vectors", "children", "stored", "audiences", "entries", "spans"]);
+      self.upsert_body(object, &["id", "fields", "vectors", "chunks", "stored", "audiences", "entries", "spans"]);
    }
 
    /// Check what an upsert carries besides its ID and version; `known` lists every key the
@@ -648,11 +648,11 @@ impl<'a> ShapeCheck<'a> {
       self.record(vec![PathSegment::Key("fields")], object.get("fields"), None);
       self.record(vec![PathSegment::Key("vectors")], object.get("vectors"), Some(ShapeCheck::string_entry));
 
-      let children_path = vec![PathSegment::Key("children")];
+      let chunks_path = vec![PathSegment::Key("chunks")];
 
-      if let Some(children) = self.array(&children_path, object.get("children")) {
-         for (index, child) in children.iter().enumerate() {
-            self.child(child_path(&children_path, PathSegment::Index(index)), child);
+      if let Some(chunks) = self.array(&chunks_path, object.get("chunks")) {
+         for (index, chunk) in chunks.iter().enumerate() {
+            self.chunk(join_path(&chunks_path, PathSegment::Index(index)), chunk);
          }
       }
 
@@ -665,7 +665,7 @@ impl<'a> ShapeCheck<'a> {
 
       if let Some(entries) = self.array(&entries_path, object.get("entries")) {
          for (index, entry) in entries.iter().enumerate() {
-            self.entry(child_path(&entries_path, PathSegment::Index(index)), entry);
+            self.entry(join_path(&entries_path, PathSegment::Index(index)), entry);
          }
 
          if entries.len() > MAX_ENTRIES {
@@ -1013,36 +1013,36 @@ fn parse_spans(
    Ok(result)
 }
 
-fn parse_children(children: Option<&Value>, schema: &IndexSchema, line: Option<u64>) -> FormatResult<Vec<SegmentChild>> {
+fn parse_chunks(chunks: Option<&Value>, schema: &IndexSchema, line: Option<u64>) -> FormatResult<Vec<SegmentChunk>> {
    let mut keys: HashSet<&str> = HashSet::new();
    let mut parsed = Vec::new();
 
-   for child in children.and_then(Value::as_array).into_iter().flatten() {
-      let key = child.get("key").and_then(Value::as_str).unwrap_or("");
+   for chunk in chunks.and_then(Value::as_array).into_iter().flatten() {
+      let key = chunk.get("key").and_then(Value::as_str).unwrap_or("");
 
       if !keys.insert(key) {
-         return fail(format!("duplicate child key: {key}"), line);
+         return fail(format!("duplicate chunk key: {key}"), line);
       }
 
       let mut text = IndexMap::new();
 
-      for (name, value) in child.get("fields").and_then(Value::as_object).into_iter().flatten() {
-         let Some(field) = schema.fields.get(name).and_then(FieldDefinition::as_text).filter(|field| field.unit == Unit::Child) else {
-            return fail(format!("unknown or misplaced child field: {name}"), line);
+      for (name, value) in chunk.get("fields").and_then(Value::as_object).into_iter().flatten() {
+         let Some(field) = schema.fields.get(name).and_then(FieldDefinition::as_text).filter(|field| field.unit == Unit::Chunk) else {
+            return fail(format!("unknown or misplaced chunk field: {name}"), line);
          };
 
          text.insert(name.clone(), parse_tokens(value, &field.variants, name, line)?);
       }
 
-      let spans = parse_spans(child.get("spans"), &text, schema, Unit::Child, line)?;
+      let spans = parse_spans(chunk.get("spans"), &text, schema, Unit::Chunk, line)?;
 
-      parsed.push(SegmentChild {
+      parsed.push(SegmentChunk {
          key: key.to_string(),
-         anchor: child.get("anchor").and_then(Value::as_str).map(str::to_string),
+         anchor: chunk.get("anchor").and_then(Value::as_str).map(str::to_string),
          text,
          spans,
-         vectors: parse_vectors(child.get("vectors"), schema, Unit::Child, line)?,
-         ..SegmentChild::default()
+         vectors: parse_vectors(chunk.get("vectors"), schema, Unit::Chunk, line)?,
+         ..SegmentChunk::default()
       });
    }
 
@@ -1172,7 +1172,7 @@ pub fn parse_operation(value: &Value, schema: &IndexSchema, line: Option<u64>) -
    }
 
    document.vectors = parse_vectors(value.get("vectors"), schema, Unit::Document, line)?;
-   document.children = parse_children(value.get("children"), schema, line)?;
+   document.chunks = parse_chunks(value.get("chunks"), schema, line)?;
    document.spans = parse_spans(value.get("spans"), &document.text, schema, Unit::Document, line)?;
    document.stored = value.get("stored").and_then(Value::as_object).cloned().unwrap_or_default();
    document.audiences = parse_audiences(value.get("audiences"), schema, line)?;
@@ -1232,19 +1232,19 @@ fn decode_json_vectors(vectors: Option<&Value>) -> FormatResult<IndexMap<String,
    Ok(result)
 }
 
-fn decode_json_child(child: &Value) -> FormatResult<Child> {
+fn decode_json_chunk(chunk: &Value) -> FormatResult<Chunk> {
    let mut fields = IndexMap::new();
 
-   for (name, tokens) in child.get("fields").and_then(Value::as_object).into_iter().flatten() {
+   for (name, tokens) in chunk.get("fields").and_then(Value::as_object).into_iter().flatten() {
       fields.insert(name.clone(), decode_json_tokens(name, tokens)?);
    }
 
-   Ok(Child {
-      key: child.get("key").and_then(Value::as_str).unwrap_or("").to_string(),
-      anchor: child.get("anchor").and_then(Value::as_str).map(str::to_string),
+   Ok(Chunk {
+      key: chunk.get("key").and_then(Value::as_str).unwrap_or("").to_string(),
+      anchor: chunk.get("anchor").and_then(Value::as_str).map(str::to_string),
       fields,
-      vectors: decode_json_vectors(child.get("vectors"))?,
-      spans: decode_json_spans(child.get("spans"))?,
+      vectors: decode_json_vectors(chunk.get("vectors"))?,
+      spans: decode_json_spans(chunk.get("spans"))?,
    })
 }
 
@@ -1276,7 +1276,7 @@ impl Document {
          fields.insert(name.clone(), decode_json_field(name, field, schema)?);
       }
 
-      let children = value.get("children").and_then(Value::as_array).into_iter().flatten().map(decode_json_child);
+      let chunks = value.get("chunks").and_then(Value::as_array).into_iter().flatten().map(decode_json_chunk);
       let audiences = value.get("audiences").cloned().map_or(Ok(Vec::new()), serde_json::from_value);
       let entries = value.get("entries").cloned().map_or(Ok(Vec::new()), serde_json::from_value);
 
@@ -1284,7 +1284,7 @@ impl Document {
          id: value.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
          fields,
          vectors: decode_json_vectors(value.get("vectors"))?,
-         children: children.collect::<FormatResult<_>>()?,
+         chunks: chunks.collect::<FormatResult<_>>()?,
          stored: value.get("stored").and_then(Value::as_object).cloned().unwrap_or_default(),
          audiences: audiences.map_err(|err| QuarryError::InvalidRequest(format!("invalid audiences: {err}")))?,
          entries: entries.map_err(|err| QuarryError::InvalidRequest(format!("invalid entries: {err}")))?,
@@ -1341,11 +1341,25 @@ pub fn parse_part(bytes: &[u8], schema: &IndexSchema) -> FormatResult<Vec<Parsed
       .enumerate()
       .map(|(index, text)| {
          let line = Some(index as u64);
-         let value: Value = serde_json::from_str(text).map_err(|_| FormatError::new("line is not JSON", line))?;
+         let mut value: Value = serde_json::from_str(text).map_err(|_| FormatError::new("line is not JSON", line))?;
 
+         rename_old_chunks_key(&mut value);
          parse_operation(&value, schema, line)
       })
       .collect()
+}
+
+/// A part that a producer wrote before the rename to "chunk" lists an upsert's chunks as
+/// `children`. A builder still reads such parts, so that no transaction in flight at an
+/// upgrade is lost; a producer accepts only `chunks`.
+fn rename_old_chunks_key(value: &mut Value) {
+   let Some(object) = value.as_object_mut().filter(|object| !object.contains_key("chunks")) else {
+      return;
+   };
+
+   if let Some(chunks) = object.remove("children") {
+      object.insert("chunks".to_string(), chunks);
+   }
 }
 
 /// Tracks the document IDs a transaction names, since naming one twice, by upsert or
@@ -1559,12 +1573,12 @@ mod tests {
       parse_index_schema(serde_json::json!({
          "fields": {
             "title": { "kind": "text", "variants": { "exact": { "weight": 1 }, "pair": { "weight": 1, "pairsOf": "exact" } } },
-            "body": { "kind": "text", "unit": "child", "variants": { "exact": { "weight": 1 } } },
+            "body": { "kind": "text", "unit": "chunk", "variants": { "exact": { "weight": 1 } } },
             "published": { "kind": "date", "fast": true },
             "rating": { "kind": "number", "fast": true },
             "tags": { "kind": "keyword", "fast": true },
             "slow": { "kind": "keyword" },
-            "passage": { "kind": "vector", "unit": "child", "dims": 32 },
+            "passage": { "kind": "vector", "unit": "chunk", "dims": 32 },
             "audiences": {
                "kind": "permission",
                "defaultVisibility": "none",
@@ -1581,7 +1595,7 @@ mod tests {
          "op": "upsert",
          "version": 5,
          "fields": { "title": { "exact": [ "storm", "warning" ] }, "published": "2026-04-01", "rating": 4.5, "tags": [ "news" ] },
-         "children": [
+         "chunks": [
             {
                "key": "p1",
                "anchor": "#p1",
@@ -1619,8 +1633,8 @@ mod tests {
       assert_eq!(document.keywords["tags"], vec!["news"]);
       assert_eq!(document.values["published"], 1_775_001_600_000.0);
       assert_eq!(document.values["rating"], 4.5);
-      assert_eq!(document.children[0].vectors["passage"], vec![0.5; 32]);
-      assert_eq!(document.children[0].anchor.as_deref(), Some("#p1"));
+      assert_eq!(document.chunks[0].vectors["passage"], vec![0.5; 32]);
+      assert_eq!(document.chunks[0].anchor.as_deref(), Some("#p1"));
       assert_eq!(document.audiences[0].attributes["region"], AudienceAttribute::Many(vec!["r1".to_string(), "r2".to_string()]));
       assert_eq!(document.audiences[0].attributes["tier"], AudienceAttribute::One("gold".to_string()));
       assert!(matches!(&parsed[1], ParsedOperation::Delete { id, version: 7, line: 1 } if id == "doc-2"));
@@ -1636,7 +1650,7 @@ mod tests {
       let document = Document::from_json(&json, &schema()).unwrap();
 
       assert_eq!(document.fields["published"], FieldValue::Date("2026-04-01".to_string()));
-      assert_eq!(document.children[0].vectors["passage"], vec![0.5; 32]);
+      assert_eq!(document.chunks[0].vectors["passage"], vec![0.5; 32]);
       assert_eq!(encode_upsert(&document, 5).to_string(), upsert().to_string());
    }
 
@@ -1672,7 +1686,7 @@ mod tests {
 
       assert_eq!(reason, "number field rating must be a finite number");
       document.fields.insert("rating".to_string(), FieldValue::Number(2.0));
-      document.children.push(Child { key: "c".to_string(), vectors: [("passage".to_string(), vec![1.0; 32])].into(), ..Child::default() });
+      document.chunks.push(Chunk { key: "c".to_string(), vectors: [("passage".to_string(), vec![1.0; 32])].into(), ..Chunk::default() });
 
       let encoded = encode_upsert(&document, 1);
 
@@ -1709,7 +1723,7 @@ mod tests {
 
    #[test]
    fn rejects_with_the_reference_reasons() {
-      let child = upsert()["children"][0].clone();
+      let chunk = upsert()["chunks"][0].clone();
 
       assert_eq!(reason_of(with("extra", Value::from(1))), "invalid operation: ✖ Unrecognized key: \"extra\"");
       assert_eq!(
@@ -1739,8 +1753,8 @@ mod tests {
             ✖ Invalid input: expected string, received number\n  → at vectors[\"é\"]"
       );
       assert_eq!(
-         reason_of(with("children", serde_json::json!([ { "key": "k", "extra": 1, "key2": 2 } ]))),
-         "invalid operation: ✖ Unrecognized keys: \"extra\", \"key2\"\n  → at children[0]"
+         reason_of(with("chunks", serde_json::json!([ { "key": "k", "extra": 1, "key2": 2 } ]))),
+         "invalid operation: ✖ Unrecognized keys: \"extra\", \"key2\"\n  → at chunks[0]"
       );
       assert_eq!(
          reason_of(with("audiences", serde_json::json!([ { "type": "t", "attributes": { "a": [ 1 ] } } ]))),
@@ -1766,19 +1780,19 @@ mod tests {
          "dates must be ISO 8601 dates or date-times with an offset"
       );
       assert_eq!(reason_of(with("fields", serde_json::json!({ "published": "2026-13-01" }))), "invalid date: 2026-13-01");
-      assert_eq!(reason_of(with("children", serde_json::json!([child, child]))), "duplicate child key: p1");
+      assert_eq!(reason_of(with("chunks", serde_json::json!([chunk, chunk]))), "duplicate chunk key: p1");
       assert_eq!(
-         reason_of(with("children", serde_json::json!([ { "key": "x", "vectors": { "passage": "AAAA" } } ]))),
+         reason_of(with("chunks", serde_json::json!([ { "key": "x", "vectors": { "passage": "AAAA" } } ]))),
          "vectors must have exactly 32 float32 values"
       );
       assert_eq!(
-         reason_of(with("children", serde_json::json!([ { "key": "x", "vectors": { "passage": encode_vector_value(&[f32::NAN; 32]) } } ]))),
+         reason_of(with("chunks", serde_json::json!([ { "key": "x", "vectors": { "passage": encode_vector_value(&[f32::NAN; 32]) } } ]))),
          "vector has a non-finite component"
       );
       assert_eq!(reason_of(with("vectors", serde_json::json!({ "passage": "AAAA" }))), "unknown or misplaced vector field: passage");
       assert_eq!(
-         reason_of(with("children", serde_json::json!([ { "key": "x", "fields": { "title": {} } } ]))),
-         "unknown or misplaced child field: title"
+         reason_of(with("chunks", serde_json::json!([ { "key": "x", "fields": { "title": {} } } ]))),
+         "unknown or misplaced chunk field: title"
       );
       assert_eq!(
          reason_of(with("audiences", serde_json::json!([ { "type": "r", "attributes": { "region": [] } } ]))),
@@ -1891,10 +1905,10 @@ mod tests {
       let ParsedOperation::Upsert { document, .. } = operation else {
          return serde_json::json!({ "id": operation.id(), "version": operation.version() });
       };
-      let children: Vec<Value> = document
-         .children
+      let chunks: Vec<Value> = document
+         .chunks
          .iter()
-         .map(|child| serde_json::json!({ "key": child.key, "anchor": child.anchor, "text": child.text, "vectors": child.vectors }))
+         .map(|chunk| serde_json::json!({ "key": chunk.key, "anchor": chunk.anchor, "text": chunk.text, "vectors": chunk.vectors }))
          .collect();
 
       serde_json::json!({
@@ -1906,8 +1920,34 @@ mod tests {
          "vectors": document.vectors,
          "stored": document.stored,
          "audiences": document.audiences,
-         "children": children,
+         "chunks": chunks,
       })
+   }
+
+   /// A golden value with the words of the versions before the rename to "chunk" in their
+   /// new form: a document's `children` and a reason's "child", as golden dumps written
+   /// before the rename have them.
+   fn to_chunk_words(value: &Value) -> Value {
+      match value {
+         Value::String(reason) => Value::from(reason.replace("children", "chunks").replace("child", "chunk")),
+         Value::Object(document) => {
+            let mut document = document.clone();
+
+            if let Some(chunks) = document.remove("children") {
+               document.insert("chunks".to_string(), chunks);
+            }
+
+            Value::Object(document)
+         }
+         other => other.clone(),
+      }
+   }
+
+   #[test]
+   fn golden_values_with_the_old_words_compare_with_the_new_ones() {
+      assert_eq!(to_chunk_words(&Value::from("duplicate child key: p1")), Value::from("duplicate chunk key: p1"));
+      assert_eq!(to_chunk_words(&serde_json::json!({ "id": "a", "children": [] })), serde_json::json!({ "id": "a", "chunks": [] }));
+      assert_eq!(to_chunk_words(&serde_json::json!({ "id": "a", "chunks": [] })), serde_json::json!({ "id": "a", "chunks": [] }));
    }
 
    /// Compares every case in a golden validation dump, when `QUARRY_PRODUCER_GOLDEN`
@@ -1929,8 +1969,8 @@ mod tests {
             Err(err) => Value::String(err.reason),
          };
          let expected = match case.get("reason") {
-            Some(reason) => reason.clone(),
-            None => normalize_numbers(case["document"].clone()),
+            Some(reason) => to_chunk_words(reason),
+            None => normalize_numbers(to_chunk_words(&case["document"])),
          };
 
          if actual != expected {

@@ -51,7 +51,7 @@ used for decades.
      transaction, none of it does.
    * **Segments.** A segment is a self-contained index of a set of documents. Each segment
      has its own term dictionary, postings, positions, fast values, vectors,
-     document-store rows, permission index and groups, child map, and document ID map.
+     document-store rows, permission index and groups, chunk map, and document ID map.
      Each segment also has its own ordinal space (see
      [ordinals](formats/README.md#ordinals)). Segments are immutable and shared. An epoch
      that adds one delta segment refers to the existing base segment by its identifier, so
@@ -846,13 +846,13 @@ with the survivors, in a fixed number of passes:
 pass 1   winners: for each document ID, the operation or survivor that wins by the
             version rule
 pass 2   statistics: over the winning upserts that survive the delete versions, count the
-            batch's document count, child count, each text variant's total length and
+            batch's document count, chunk count, each text variant's total length and
             non-empty units, and each term's document frequency; then choose each pair
             variant's common words from those frequencies
 pass 3   pair statistics (only when the schema has a pair variant): count each pair term's
             document frequency and each pair variant's lengths, using those common words
 pass 4   write: collect winning documents in order until they reach max_segment_units
-            units (documents plus children) or max_segment_bytes of memory, write them as
+            units (documents plus chunks) or max_segment_bytes of memory, write them as
             one base segment, and repeat
 ```
 
@@ -1026,9 +1026,9 @@ with create with confirmation:
 
 | Output | Contents |
 | --- | --- |
-| Scan | One array per operation in the range, in part and operation order: `[id, version, isUpsert, part, index, units]`, with `version` as a decimal string, `part` and `index` the operation's part number and zero-based line, and `units` the upsert's document plus its children (0 for a delete). A survivor task lists its segment's survivors the same way, as upserts in ordinal order, with `part` the number of parts plus 1 plus the segment's position and `index` the survivor's segment-local ordinal, so survivors sort after every operation, segment by segment. `bytes` has the estimated memory of the document of each operation, in the same order |
+| Scan | One array per operation in the range, in part and operation order: `[id, version, isUpsert, part, index, units]`, with `version` as a decimal string, `part` and `index` the operation's part number and zero-based line, and `units` the upsert's document plus its chunks (0 for a delete). A survivor task lists its segment's survivors the same way, as upserts in ordinal order, with `part` the number of parts plus 1 plus the segment's position and `index` the survivor's segment-local ordinal, so survivors sort after every operation, segment by segment. `bytes` has the estimated memory of the document of each operation, in the same order |
 | Plan | `documentCount`, the winning documents; `winners`, each part number's winning line indexes, ascending, empty for a merge, whose every live document wins; and `slices`, each with `ordBase` and the `[part, index]` positions `start` (first winner) and `end` (after the last), a merge's segment at position *i* standing as part *i* + 1 and its documents' ordinals as indexes |
-| Statistics, pairs | The range's corpus counts: document and child counts, each text variant's total length and non-empty units, and each term's document frequency (pair terms only, for pairs); for a merge's statistics, also `live`, each live document of the segment as `[ordinal, units]`, in ordinal order, and `liveBytes`, their estimated memory |
+| Statistics, pairs | The range's corpus counts: document and chunk counts, each text variant's total length and non-empty units, and each term's document frequency (pair terms only, for pairs); for a merge's statistics, also `live`, each live document of the segment as `[ordinal, units]`, in ordinal order, and `liveBytes`, their estimated memory |
 | Pair words | The common words of each pair variant, keyed by field variant, each list sorted |
 | Counts | The sum of every statistics and pairs output, in the same form |
 | Write | `{ "collision": true }` when the slice found a term-key collision at that salt; otherwise `collision` false, `entry`, the segment entry, `keys`, every object key the segment wrote, and `termKeyCollisions` |
@@ -1163,7 +1163,7 @@ host sets them. They are not index settings:
 | --- | --- | --- |
 | `rebuild_mode` | `single` | How a rebuild fits the host (the table above) |
 | `rebuild_budget_millis` | The host's remaining time when the invocation starts, minus 300,000; unlimited on a host with no time limit | How long a coordinator keeps starting tasks. The reserve covers the longest task, a slice's write, so the invocation ends within its host's limit |
-| `max_segment_units` | 500,000 | The units (documents plus children) a write holds before it cuts a segment ([bounded memory](#bounded-memory)) |
+| `max_segment_units` | 500,000 | The units (documents plus chunks) a write holds before it cuts a segment ([bounded memory](#bounded-memory)) |
 | `max_segment_bytes` | None | The estimated memory of the documents that a write holds before it cuts a segment ([bounded memory](#bounded-memory)). A job that an earlier version began is cut by units only |
 
 ## Merging

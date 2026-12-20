@@ -28,7 +28,8 @@ struct LengthTotals {
 #[serde(rename_all = "camelCase")]
 pub struct CounterState {
    pub document_count: u64,
-   pub child_count: u64,
+   #[serde(alias = "childCount")]
+   pub chunk_count: u64,
    pub lengths: Vec<(String, u64, u64)>,
    pub frequencies: Vec<(String, Vec<(String, u32)>)>,
 
@@ -45,7 +46,7 @@ fn compare_keys<A: AsRef<str>, B: AsRef<str>>(a: &A, b: &B) -> Ordering {
 #[derive(Debug, Clone)]
 pub struct CorpusCounter {
    pub document_count: u64,
-   pub child_count: u64,
+   pub chunk_count: u64,
    schema: IndexSchema,
    lengths: HashMap<String, LengthTotals>,
    frequencies: HashMap<String, HashMap<Box<str>, u32>>,
@@ -53,16 +54,15 @@ pub struct CorpusCounter {
 }
 
 /// Count a document's rows in a vector field: whether it has the vector, for a
-/// document-unit field, or how many of its children have it. A merge's documents carry
+/// document-unit field, or how many of its chunks have it. A merge's documents have
 /// their rows encoded instead of as vectors.
 pub(crate) fn count_vector_rows(document: &SegmentDocument, field_name: &str, unit: Unit) -> u64 {
    match unit {
       Unit::Document => u64::from(document.vectors.contains_key(field_name) || document.vector_rows.contains_key(field_name)),
-      Unit::Child => document
-         .children
-         .iter()
-         .filter(|child| child.vectors.contains_key(field_name) || child.vector_rows.contains_key(field_name))
-         .count() as u64,
+      Unit::Chunk => {
+         document.chunks.iter().filter(|chunk| chunk.vectors.contains_key(field_name) || chunk.vector_rows.contains_key(field_name)).count()
+            as u64
+      }
    }
 }
 
@@ -70,7 +70,7 @@ impl CorpusCounter {
    pub fn new(schema: &IndexSchema) -> CorpusCounter {
       CorpusCounter {
          document_count: 0,
-         child_count: 0,
+         chunk_count: 0,
          schema: schema.clone(),
          lengths: HashMap::new(),
          frequencies: HashMap::new(),
@@ -90,7 +90,7 @@ impl CorpusCounter {
    /// counts in any order gives the counts of the whole batch.
    pub fn merge(&mut self, state: &CounterState) {
       self.document_count += state.document_count;
-      self.child_count += state.child_count;
+      self.chunk_count += state.chunk_count;
 
       for (field_variant, tokens, units) in &state.lengths {
          let totals = self.lengths.entry_ref(field_variant.as_str()).or_default();
@@ -134,7 +134,7 @@ impl CorpusCounter {
 
       CounterState {
          document_count: self.document_count,
-         child_count: self.child_count,
+         chunk_count: self.chunk_count,
          lengths,
          frequencies,
          vector_rows: Some(vector_rows),
@@ -144,7 +144,7 @@ impl CorpusCounter {
    /// Count one document's units, lengths, and sent-variant document frequencies.
    pub fn add_sources(&mut self, document: &SegmentDocument) {
       self.document_count += 1;
-      self.child_count += document.children.len() as u64;
+      self.chunk_count += document.chunks.len() as u64;
 
       let CorpusCounter { schema, lengths, frequencies, vector_rows, .. } = self;
 
@@ -191,7 +191,7 @@ impl CorpusCounter {
 
          for (variant, source) in list_pair_variants(field) {
             let config = &field.variants[&variant];
-            let units = if field.unit == Unit::Child { self.child_count } else { self.document_count };
+            let units = if field.unit == Unit::Chunk { self.chunk_count } else { self.document_count };
             let frequencies = self.frequencies.get(format!("{field_name}.{source}").as_str()).unwrap_or(&empty);
             let words = choose_common_words_by_frequency(
                frequencies.iter().map(|(token, count)| (&**token, count)),
@@ -261,7 +261,7 @@ fn for_each_unit(
       };
       let texts: Vec<Option<&Tokens>> = match field.unit {
          Unit::Document => vec![document.text.get(field_name)],
-         Unit::Child => document.children.iter().map(|child| child.text.get(field_name)).collect(),
+         Unit::Chunk => document.chunks.iter().map(|chunk| chunk.text.get(field_name)).collect(),
       };
       let names: Vec<String> = field.variants.keys().map(|variant| format!("{field_name}.{variant}")).collect();
 
@@ -282,8 +282,8 @@ impl CorpusStatistics for CorpusCounter {
       self.document_count
    }
 
-   fn child_count(&self) -> u64 {
-      self.child_count
+   fn chunk_count(&self) -> u64 {
+      self.chunk_count
    }
 
    fn get_average_length(&self, field_variant: &str) -> Option<f64> {
@@ -372,5 +372,14 @@ mod tests {
       let state = first.to_state();
 
       assert_eq!(CorpusCounter::from_state(&schema, &state).to_state(), state);
+   }
+
+   #[test]
+   fn reads_the_stored_counts_that_a_task_before_0_9_wrote() {
+      let state: CounterState =
+         serde_json::from_value(serde_json::json!({ "documentCount": 2, "childCount": 5, "lengths": [], "frequencies": [] })).unwrap();
+
+      assert_eq!((state.document_count, state.chunk_count), (2, 5));
+      assert_eq!(serde_json::to_value(&state).unwrap()["chunkCount"], 5);
    }
 }
