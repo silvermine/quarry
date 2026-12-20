@@ -52,6 +52,8 @@ different between the two classes.
    * Field kinds, units, and variants decide which posting spaces and columns exist.
    * `positions`, `spans`, `fast`, `indexed`, `stored`, the vector dimensions, and the
      permission predicate and attributes decide which bytes are written.
+   * `alternativeWeight` changes the impacts, and decides which
+     [alternative counts](formats/lexical.md#alternative-counts-bsac) are written.
 
 A change to any of these parameters requires a rebuild of the index. Other search engines
 have the same contract for a change to a field mapping.
@@ -172,6 +174,7 @@ match `[a-z][a-z0-9_]*`. Names that begin with an underscore are reserved for th
 | `commonShare` | pair variant | A token is a common word when it appears in more than this share of a segment's units; greater than 0 and less than 1; default 0.05 |
 | `maxCommonWords` | pair variant | The maximum number of common words that a segment keeps, the most frequent first; an integer from 1 to 4,096; default 256 |
 | `maxEmptyBetween` | pair variant | The maximum number of [empty positions](producers.md#empty-positions) between two source positions that [pair](ranking.md#pair-terms); an integer from 0 to 8; default 0, so only adjacent positions pair |
+| `alternativeWeight` | text variant | `halfAt` (finite, above 1) and `steepness` (finite, above 0), which together give a position of 64 tokens a weight above 0: a match at a position that holds several tokens counts less, by the [alternative weight](ranking.md#alternative-weight) curve; a pair variant takes it from its source variant and cannot set it; none by default |
 | `bm25` | text variant | This variant's own `k1` (at least 0) and `b` (from 0 to 1). When one is omitted, the index-wide [`bm25`](#other-top-level-keys) value applies. A short field such as a title frequently needs a different `b` from long passages |
 | `fast` | `keyword`, `date`, `number` | `true` to write a fast-value column; required for any field used in request `filters`, `facets`, `sort`, or `collapse`, or in `tieBreak` or recency |
 | `indexed` | `keyword` | `true` to write postings under `{field}.kw`, which [`keywordMatch`](ranking.md#keyword-matching) reads. **Planned, not built:** using them to drive a filter's candidates. A filter still needs `fast` |

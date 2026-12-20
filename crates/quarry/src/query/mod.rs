@@ -1,3 +1,4 @@
+pub mod alternative_weights;
 pub mod chunks;
 pub mod collapse;
 pub mod exact;

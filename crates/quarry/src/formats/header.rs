@@ -32,6 +32,7 @@ pub enum Magic {
    WordList,
    Spans,
    ChunkRows,
+   AlternativeCounts,
 }
 
 impl Magic {
@@ -57,6 +58,7 @@ impl Magic {
          Magic::WordList => "BSWL",
          Magic::Spans => "BSSN",
          Magic::ChunkRows => "BSCR",
+         Magic::AlternativeCounts => "BSAC",
       }
    }
 }

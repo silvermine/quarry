@@ -15,6 +15,7 @@ use crate::errors::{QuarryError, Result};
 use crate::formats::fast_values::FastValueKind;
 use crate::formats::lexical::term_key::{is_valid_field_name, is_valid_variant_name};
 use crate::formats::permissions::{Claim, DefaultVisibility, MAX_ATTRIBUTES};
+use crate::formats::token_position::MAX_ALTERNATIVES;
 use crate::schema::canonical_json::get_canonical_hash;
 
 /// The most documents a retrieval list keeps, and the largest phrase rescore window. A
@@ -93,7 +94,43 @@ pub struct Variant {
    /// BM25 parameters for this variant, each falling back to the index-wide value.
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub bm25: Option<VariantBm25>,
+
+   /// Makes a match at a position that holds several alternatives count less, by the
+   /// count of alternatives there (docs/ranking.md#alternative-weight). A pair variant
+   /// takes it from its source.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub alternative_weight: Option<AlternativeWeight>,
 }
+
+/// The curve of a variant's alternative weight: a match at a position that holds n
+/// alternatives weighs 1 / (1 + (log2(n) / log2(halfAt)) ^ steepness), so one alternative
+/// weighs 1 and `half_at` alternatives weigh one half.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AlternativeWeight {
+   pub half_at: f64,
+   pub steepness: f64,
+}
+
+impl AlternativeWeight {
+   /// The weight of a match at a position that holds `count` alternatives: 1 for one.
+   pub fn get_weight(&self, count: usize) -> f64 {
+      if count <= 1 {
+         return 1.0;
+      }
+
+      1.0 / (1.0 + ((count as f64).log2() / self.half_at.log2()).powf(self.steepness))
+   }
+
+   /// The weight of each count of alternatives a position can hold, by count, so that a
+   /// builder or a search that weighs many matches looks each weight up.
+   pub fn list_weights(&self) -> WeightTable {
+      std::array::from_fn(|count| self.get_weight(count))
+   }
+}
+
+/// Alternative weights by count of alternatives, from 0 to the most a position holds.
+pub type WeightTable = [f64; MAX_ALTERNATIVES + 1];
 
 /// A variant's own BM25 parameters; one left out is the index-wide value.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -909,6 +946,16 @@ impl IndexSchema {
 
       Bm25 { k1: own.and_then(|own| own.k1).unwrap_or(self.bm25.k1), b: own.and_then(|own| own.b).unwrap_or(self.bm25.b) }
    }
+
+   /// A text variant's alternative weight, which a pair variant takes from its source;
+   /// `None` when the variant weighs every match the same.
+   pub fn get_alternative_weight(&self, field: &str, variant: &str) -> Option<AlternativeWeight> {
+      let variants = &self.as_text(field)?.variants;
+      let config = variants.get(variant)?;
+      let source = config.pairs_of.as_ref().map_or(Some(config), |source| variants.get(source))?;
+
+      source.alternative_weight
+   }
 }
 
 /// Rewrites every integral double as an integer, as a JavaScript reader sees `5.0` and `5`
@@ -936,6 +983,39 @@ fn check_range(problems: &mut Vec<String>, path: &str, is_valid: bool, rule: &st
    if !is_valid {
       problems.push(format!("{path} {rule}"));
    }
+}
+
+/// A variant's alternative weight: a finite `halfAt` above 1 and a finite `steepness` above
+/// 0, so the weight falls as alternatives grow, a weight above 0 at the most alternatives,
+/// so that no term frequency is 0, and none on a pair variant.
+fn check_alternative_weight(problems: &mut Vec<String>, path: &str, config: &Variant) {
+   let Some(weight) = &config.alternative_weight else {
+      return;
+   };
+
+   check_range(
+      problems,
+      &format!("{path}.alternativeWeight.halfAt"),
+      weight.half_at.is_finite() && weight.half_at > 1.0,
+      "must be finite and greater than 1",
+   );
+   check_range(
+      problems,
+      &format!("{path}.alternativeWeight.steepness"),
+      weight.steepness.is_finite() && weight.steepness > 0.0,
+      "must be finite and greater than 0",
+   );
+   check_range(problems, &format!("{path}.alternativeWeight"), config.pairs_of.is_none(), "is taken from the source of a pair variant");
+
+   // With k1 0, a term frequency of 0 makes BM25 0 / 0.
+   let is_valid_curve = weight.half_at.is_finite() && weight.half_at > 1.0 && weight.steepness.is_finite() && weight.steepness > 0.0;
+
+   check_range(
+      problems,
+      &format!("{path}.alternativeWeight"),
+      !is_valid_curve || weight.get_weight(MAX_ALTERNATIVES) > 0.0,
+      &format!("must give a position of {MAX_ALTERNATIVES} tokens a weight above 0"),
+   );
 }
 
 /// The numeric, literal, and length rules the structure itself carries, checked before
@@ -972,6 +1052,7 @@ fn check_structure(schema: &IndexSchema, problems: &mut Vec<String>) {
                   config.pairs_of.is_some() || config.max_empty_between == 0,
                   "applies only to a pair variant",
                );
+               check_alternative_weight(problems, &path, config);
             }
          }
          FieldDefinition::Vector(vector) => {
@@ -1690,6 +1771,68 @@ mod tests {
       assert!(schema(serde_json::json!({ "b": 1.5 })).is_err());
       assert!(schema(serde_json::json!({ "k1": -1 })).is_err());
       assert!(schema(serde_json::json!({ "c": 1 })).is_err());
+   }
+
+   #[test]
+   fn weighs_alternatives_on_the_chosen_curve_and_checks_its_parameters() {
+      let schema = |weight: serde_json::Value| {
+         parse_index_schema(serde_json::json!({
+             "fields": {
+                 "body": {
+                     "kind": "text",
+                     "variants": {
+                         "exact": { "weight": 1, "alternativeWeight": weight },
+                         "pairs": { "weight": 1, "pairsOf": "exact" },
+                         "plain": { "weight": 1 },
+                     },
+                 },
+             },
+         }))
+      };
+      let parsed = schema(serde_json::json!({ "halfAt": 20, "steepness": 4.27 })).unwrap();
+      let curve = parsed.get_alternative_weight("body", "exact").unwrap();
+      let rounded = |count: usize| (curve.get_weight(count) * 100.0).round() / 100.0;
+
+      assert_eq!(curve.get_weight(1), 1.0);
+      assert_eq!(curve.list_weights()[49], curve.get_weight(49));
+      assert_eq!(curve.list_weights().len(), 65);
+      assert_eq!(curve.get_weight(0), 1.0);
+      assert_eq!(rounded(2), 1.0);
+      assert_eq!(rounded(4), 0.96);
+      assert_eq!(rounded(10), 0.75);
+      assert_eq!(curve.get_weight(20), 0.5);
+      assert_eq!(rounded(49), 0.25);
+      assert_eq!(parsed.get_alternative_weight("body", "pairs"), Some(curve));
+      assert_eq!(parsed.get_alternative_weight("body", "plain"), None);
+      assert_eq!(serde_json::to_value(&parsed).unwrap()["fields"]["body"]["variants"]["exact"]["alternativeWeight"]["halfAt"], 20.0);
+      assert!(serde_json::to_value(&parsed).unwrap()["fields"]["body"]["variants"]["plain"].get("alternativeWeight").is_none());
+
+      for (weight, problem) in [
+         (serde_json::json!({ "halfAt": 1, "steepness": 4 }), "halfAt must be finite and greater than 1"),
+         (serde_json::json!({ "halfAt": 20, "steepness": 0 }), "steepness must be finite and greater than 0"),
+         (serde_json::json!({ "halfAt": 2, "steepness": 1000 }), "alternativeWeight must give a position of 64 tokens a weight above 0"),
+      ] {
+         let error = schema(weight).unwrap_err().to_string();
+
+         assert!(error.contains(problem), "{error}");
+      }
+
+      assert!(schema(serde_json::json!({ "halfAt": 20 })).is_err());
+      assert!(schema(serde_json::json!({ "halfAt": 20, "steepness": 4, "other": 1 })).is_err());
+
+      let on_pairs = parse_index_schema(serde_json::json!({
+          "fields": {
+              "body": {
+                  "kind": "text",
+                  "variants": {
+                      "exact": { "weight": 1 },
+                      "pairs": { "weight": 1, "pairsOf": "exact", "alternativeWeight": { "halfAt": 20, "steepness": 4 } },
+                  },
+              },
+          },
+      }));
+
+      assert!(on_pairs.unwrap_err().to_string().contains("alternativeWeight is taken from the source of a pair variant"));
    }
 
    #[test]

@@ -1,3 +1,4 @@
+pub mod alternatives;
 pub mod dictionary;
 pub mod pairs;
 pub mod positions;

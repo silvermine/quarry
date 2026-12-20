@@ -349,9 +349,9 @@ deployment can make a worker copy those indexes before their queries arrive.
      the metadata, ID maps, dictionary indexes, and filter columns of every warm index,
      because every query reads them. Then it copies one index at a time, most searched
      first: its dictionary blocks, postings, stored fields, vector signatures, positions,
-     and rescore rows. When the replica has no more room, the data that is left out
-     belongs to the least searched index, not to a part of every index. Each copy serves
-     reads when it is whole.
+     alternative counts, and rescore rows. When the replica has no more room, the data
+     that is left out belongs to the least searched index, not to a part of every index.
+     Each copy serves reads when it is whole.
    * **Copies run after the response.** A function host freezes an instance between
      requests, so background copies progress only while a request runs. The Lambda host
      registers an extension in its own process. While copies remain, the extension keeps
@@ -1184,7 +1184,7 @@ alternative. Synonyms do not change a weight. Tombstoned units count.
 | Measure | Value | Left out when |
 | --- | --- | --- |
 | `coverage` | The summed weights of the words that the field holds, divided by the summed weights of all the words | Never |
-| `strength` | The BM25 score of the field divided by its largest value: Σ weight × tf × (k1 + 1) / (tf + k1 × L) over Σ weight × (k1 + 1), where L = 1 − b + b × length / average length, and tf counts the positions of the word's best form (see below) | Never |
+| `strength` | The BM25 score of the field divided by its largest value: Σ weight × tf × (k1 + 1) / (tf + k1 × L) over Σ weight × (k1 + 1), where L = 1 − b + b × length / average length, and tf counts the positions of the word's best form, or sums their weights in a variant with an [alternative weight](ranking.md#alternative-weight) (see below) | Never |
 | `proximity` | For each pair of words, 1 / (1 + cost), 0 when the cost is `phrase.maxGap` or more, averaged with the summed weights of its two words. The cost is that of [proximity mode](ranking.md#proximity-mode), and a pair with a word that the field does not hold counts as 0. With more than 8 words, only words at most 3 apart pair | Fewer than two words, or a variant without `positions` |
 | `inOrder` | The neighbor pairs of the request (words with at most `phrase.maxEmptyBetween` empty positions, and nothing else, between them) that are neighbors in the field in the same order, divided by all the neighbor pairs | No neighbor pair, or a variant without `positions` |
 | `similarity` | 2 × shared words / (request words + field words), as [field matching](ranking.md#field-matching) calculates it, except that a word held through a one-word synonym is shared here, where field matching counts only the request's own forms. With a `valueGap`, the similarity of each value, and the best one; `value` gives its index | A variant without `wordCounts`, or a chunk-unit field |
@@ -1342,10 +1342,12 @@ no chunk holds the whole search.
 part is, over the words that the chunk holds, IDF × (1 + 0.5 × sat), where sat = (tf − 1)
 / (tf − 1 + k1) for the tf of the word in the chunk and the BM25 k1 of the field variant.
 Repeats of a word thus add at most half of its IDF, and the length of the chunk does not
-count. The second part is the IDF of the positions of the heaviest phrase that the chunk
-holds. The **share** of the field variant is the sum of the two parts divided by the most
-that the variant's search can earn: 1.5 times the IDF of its words, plus the IDF of its
-positions. Then:
+count. In a variant with an [alternative weight](ranking.md#alternative-weight), a word
+earns IDF × w × (1 + 0.5 × sat), where w is the largest weight among its positions in the
+chunk, and tf is the sum of their weights. The second part is the IDF of the positions of
+the heaviest phrase that the chunk holds. The **share** of the field variant is the sum of
+the two parts divided by the most that the variant's search can earn: 1.5 times the IDF of
+its words, plus the IDF of its positions. Then:
 
    * **A search with a phrase**, with two or more distinct words in some field variant:
      the word score of a chunk without the whole phrase is its highest share among those

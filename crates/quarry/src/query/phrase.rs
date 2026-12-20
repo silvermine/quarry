@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use futures::future::{try_join, try_join_all};
+use indexmap::IndexSet;
 
 use crate::errors::{QuarryError, Result};
 use crate::formats::document_store::Tokens;
@@ -15,6 +16,7 @@ use crate::formats::lexical::postings::{BlockedListHead, PostingArrays, POSTINGS
 use crate::formats::lexical::term_key::get_term_key;
 use crate::formats::token_position::{list_distinct_words, TokenPosition};
 use crate::js_math::{js_max, js_min};
+use crate::query::alternative_weights::{load_field_weights, plan_weighted_fields, UnitWeights, WeightedField};
 use crate::query::idf::get_idf;
 use crate::query::request::NormalizedRequest;
 use crate::query::segment_state::SegmentState;
@@ -107,7 +109,7 @@ pub(crate) fn get_pair_proximity(cost: f64, max_gap: f64) -> f64 {
 
 /// Position groups or posting blocks of one list separated by at most this many bytes
 /// share one read.
-const PREFETCH_GAP_BYTES: u64 = 4096;
+pub(crate) const PREFETCH_GAP_BYTES: u64 = 4096;
 
 pub(crate) fn get_candidate_range(candidate: &PhraseCandidate, is_chunk: bool) -> OrdinalRange {
    if !is_chunk {
@@ -261,7 +263,6 @@ fn list_proximity_pairs(variant: &str, tokens: &[TokenPosition], max_empty_betwe
 /// it, so an exact in-order neighbor costs 0 and a swapped neighbor costs 1. Two tokens at
 /// one position are not in order, so they cost the same as swapped neighbors.
 pub(crate) fn get_pair_cost(first: &[u32], second: &[u32], step: u32) -> f64 {
-   let steps = |distance: u32| f64::from(distance.div_ceil(step));
    let mut best = f64::INFINITY;
    let mut j = 0;
 
@@ -278,15 +279,28 @@ pub(crate) fn get_pair_cost(first: &[u32], second: &[u32], step: u32) -> f64 {
       }
 
       if let Some(&next) = second.get(following) {
-         best = js_min(best, steps(next - position) - 1.0);
+         best = js_min(best, get_position_cost(position, next, step));
       }
 
       if j > 0 {
-         best = js_min(best, steps(position - second[j - 1]));
+         best = js_min(best, get_position_cost(position, second[j - 1], step));
       }
    }
 
    best
+}
+
+/// The cost of one position of the first token and one of the second, as
+/// `get_pair_cost` counts it: the forward steps minus one when the second follows, the
+/// steps when it precedes, and 1 at one position.
+fn get_position_cost(position: u32, other: u32, step: u32) -> f64 {
+   let steps = |distance: u32| f64::from(distance.div_ceil(step));
+
+   match other.cmp(&position) {
+      std::cmp::Ordering::Greater => steps(other - position) - 1.0,
+      std::cmp::Ordering::Less => steps(position - other),
+      std::cmp::Ordering::Equal => 1.0,
+   }
 }
 
 #[derive(Clone, Copy)]
@@ -358,21 +372,25 @@ struct WindowWord {
    terms: Vec<usize>,
 }
 
-/// A pair's two words in one positioned field, as indexes into the window's words, and
-/// the share of a pair's credit that a match in this field earns.
+/// A pair's two words in one positioned field, as indexes into the window's words, the
+/// share of a pair's credit that a match in this field earns, and the field variant, as an
+/// index into the window's field variants.
 #[derive(Clone, Copy)]
 struct PairField {
    first: usize,
    second: usize,
    share: f64,
+   field_variant: usize,
 }
 
-/// What a window's bonuses read: each distinct term and word once, and for each pair, its
-/// words in each positioned field in request order.
+/// What a window's bonuses read: each distinct term and word once, for each pair its words
+/// in each positioned field in request order, and the alternative weights of each distinct
+/// field variant of a pair, which a pair field names by its index.
 struct WindowPlan<'a> {
    terms: Vec<(String, &'a str)>,
    words: Vec<WindowWord>,
    pair_fields: Vec<Vec<PairField>>,
+   weighted: Vec<WeightedField>,
    query_adjacent: usize,
 }
 
@@ -432,6 +450,7 @@ fn set_field_shares(pair_fields: &mut [Vec<PairField>], is_field_weighted: bool)
 fn plan_window<'a>(pairs: &'a [PhrasePair], schema: &IndexSchema, request: &NormalizedRequest) -> WindowPlan<'a> {
    let mut builder = PlanBuilder::default();
    let mut pair_fields = Vec::with_capacity(pairs.len());
+   let mut field_variants: IndexSet<(String, String)> = IndexSet::new();
 
    for pair in pairs {
       let mut fields = Vec::new();
@@ -445,18 +464,27 @@ fn plan_window<'a>(pairs: &'a [PhrasePair], schema: &IndexSchema, request: &Norm
          let is_chunk = field.unit == Unit::Chunk;
          let first = builder.add_word(&field_variant, is_chunk, &pair.first);
          let second = builder.add_word(&field_variant, is_chunk, &pair.second);
+         let (field_variant_index, _) = field_variants.insert_full((name.clone(), pair.variant.clone()));
 
-         fields.push(PairField { first, second, share: get_field_weight(field, &field_variant, &pair.variant, request) });
+         fields.push(PairField {
+            first,
+            second,
+            share: get_field_weight(field, &field_variant, &pair.variant, request),
+            field_variant: field_variant_index,
+         });
       }
       pair_fields.push(fields);
    }
 
    set_field_shares(&mut pair_fields, request.phrase.field_weighted);
 
+   let weighted = plan_weighted_fields(schema, field_variants.iter().map(|(field, variant)| (field.as_str(), variant.as_str())));
+
    WindowPlan {
       terms: builder.terms,
       words: builder.words,
       pair_fields,
+      weighted,
       query_adjacent: pairs.iter().filter(|pair| pair.is_query_adjacent).count(),
    }
 }
@@ -710,6 +738,18 @@ async fn read_segment_words(
       .collect())
 }
 
+/// Load the alternative weights of each of the window's field variants in one segment,
+/// for the units of the segment's window candidates.
+async fn load_window_weights(
+   segment: &SegmentState,
+   plan: &WindowPlan<'_>,
+   members: &[&PhraseCandidate],
+) -> Result<Vec<Option<UnitWeights>>> {
+   let get_ranges = |unit: Unit| list_candidate_ranges(members, unit == Unit::Chunk).iter().map(|range| (range.start, range.end)).collect();
+
+   load_field_weights(segment, &plan.weighted, get_ranges).await
+}
+
 /// The units of a list that fall in a range.
 fn list_units_in(units: &UnitList, range: OrdinalRange) -> &UnitSlice {
    let start = units.partition_point(|(unit, _)| *unit < range.start);
@@ -718,8 +758,8 @@ fn list_units_in(units: &UnitList, range: OrdinalRange) -> &UnitSlice {
    &units[start..end]
 }
 
-/// The positions of each unit both lists hold, in ascending unit order.
-fn list_shared_units<'a>(first: &'a UnitSlice, second: &'a UnitSlice) -> impl Iterator<Item = (&'a [u32], &'a [u32])> {
+/// The positions of each unit both lists hold, in ascending unit order, with the unit.
+fn list_shared_units<'a>(first: &'a UnitSlice, second: &'a UnitSlice) -> impl Iterator<Item = (u32, &'a [u32], &'a [u32])> {
    let mut next = 0;
 
    first.iter().filter_map(move |(unit, positions)| {
@@ -727,34 +767,104 @@ fn list_shared_units<'a>(first: &'a UnitSlice, second: &'a UnitSlice) -> impl It
          next += 1;
       }
 
-      second.get(next).filter(|(other, _)| other == unit).map(|(_, other)| (positions.as_slice(), other.as_slice()))
+      second.get(next).filter(|(other, _)| other == unit).map(|(_, other)| (*unit, positions.as_slice(), other.as_slice()))
    })
 }
 
 fn get_best_unit_cost(first: &UnitSlice, second: &UnitSlice, step: u32) -> f64 {
-   list_shared_units(first, second).fold(f64::INFINITY, |best, (positions, other)| js_min(best, get_pair_cost(positions, other, step)))
+   list_shared_units(first, second).fold(f64::INFINITY, |best, (_, positions, other)| js_min(best, get_pair_cost(positions, other, step)))
+}
+
+/// Whether the second word follows the first within one step of up to `step` positions,
+/// in one unit's positions.
+fn is_followed(positions: &[u32], following: &[u32], step: u32) -> bool {
+   // Positions within a unit ascend, so the first following position is a binary search.
+   positions
+      .iter()
+      .any(|&position| following.get(following.partition_point(|&other| other <= position)).is_some_and(|&next| next - position <= step))
 }
 
 /// Whether the second word follows the first within one step of up to `step` positions,
 /// in some unit.
 fn has_adjacent_positions(first: &UnitSlice, second: &UnitSlice, step: u32) -> bool {
-   // Positions within a unit ascend, so the first following position is a binary search.
-   list_shared_units(first, second).any(|(positions, following)| {
-      positions
-         .iter()
-         .any(|&position| following.get(following.partition_point(|&other| other <= position)).is_some_and(|&next| next - position <= step))
+   list_shared_units(first, second).any(|(_, positions, following)| is_followed(positions, following, step))
+}
+
+/// A pair's best credits in one unit whose positions have alternative weights, each
+/// position's weight given in `first_weights` and `second_weights`: the largest proximity
+/// of two of its positions at most `reach` apart, each taken times the lower weight of the
+/// two, and the largest such lower weight of an in-order neighbor, whose cost is 0
+/// (docs/ranking.md#alternative-weight). A weight is at most 1, so a pair whose proximity
+/// is at most the best credit so far cannot pass that credit, and the scan narrows its
+/// reach to the cost that can still pass the credit. Thus a large `phrase.maxGap` does
+/// not make the scan visit every two positions.
+fn get_weighted_unit_pair(first: &[u32], second: &[u32], weights: (&[f64], &[f64]), step: u32, max_gap: f64, reach: u32) -> (f64, f64) {
+   let (mut proximity, mut in_order) = (0.0, 0.0);
+
+   for (&position, &weight) in first.iter().zip(weights.0) {
+      // 1 / (1 + cost) passes the best credit p only when cost < 1 / p − 1.
+      let reach = if proximity > 0.0 { reach.min(get_proximity_reach(step, (1.0 / proximity) - 1.0)) } else { reach };
+      let start = second.partition_point(|&other| other < position.saturating_sub(reach));
+      let near = second[start..].iter().zip(&weights.1[start..]).take_while(|(&other, _)| other <= position.saturating_add(reach));
+
+      for (&other, &other_weight) in near {
+         let cost = get_position_cost(position, other, step);
+         let lower = js_min(weight, other_weight);
+
+         proximity = js_max(proximity, lower * get_pair_proximity(cost, max_gap));
+
+         if cost == 0.0 {
+            in_order = js_max(in_order, lower);
+         }
+      }
+   }
+
+   (proximity, in_order)
+}
+
+/// A pair's best credits over a candidate's units with alternative weights, as
+/// `get_weighted_unit_pair` gives them in one unit, with positions at most `reach` apart.
+/// A unit whose positions each hold one token gets the credits of its cheapest cost.
+fn get_weighted_pair(first: &UnitSlice, second: &UnitSlice, weights: &UnitWeights, step: u32, max_gap: f64, reach: u32) -> (f64, f64) {
+   list_shared_units(first, second).fold((0.0, 0.0), |(proximity, in_order), (unit, positions, other)| {
+      let counts = weights.get_counts(unit);
+      let (unit_proximity, unit_in_order) = if counts.is_empty() {
+         let cost = get_pair_cost(positions, other, step);
+
+         (get_pair_proximity(cost, max_gap), if cost == 0.0 { 1.0 } else { 0.0 })
+      } else {
+         let weigh = |positions: &[u32]| -> Vec<f64> { positions.iter().map(|&position| weights.get_weight(counts, position)).collect() };
+
+         get_weighted_unit_pair(positions, other, (&weigh(positions), &weigh(other)), step, max_gap, reach)
+      };
+
+      (js_max(proximity, unit_proximity), js_max(in_order, unit_in_order))
    })
 }
 
-/// One segment's words and, in proximity mode, the weight of each pair in each field,
-/// which rest only on the segment's document frequencies and unit counts.
+/// How far apart two positions can be and still cost less than `max_gap`: fewer than
+/// `max_gap` + 1 steps.
+fn get_proximity_reach(step: u32, max_gap: f64) -> u32 {
+   ((max_gap.ceil() + 1.0) * f64::from(step)).min(f64::from(u32::MAX)) as u32
+}
+
+/// One segment's words, in proximity mode the weight of each pair in each field, which
+/// rest only on the segment's document frequencies and unit counts, and the alternative
+/// weights of each of the window's field variants.
 struct SegmentScorer {
    words: Vec<Option<SegmentWord>>,
    weights: Vec<Vec<f64>>,
+   alternatives: Vec<Option<UnitWeights>>,
 }
 
 impl SegmentScorer {
-   fn new(segment: &SegmentState, plan: &WindowPlan<'_>, words: Vec<Option<SegmentWord>>, mode: PhraseMode) -> SegmentScorer {
+   fn new(
+      segment: &SegmentState,
+      plan: &WindowPlan<'_>,
+      words: Vec<Option<SegmentWord>>,
+      alternatives: Vec<Option<UnitWeights>>,
+      mode: PhraseMode,
+   ) -> SegmentScorer {
       let doc_count = segment.reader.entry.doc_count;
       let chunk_count = if doc_count > 0 { segment.get_chunk_range(doc_count - 1).end } else { 0 };
       let get_weight = |field: &PairField| {
@@ -772,7 +882,7 @@ impl SegmentScorer {
          PhraseMode::Adjacent => Vec::new(),
       };
 
-      SegmentScorer { words, weights }
+      SegmentScorer { words, weights, alternatives }
    }
 
    /// Each word's units in a candidate's range, or `None` when the range is empty or the
@@ -807,6 +917,7 @@ impl SegmentScorer {
    ) -> f64 {
       let units = self.list_word_units(candidate, plan);
       let step = request.phrase.max_empty_between as u32 + 1;
+      let reach = get_proximity_reach(step, request.phrase.max_gap);
       let mut total_weight = 0.0;
       let mut proximity = 0.0;
       let mut in_order = 0.0;
@@ -819,13 +930,18 @@ impl SegmentScorer {
                continue;
             };
 
-            let cost = get_best_unit_cost(first, second, step);
-            let pair_proximity = field.share * get_pair_proximity(cost, request.phrase.max_gap);
+            let (proximity, in_order) = match &self.alternatives[field.field_variant] {
+               Some(alternatives) => get_weighted_pair(first, second, alternatives, step, request.phrase.max_gap, reach),
+               None => {
+                  let cost = get_best_unit_cost(first, second, step);
+
+                  (get_pair_proximity(cost, request.phrase.max_gap), if cost == 0.0 { 1.0 } else { 0.0 })
+               }
+            };
+            let pair_proximity = field.share * proximity;
 
             if weight * pair_proximity > best.weight * best.proximity {
-               let is_in_order = cost == 0.0 && has_adjacent_positions(first, second, step);
-
-               best = PairScore { weight, proximity: pair_proximity, in_order: if is_in_order { field.share } else { 0.0 } };
+               best = PairScore { weight, proximity: pair_proximity, in_order: field.share * in_order };
             }
 
             best.weight = js_max(best.weight, weight);
@@ -845,18 +961,28 @@ impl SegmentScorer {
    /// A candidate's phrase bonus (adjacent mode): (phraseWeight x matchedPairs) /
    /// totalPairs, where a pair matches when, in any searched positions-enabled field, the
    /// second word follows the first within one step within one value or one chunk, and
-   /// counts as the largest share among the fields where it matches.
+   /// counts as the largest share among the fields where it matches. With alternative
+   /// weights, a field's share is taken times the best lower weight of a match's two
+   /// positions.
    fn get_phrase_bonus(&self, candidate: &PhraseCandidate, plan: &WindowPlan<'_>, request: &NormalizedRequest) -> f64 {
       let units = self.list_word_units(candidate, plan);
       let step = request.phrase.max_empty_between as u32 + 1;
-      let is_matched = |field: &&PairField| match (units[field.first], units[field.second]) {
-         (Some(first), Some(second)) => has_adjacent_positions(first, second, step),
-         _ => false,
+      let get_credit = |field: &PairField| {
+         let (Some(first), Some(second)) = (units[field.first], units[field.second]) else {
+            return 0.0;
+         };
+
+         match &self.alternatives[field.field_variant] {
+            // An in-order neighbor is at most one step away.
+            Some(alternatives) => field.share * get_weighted_pair(first, second, alternatives, step, request.phrase.max_gap, step).1,
+            None if has_adjacent_positions(first, second, step) => field.share,
+            None => 0.0,
+         }
       };
 
-      // A pair earns the largest share among the fields where it matches.
+      // A pair earns the largest credit among the fields where it matches.
       let matched: f64 =
-         plan.pair_fields.iter().map(|fields| fields.iter().filter(is_matched).fold(0.0, |share, field| js_max(share, field.share))).sum();
+         plan.pair_fields.iter().map(|fields| fields.iter().fold(0.0, |share, field| js_max(share, get_credit(field)))).sum();
 
       (request.phrase.weight * matched) / plan.pair_fields.len() as f64
    }
@@ -887,8 +1013,9 @@ pub async fn list_phrase_bonuses(
    let plan = &plan;
    let scored = try_join_all(by_segment.iter().map(|(segment, members)| async move {
       let member_candidates: Vec<&PhraseCandidate> = members.iter().map(|(_, candidate)| *candidate).collect();
-      let words = read_segment_words(segment, plan, &member_candidates).await?;
-      let scorer = SegmentScorer::new(segment, plan, words, request.phrase.mode);
+      let (words, alternatives) =
+         try_join(read_segment_words(segment, plan, &member_candidates), load_window_weights(segment, plan, &member_candidates)).await?;
+      let scorer = SegmentScorer::new(segment, plan, words, alternatives, request.phrase.mode);
       let bonuses: Vec<(usize, f64)> = members
          .iter()
          .map(|&(index, candidate)| {
@@ -1021,6 +1148,73 @@ mod tests {
       assert!(!has_adjacent_positions(&first, &other_unit, 3));
       assert_eq!(get_best_unit_cost(&first, &before, 2), 1.0);
       assert_eq!(get_best_unit_cost(&first, &other_unit, 2), f64::INFINITY);
+   }
+
+   #[test]
+   fn a_weighted_pair_takes_the_lower_weight_of_its_two_positions() {
+      let weigh = |positions: &[u32]| -> Vec<f64> { positions.iter().map(|&position| if position == 5 { 0.25 } else { 1.0 }).collect() };
+      let pair = |first: &[u32], second: &[u32], step: u32, max_gap: f64| {
+         get_weighted_unit_pair(first, second, (&weigh(first), &weigh(second)), step, max_gap, get_proximity_reach(step, max_gap))
+      };
+
+      // In order at 5 and 6: the lower weight is 0.25, for proximity and order alike.
+      assert_eq!(pair(&[5], &[6], 1, 4.0), (0.25, 0.25));
+      // A farther pair of full weight beats a near pair of low weight.
+      assert_eq!(pair(&[5, 10], &[6, 12], 1, 4.0), (0.5, 0.25));
+      // Swapped, or past the gap, it earns no order, and past the gap no proximity.
+      assert_eq!(pair(&[7], &[6], 1, 4.0), (0.5, 0.0));
+      assert_eq!(pair(&[0], &[20], 1, 4.0), (0.0, 0.0));
+      // With every weight 1, the credits are those of the cheapest cost.
+      assert_eq!(pair(&[1, 10], &[4, 20], 1, 4.0), (get_pair_proximity(get_pair_cost(&[1, 10], &[4, 20], 1), 4.0), 0.0));
+      assert_eq!(pair(&[0], &[2], 2, 4.0), (1.0, 1.0));
+      assert_eq!(pair(&[0], &[u32::MAX], 1, f64::MAX), (1.0 / f64::from(u32::MAX), 0.0));
+      // A reach of one step finds only the in-order neighbor.
+      assert_eq!(get_weighted_unit_pair(&[5, 10], &[6, 12], (&[0.25, 1.0], &[1.0, 1.0]), 1, 4.0, 1), (0.25, 0.25));
+   }
+
+   #[test]
+   fn a_narrowed_weighted_scan_gives_the_credits_of_a_full_scan() {
+      let mut seed = 3u64;
+      let mut next = |below: u32| {
+         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+         ((seed >> 33) as u32) % below
+      };
+      let full_scan = |first: &[u32], second: &[u32], weights: (&[f64], &[f64]), step: u32, max_gap: f64| {
+         let mut best = (0.0, 0.0);
+
+         for (&position, &weight) in first.iter().zip(weights.0) {
+            for (&other, &other_weight) in second.iter().zip(weights.1) {
+               let cost = get_position_cost(position, other, step);
+               let lower = js_min(weight, other_weight);
+
+               best.0 = js_max(best.0, lower * get_pair_proximity(cost, max_gap));
+               best.1 = if cost == 0.0 { js_max(best.1, lower) } else { best.1 };
+            }
+         }
+         best
+      };
+
+      for _ in 0..500 {
+         let list = |next: &mut dyn FnMut(u32) -> u32| {
+            let count = 1 + next(20);
+            let mut positions: Vec<u32> = (0..count).map(|_| next(300)).collect();
+
+            positions.sort_unstable();
+            positions.dedup();
+            positions
+         };
+         let (first, second) = (list(&mut next), list(&mut next));
+         let weigh =
+            |positions: &[u32]| -> Vec<f64> { positions.iter().map(|&position| [1.0, 0.75, 0.25][(position % 3) as usize]).collect() };
+         let (step, max_gap) = (1 + next(3), [4.0, 50.0, 1e12][next(3) as usize]);
+         let weights = (&weigh(&first)[..], &weigh(&second)[..]);
+
+         assert_eq!(
+            get_weighted_unit_pair(&first, &second, weights, step, max_gap, get_proximity_reach(step, max_gap)),
+            full_scan(&first, &second, weights, step, max_gap),
+            "{first:?} {second:?} {step} {max_gap}"
+         );
+      }
    }
 
    #[test]

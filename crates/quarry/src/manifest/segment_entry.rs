@@ -83,6 +83,10 @@ impl SpansRef {
    }
 }
 
+/// One unit kind's alternative counts, in groups as spans are
+/// (docs/formats/lexical.md#alternative-counts-bsac).
+pub type AlternativesRef = SpansRef;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudiencesRef {
    pub index: String,
@@ -113,6 +117,8 @@ pub enum ObjectRole {
    VectorSignatures,
    /// Read only by phrase scoring.
    Positions,
+   /// Read only by phrase scoring and chunk scores, for units with alternative weights.
+   AlternativeCounts,
    /// Read only by vector queries' rescoring.
    VectorRows,
 }
@@ -163,6 +169,13 @@ pub struct SegmentEntry {
    pub spans: Option<SpansRef>,
    #[serde(default, alias = "childSpans")]
    pub chunk_spans: Option<SpansRef>,
+
+   /// The alternative counts of document-unit and chunk-unit text fields, when the schema
+   /// weighs alternatives for any. A segment built before version 0.10 has none.
+   #[serde(default)]
+   pub alternatives: Option<AlternativesRef>,
+   #[serde(default)]
+   pub chunk_alternatives: Option<AlternativesRef>,
    pub objects: IndexMap<String, ObjectRecord>,
 }
 
@@ -231,6 +244,14 @@ impl Serialize for WrittenEntry<'_> {
          map.serialize_entry("chunkSpans", spans)?;
       }
 
+      if let Some(alternatives) = &entry.alternatives {
+         map.serialize_entry("alternatives", alternatives)?;
+      }
+
+      if let Some(alternatives) = &entry.chunk_alternatives {
+         map.serialize_entry("chunkAlternatives", alternatives)?;
+      }
+
       map.end()
    }
 }
@@ -290,6 +311,9 @@ impl SegmentEntry {
       roles.extend(self.spans.iter().chain(&self.chunk_spans).map(|spans| (spans.data.as_str(), ObjectRole::StoredFields)));
       roles.extend(self.postings.iter().map(|path| (path.as_str(), ObjectRole::Postings)));
       roles.extend(self.positions.iter().map(|path| (path.as_str(), ObjectRole::Positions)));
+      roles.extend(
+         self.alternatives.iter().chain(&self.chunk_alternatives).map(|store| (store.data.as_str(), ObjectRole::AlternativeCounts)),
+      );
       for vectors in self.vectors.values() {
          roles.insert(&vectors.binary, ObjectRole::VectorSignatures);
          roles.insert(&vectors.i8, ObjectRole::VectorRows);

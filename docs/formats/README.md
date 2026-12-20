@@ -21,7 +21,7 @@ other pages assume that you know it.
 | --- | --- |
 | [Conventions](README.md) (this page) | Byte order, varints, the file header and magic codes, segment metadata, term keys, ordinals and the chunk map, identifiers, integrity, and compatibility |
 | [Manifest](manifest.md) | The commit-log entry that describes one epoch: segments, statistics, object table, and the rules for writing it |
-| [Lexical](lexical.md) | The dictionary index and blocks, the shared dictionary, posting lists with precomputed impacts, and positions |
+| [Lexical](lexical.md) | The dictionary index and blocks, the shared dictionary, posting lists with precomputed impacts, positions, and alternative counts |
 | [Fast values](fast-values.md) | Per-document columns for dates, numbers, and keywords that filters, recency, and tie-breaks use |
 | [Vectors](vectors.md) | Binary signatures, int8 rescore vectors, the row map, the partition directory, and the partition build |
 | [Document store](document-store.md) | Row groups and their offsets, the document ID map, and delete versions |
@@ -98,6 +98,7 @@ type, the flags are 0.
 | `BSWL` | Word list | Variants | [Word lists](word-list.md) |
 | `BSSN` | Span group | Units in the group | [Document store](document-store.md#spans-bssn) |
 | `BSCR` | Chunk rows | Chunks in the segment | [Vectors](vectors.md#chunk-rows-bscr) |
+| `BSAC` | Alternative counts group | Lists in the group | [Lexical](lexical.md#alternative-counts-bsac) |
 
 The header applies only to the formats in this table. A file in an established external
 format keeps that format unchanged and has no Quarry header:
@@ -131,6 +132,8 @@ segment:
    * `doc/offsets.bin`, the [row group offsets](document-store.md#row-group-offsets-bsro)
    * `doc/span-offsets.bin` and `doc/chunk-span-offsets.bin`, the offsets of the
      [span groups](document-store.md#spans-bssn)
+   * `alt/offsets.bin` and `alt/chunk-offsets.bin`, the offsets of the
+     [alternative counts](lexical.md#alternative-counts-bsac)
    * every `vec/{field}/partitions.bin`, the
      [partition directories](vectors.md#partition-directory-bsvp)
 
