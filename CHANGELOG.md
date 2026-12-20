@@ -3,6 +3,66 @@
 All notable changes to this project will be documented in this file.
 See [our coding standards][commit-messages] for commit guidelines.
 
+## [0.9.0](https://github.com/silvermine/quarry/compare/v0.8.0...v0.9.0) (2026-12-20)
+
+
+### ⚠ BREAKING CHANGES
+
+* "Child" is "chunk" everywhere. An index built before this version is read without a
+  rebuild ([names before "chunk"](docs/formats/README.md#names-before-chunk)). Renamed:
+  * schema: `"unit": "child"` to `"unit": "chunk"`, and
+    `collapse.breadthBonus.perExtraChild` to `perExtraChunk`; the old names are still
+    read, and the schema hash does not change;
+  * producer upsert: `children` to `chunks`; a producer refuses `children`, and a builder
+    still reads it in the parts of an earlier producer;
+  * manifest: `childCount` (of `stats`, of a segment, and of a tombstone entry) to
+    `chunkCount`, and a segment's `children` and `childSpans` to `chunks` and
+    `chunkSpans`;
+  * segment files: `children.bin`, `doc/child-spans.bin`, and `doc/child-span-offsets.bin`
+    to `chunks.bin`, `doc/chunk-spans.bin`, and `doc/chunk-span-offsets.bin`, and the
+    `children` of document store rows and source rows to `chunks`;
+  * Rust crate: `Unit::Child` to `Unit::Chunk`; `NO_CHILD` to `NO_CHUNK`; `Child`,
+    `ChildRange`, `ChildReference`, `SegmentChild`, and `SourceChild` to `Chunk`,
+    `ChunkRange`, `ChunkReference`, `SegmentChunk`, and `SourceChunk`; `encode_child_map`,
+    `decode_child_map`, `get_child_range`, and `get_document_of_child` to
+    `encode_chunk_map`, `decode_chunk_map`, `get_chunk_range`, and
+    `get_document_of_chunk`; and each field named `child`, `children`, `child_count`,
+    `child_index`, `child_spans`, `is_child`, `best_child_index`, or `per_extra_child` to
+    the same name with `chunk`.
+* Upgrade in this order: query workers and garbage collection, then builders, then
+  producers. No format version changed, and software before 0.9 cannot read the new
+  names. After the first epoch that a 0.9 builder commits, or the first part that a 0.9
+  producer writes, software before 0.9 cannot read the index; to go back to that software,
+  roll back to an epoch from before the upgrade. A caller can send `chunks` or
+  `highlight.commonShare` only after every query worker has 0.9, because 0.8 refuses
+  both; until the caller sends `chunks`, a chunk-unit field gets no highlight
+  ([names before "chunk"](docs/formats/README.md#names-before-chunk)).
+* A schema cannot name `ord`, `id`, `chunks`, or `children` in `stored`: a document store
+  row holds these keys itself.
+* A search response has no `hits[].bestChild`. With the new `chunks` option, each hit
+  gives `meaning`, `chunkCount`, `matchedChunks`, and `chunks`, its top chunks
+  ([Chunks](docs/query.md#chunks)). An index built before 0.9 gives each chunk a
+  `meaning` of `null` until a merge or a rebuild writes the segments of the index again.
+* A highlight and the match details of a field have no `child`. A chunk-unit field is
+  highlighted in `hits[].chunks[].highlights`, and measured in
+  `hits[].chunks[].matchInfo` with `chunks.matchInfo`. Without `chunks`, a chunk-unit
+  field gets no highlight, and without `chunks.matchInfo` it is not measured, whether the
+  request names it or not.
+* The `passages` option, on `master` after 0.8.0 and never released, is gone; `chunks`
+  replaces it.
+
+### Features
+
+* map each chunk to its vector row ([fa2c27f](https://github.com/silvermine/quarry/commit/fa2c27ffa091bc9c48e432c267dc99384f82007a))
+* score every chunk of the hits of a page, and give the top ones ([3ab7eeb](https://github.com/silvermine/quarry/commit/3ab7eeb880a7826fe4226904cd27edd34a24172e))
+* tell which query words of a highlight are common ([c9afdee](https://github.com/silvermine/quarry/commit/c9afdee2edb3c508253b626e88abeae94a9fa40a))
+
+
+### Performance Improvements
+
+* read only the list of a span group that a highlight needs ([aa7baf5](https://github.com/silvermine/quarry/commit/aa7baf5910d58098b97bc2c741842ec1618903bf))
+
+
 ## [0.8.0](https://github.com/silvermine/quarry/compare/v0.7.1...v0.8.0) (2026-12-18)
 
 
