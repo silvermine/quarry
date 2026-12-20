@@ -1967,7 +1967,7 @@ dependencies = [
 
 [[package]]
 name = "quarry-cli"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2006,7 +2006,7 @@ dependencies = [
 
 [[package]]
 name = "quarry-node"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "indexmap",
  "napi",
@@ -2022,7 +2022,7 @@ dependencies = [
 
 [[package]]
 name = "quarry-server"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2354,7 +2354,7 @@ dependencies = [
 
 [[package]]
 name = "silvermine-quarry"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "aws-config",
