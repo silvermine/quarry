@@ -31,7 +31,7 @@ use crate::formats::permissions::{AttributeSpec, BitmapRange, PermissionIndex};
 use crate::formats::roaring::{decode_roaring, TombstoneSet};
 use crate::formats::segment_meta::parse_segment_meta;
 use crate::formats::spans::SpanGroup;
-use crate::formats::vectors::{parse_partition_directory, parse_row_map, PartitionDirectory, RowOwner};
+use crate::formats::vectors::{parse_chunk_rows, parse_partition_directory, parse_row_map, PartitionDirectory, RowOwner};
 use crate::manifest::segment_entry::{SegmentEntry, SpansRef, VectorFieldRecord};
 use crate::metrics::read_context::record_read;
 use crate::metrics::read_trace::{is_tracing, run_traced_read, trace_read};
@@ -736,6 +736,16 @@ impl SegmentReader {
       self.load(&field.rowmap, |bytes| parse_row_map(&bytes)).await
    }
 
+   /// Each chunk's vector row in a chunk-unit field, by chunk ordinal; `None` for a
+   /// segment built before the file existed.
+   pub async fn get_chunk_rows(&self, field: &VectorFieldRecord) -> Result<Option<Arc<Vec<u32>>>> {
+      let Some(key) = &field.chunk_rows else {
+         return Ok(None);
+      };
+
+      Ok(Some(self.load(key, |bytes| parse_chunk_rows(&bytes)).await?))
+   }
+
    /// Read several row ranges of a matrix-shaped file (a header, then fixed-size rows):
    /// ranges at most `max_gap_rows` apart share one ranged read, and each range gets its
    /// own rows back, never the rows between. Returns each range's rows, in the order
@@ -1055,6 +1065,60 @@ mod tests {
       // Each group read owns a buffer of its own length, so the cache counts what it holds.
       assert!(read.iter().all(|group| group.is_buffer_unique()));
       assert_eq!(cache.get_stats().bytes - before, read.iter().map(|group| group.byte_length() as u64).sum::<u64>());
+   }
+
+   #[tokio::test]
+   async fn the_chunk_rows_of_a_build_agree_with_its_row_map() {
+      use crate::engine::{Engine, EngineOptions};
+      use crate::formats::vectors::NO_ROW;
+      use crate::manifest::manifest::{get_log_key, parse_manifest};
+      use crate::producer::format::encode_vector_value;
+      use crate::producer::producer::Producer;
+      use crate::schema::index_schema::parse_index_schema;
+      use crate::testing::memory_blob_store::MemoryBlobStore;
+
+      let durable: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+      let serving: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+      let schema = parse_index_schema(json!({
+         "fields": {
+            "titleVector": { "kind": "vector", "unit": "document", "dims": 32 },
+            "chunkVector": { "kind": "vector", "unit": "chunk", "dims": 32 },
+         },
+      }));
+      let vector = |axis: usize| {
+         let mut values = vec![0.0f32; 32];
+
+         values[axis] = 1.0;
+         encode_vector_value(&values)
+      };
+      let with_vector = |key: &str, axis: usize| json!({ "key": key, "vectors": { "chunkVector": vector(axis) } });
+      let producer = Producer::new(durable.clone());
+      let mut transaction = producer.begin_replace("test", Some(schema.unwrap()), Some(1)).await.unwrap();
+
+      transaction
+         .upsert_value(
+            &json!({ "id": "a", "vectors": { "titleVector": vector(0) }, "chunks": [ with_vector("a0", 1), { "key": "a1" } ] }),
+            Some(1),
+         )
+         .unwrap();
+      transaction.upsert_value(&json!({ "id": "b", "chunks": [ with_vector("b0", 2), with_vector("b1", 3) ] }), Some(1)).unwrap();
+      transaction.commit().await.unwrap();
+      Engine::new(EngineOptions::new(durable.clone(), serving.clone())).build("test").await.unwrap();
+
+      let manifest = parse_manifest(&durable.get(&format!("indexes/test/{}", get_log_key(1)), None).await.unwrap()).unwrap();
+      let entry = Arc::new(manifest.segments.into_iter().next().unwrap());
+      let cache = Arc::new(LruCache::<CachedObject>::new(1 << 30));
+      let reader = SegmentReader::new(Arc::new(TieredStore::new(serving, durable)), "test", entry.clone(), cache, None);
+      let field = &entry.vectors["chunkVector"];
+      let rows = reader.get_chunk_rows(field).await.unwrap().unwrap();
+      let owners = reader.get_row_map(field).await.unwrap();
+      let chunk_owners: Vec<Option<(u32, u32)>> = rows
+         .iter()
+         .map(|&row| (row != NO_ROW).then(|| (owners[row as usize].document_ordinal, owners[row as usize].chunk_index)))
+         .collect();
+
+      assert_eq!(chunk_owners, vec![Some((0, 0)), None, Some((1, 0)), Some((1, 1))]);
+      assert!(reader.get_chunk_rows(&entry.vectors["titleVector"]).await.unwrap().is_none());
    }
 
    #[tokio::test]

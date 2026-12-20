@@ -31,6 +31,7 @@ pub enum Magic {
    SharedDictionary,
    WordList,
    Spans,
+   ChunkRows,
 }
 
 impl Magic {
@@ -55,6 +56,7 @@ impl Magic {
          Magic::SharedDictionary => "BSSD",
          Magic::WordList => "BSWL",
          Magic::Spans => "BSSN",
+         Magic::ChunkRows => "BSCR",
       }
    }
 }

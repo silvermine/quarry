@@ -178,6 +178,45 @@ pub fn parse_row_map(bytes: &[u8]) -> Result<Vec<RowOwner>> {
       .collect())
 }
 
+/// A chunk with no row in a chunk rows file.
+pub const NO_ROW: u32 = 0xffff_ffff;
+
+/// Map each chunk of a segment, by its chunk ordinal, to its vector row, or `NO_ROW`, from
+/// the row map of a chunk-unit field. `first_chunks` holds each document's first chunk
+/// ordinal, then the segment's chunk count.
+pub fn build_chunk_rows(owners: &[RowOwner], first_chunks: &[u32]) -> Vec<u32> {
+   let mut rows = vec![NO_ROW; first_chunks.last().copied().unwrap_or(0) as usize];
+
+   for (row, owner) in owners.iter().enumerate() {
+      rows[(first_chunks[owner.document_ordinal as usize] + owner.chunk_index) as usize] = row as u32;
+   }
+
+   rows
+}
+
+pub fn encode_chunk_rows(rows: &[u32]) -> Vec<u8> {
+   let mut writer = ByteWriter::with_capacity(HEADER_SIZE + (4 * rows.len()));
+
+   write_header(&mut writer, Magic::ChunkRows, rows.len() as u32, 0);
+
+   for row in rows {
+      writer.write_u32(*row);
+   }
+
+   writer.into_bytes()
+}
+
+pub fn parse_chunk_rows(bytes: &[u8]) -> Result<Vec<u32>> {
+   let header = read_header(bytes, Magic::ChunkRows)?;
+   let count = header.record_count as usize;
+
+   if bytes.len() < HEADER_SIZE + (4 * count) {
+      return Err(QuarryError::CorruptData("chunk rows are truncated".to_string()));
+   }
+
+   Ok((0..count).map(|index| u32_at(bytes, HEADER_SIZE + (4 * index))).collect())
+}
+
 /// The partition directory format version with P signature centroids, which builds before
 /// int8 centroids wrote and readers still read.
 pub const SIGNATURE_CENTROIDS_VERSION: u16 = 1;
@@ -703,5 +742,23 @@ mod tests {
       assert!(assert_valid_dims(64).is_ok());
       assert!(assert_valid_dims(0).is_err());
       assert!(assert_valid_dims(48).is_err());
+   }
+
+   #[test]
+   fn maps_each_chunk_to_its_row_and_a_chunk_without_a_vector_to_no_row() {
+      // Documents 0 and 1 have two chunks each, and chunk 0 of document 1 has no vector.
+      let owners = [
+         RowOwner { document_ordinal: 1, chunk_index: 1 },
+         RowOwner { document_ordinal: 0, chunk_index: 0 },
+         RowOwner { document_ordinal: 0, chunk_index: 1 },
+      ];
+      let rows = build_chunk_rows(&owners, &[0, 2, 4]);
+      let bytes = encode_chunk_rows(&rows);
+
+      assert_eq!(rows, vec![1, 2, NO_ROW, 0]);
+      assert_eq!(bytes.len(), HEADER_SIZE + 16);
+      assert_eq!(parse_chunk_rows(&bytes).unwrap(), rows);
+      assert!(parse_chunk_rows(&bytes[..bytes.len() - 1]).is_err());
+      assert_eq!(build_chunk_rows(&[], &[0]), Vec::<u32>::new());
    }
 }

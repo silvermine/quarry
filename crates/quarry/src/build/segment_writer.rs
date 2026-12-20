@@ -39,8 +39,8 @@ use crate::formats::segment_meta::{encode_segment_meta, is_meta_section};
 use crate::formats::spans::{encode_span_group, get_span_field_name, FieldSpans, SpanList, UNITS_PER_GROUP as SPAN_UNITS_PER_GROUP};
 use crate::formats::token_position::{get_field_length, list_distinct_words, list_value_spans, TokenPosition};
 use crate::formats::vectors::{
-   build_partitions, encode_partition_directory, encode_rescore_matrix, encode_row_map, encode_signature_matrix, get_signature,
-   quantize_int8, PartitioningOptions, RowOwner, NO_CHUNK,
+   build_chunk_rows, build_partitions, encode_chunk_rows, encode_partition_directory, encode_rescore_matrix, encode_row_map,
+   encode_signature_matrix, get_signature, quantize_int8, PartitioningOptions, RowOwner, NO_CHUNK,
 };
 use crate::formats::word_list::encode_word_list;
 use crate::js_math::js_max;
@@ -807,7 +807,7 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
       .collect();
    let idmap = files.add("idmap.bin", encode_id_map(&id_entries));
    let fast = write_fast_columns(documents, schema, &mut files)?;
-   let vectors = write_vector_fields(documents, options, &mut files)?;
+   let vectors = write_vector_fields(documents, options, &chunk_base, &mut files)?;
    let docstore = write_row_groups(documents, schema, &mut files)?;
    let spans = write_span_store(
       schema,
@@ -1244,6 +1244,7 @@ fn write_fast_columns(documents: &[SegmentDocument], schema: &IndexSchema, files
 fn write_vector_fields(
    documents: &[SegmentDocument],
    options: &SegmentWriteOptions<'_>,
+   chunk_base: &[u32],
    files: &mut Files,
 ) -> Result<IndexMap<String, VectorFieldRecord>> {
    let mut records = IndexMap::new();
@@ -1327,6 +1328,8 @@ fn write_vector_fields(
       let rowmap = files.add(format!("{base}rowmap.bin"), encode_row_map(&ordered_owners));
       let partition_dir =
          partitioned.directory.as_ref().map(|directory| files.add(format!("{base}partitions.bin"), encode_partition_directory(directory)));
+      let chunk_rows = (field.unit == Unit::Chunk)
+         .then(|| files.add(format!("{base}chunk-rows.bin"), encode_chunk_rows(&build_chunk_rows(&ordered_owners, chunk_base))));
 
       records.insert(
          field_name.clone(),
@@ -1339,6 +1342,7 @@ fn write_vector_fields(
             i8,
             rowmap,
             partition_dir,
+            chunk_rows,
          },
       );
    }

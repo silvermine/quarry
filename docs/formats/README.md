@@ -97,6 +97,7 @@ type, the flags are 0.
 | `BSRO` | Row group offsets | Row groups | [Document store](document-store.md#row-group-offsets-bsro) |
 | `BSWL` | Word list | Variants | [Word lists](word-list.md) |
 | `BSSN` | Span group | Units in the group | [Document store](document-store.md#spans-bssn) |
+| `BSCR` | Chunk rows | Chunks in the segment | [Vectors](vectors.md#chunk-rows-bscr) |
 
 The header applies only to the formats in this table. A file in an established external
 format keeps that format unchanged and has no Quarry header:

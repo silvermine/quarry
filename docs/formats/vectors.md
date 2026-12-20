@@ -8,7 +8,8 @@ Examples on this page use 1,024-dimension float32 vectors, but every format work
 dimension count.
 
 Each vector field in a segment is stored as four files: a binary signature matrix, an int8
-rescore matrix, a row map, and a partition directory. A query uses them in three stages:
+rescore matrix, a row map, and a partition directory. A chunk-unit field has a fifth file,
+the [chunk rows](#chunk-rows-bscr). A query uses the first four in three stages:
 
    1. Compare the query with the partition centroids and pick the nearest partitions.
    2. Scan the binary signatures in those partitions, skip rows of documents that the
@@ -175,6 +176,24 @@ With the chunk index, a result can report which chunk (passage) matched best, fo
 linking. A query never reads the whole row map. It reads only the entries of the rows that
 it probes, with ranged reads that it sends in the same round as the probed signature
 ranges.
+
+## Chunk rows (BSCR)
+
+A chunk-unit field also has `vec/{field}/chunk-rows.bin`, which maps each chunk of the
+segment to its vector row. After the header (record count = chunks in the segment), entry
+*c* is the `u32` at byte 16 + 4*c*: the row of the chunk with
+[chunk ordinal](README.md#ordinals) *c*, or `0xFFFFFFFF` when the chunk has no vector in
+this field. The manifest names the file as the `chunkRows` of the vector field.
+
+The chunk scores of a hit need the vector of each chunk of the hit.
+The row map goes from a row to its chunk, and the rows are in partition order, so it
+cannot find them. A query loads the whole file into the memory cache, and then reads the
+rows of the hit's chunks from the int8 matrix with the merged reads of rescoring. The file
+is 4 bytes for each chunk: a segment of 500,000 chunks has a file of 2 MB.
+
+Every segment that a build writes has chunk rows: a delta, a merge, and a rebuild. A
+segment built before version 0.9 has none, and its chunks get no meaning score until a
+merge or a rebuild writes the segment again.
 
 ## Partition directory (BSVP)
 

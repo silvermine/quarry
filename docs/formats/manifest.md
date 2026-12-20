@@ -72,7 +72,8 @@ for a hypothetical index of news articles.
             "chunkVector": {
                "rows": 4998100, "dims": 1024, "i8Dims": 256, "partitions": 768,
                "binary": "vec/chunkVector/binary.bin", "i8": "vec/chunkVector/i8.bin",
-               "rowmap": "vec/chunkVector/rowmap.bin", "partitionDir": "vec/chunkVector/partitions.bin"
+               "rowmap": "vec/chunkVector/rowmap.bin", "partitionDir": "vec/chunkVector/partitions.bin",
+               "chunkRows": "vec/chunkVector/chunk-rows.bin"
             }                                         // partitionDir bundled
          },
          "docstore": {
@@ -184,7 +185,7 @@ of the example is complete: it has one entry for each of the epoch's
 | `postings` | Posting files. A dictionary entry's posting file index is an index into this list |
 | `positions` | Position files. A dictionary entry's position file index is an index into this list |
 | `fast` | [Fast-value columns](fast-values.md), keyed by field |
-| `vectors` | Per vector field: `rows`, `dims`, `i8Dims`, `partitions`, and the `binary`, `i8`, `rowmap`, and `partitionDir` objects ([vectors](vectors.md)) |
+| `vectors` | Per vector field: `rows`, `dims`, `i8Dims`, `partitions`, and the `binary`, `i8`, `rowmap`, and `partitionDir` objects, and for a chunk-unit field the `chunkRows` object ([vectors](vectors.md)) |
 | `docstore` | The [document store](document-store.md#row-groups): `rowsPerGroup`; `groups`, the number of row groups; `rows`, the object holding every group; and `offsets`, the [row group offsets](document-store.md#row-group-offsets-bsro) giving each group's byte range in `rows`. Each group's ordinal range follows from its number |
 | `spans`, `chunkSpans` | The [character spans](document-store.md#spans-bssn) of document-unit and of chunk-unit text fields, when the schema keeps spans for any: `unitsPerGroup`; `groups`, the number of span groups; `fields`, the `{field}.{variant}` names in the order that each unit lists them; `data`, the object holding every group; and `offsets`, giving each group's byte range in `data` |
 | `audiences` | The [permission](permissions.md) `index`, `groups`, and `strings` objects, and `entries`, the [entry map](permissions.md#access-entries), when the index has access entries |

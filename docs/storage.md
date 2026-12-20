@@ -113,6 +113,7 @@ indexes/{indexId}/
       vec/{field}/i8.bin                     int8 rescore matrix (BSVQ)
       vec/{field}/rowmap.bin                 row-to-document map (BSVM)
       *vec/{field}/partitions.bin            IVF centroids and offsets (BSVP)
+      vec/{field}/chunk-rows.bin             chunk-to-row map of a chunk-unit field (BSCR)
       doc/rows.bin                           document store row groups of 128 rows, back to back
       *doc/offsets.bin                       each row group's byte range in doc/rows.bin (BSRO)
       doc/spans.bin                          span groups of document-unit fields (BSSN)

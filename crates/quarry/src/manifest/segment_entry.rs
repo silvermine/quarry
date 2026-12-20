@@ -30,6 +30,11 @@ pub struct VectorFieldRecord {
    pub rowmap: String,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub partition_dir: Option<String>,
+
+   /// Each chunk's vector row, for a chunk-unit field (docs/formats/vectors.md). A segment
+   /// built before version 0.9 has none.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub chunk_rows: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
