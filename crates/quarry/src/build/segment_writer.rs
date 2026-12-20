@@ -849,6 +849,8 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
       words: None,
       spans,
       chunk_spans,
+      alternatives: None,
+      chunk_alternatives: None,
       objects: IndexMap::new(),
    };
 

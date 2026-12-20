@@ -32,6 +32,8 @@ pub fn is_meta_section(relative_key: &str, kind: SegmentKind) -> bool {
       || relative_key == "doc/offsets.bin"
       || relative_key == "doc/span-offsets.bin"
       || relative_key == "doc/chunk-span-offsets.bin"
+      || relative_key == "alt/offsets.bin"
+      || relative_key == "alt/chunk-offsets.bin"
       || is_partition_directory
 }
 
