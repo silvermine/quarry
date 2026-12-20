@@ -27,10 +27,13 @@ use crate::formats::fast_values::{
    get_word_count_column,
 };
 use crate::formats::header::{write_header, Magic, HEADER_SIZE};
+use crate::formats::lexical::alternatives::{
+   encode_alternative_group, list_position_counts, PositionCount, UNITS_PER_GROUP as ALTERNATIVE_UNITS_PER_GROUP,
+};
 use crate::formats::lexical::dictionary::{
    encode_dictionary_block, encode_dictionary_index, DictionaryBlockRange, DictionaryEntry, DICTIONARY_BLOCK_ENTRIES, NO_POSITION_FILE,
 };
-use crate::formats::lexical::pairs::{choose_common_words, compare_utf16, list_text_pairs};
+use crate::formats::lexical::pairs::{choose_common_words, compare_utf16, list_counted_text_pairs, list_text_pairs};
 use crate::formats::lexical::positions::encode_position_region;
 use crate::formats::lexical::postings::{encode_posting_list, Posting, POSTINGS_PER_BLOCK};
 use crate::formats::lexical::term_key::{get_keyword_variant, get_term_key};
@@ -45,13 +48,16 @@ use crate::formats::vectors::{
 use crate::formats::word_list::encode_word_list;
 use crate::js_math::js_max;
 use crate::manifest::segment_entry::{
-   AudiencesRef, DictionaryRef, DocstoreRef, FieldStats, ObjectRecord, SegmentEntry, SegmentKind, SpansRef, VectorFieldRecord,
+   AlternativesRef, AudiencesRef, DictionaryRef, DocstoreRef, FieldStats, ObjectRecord, SegmentEntry, SegmentKind, SpansRef,
+   VectorFieldRecord,
 };
 use crate::query::segment_state::SegmentState;
 
 pub use crate::formats::document_store::{Tokens, SOURCE_PREFIX};
 use crate::schema::canonical_json::{write_js_string, JsJson};
-use crate::schema::index_schema::{list_pair_variants, Bm25, FieldDefinition, IndexSchema, Unit, WordScope};
+use crate::schema::index_schema::{
+   list_pair_variants, AlternativeWeight, Bm25, FieldDefinition, IndexSchema, Unit, Variant, WeightTable, WordScope,
+};
 
 /// Posting and position files are closed once they pass this size.
 pub const TARGET_FILE_BYTES: usize = 8 * 1024 * 1024;
@@ -205,12 +211,13 @@ const FLAG_CHUNK: u8 = 1;
 const FLAG_SCORED: u8 = 2;
 const FLAG_POSITIONS: u8 = 4;
 const FLAG_UNSORTED: u8 = 8;
+const FLAG_WEIGHTED: u8 = 16;
 
 /// One term's postings, sorted by ordinal, with each unit's frequency and positions.
 #[derive(Default)]
 struct FinishedPostings {
    ordinals: Vec<u32>,
-   frequencies: Vec<u32>,
+   frequencies: Vec<f64>,
    positions: Vec<Vec<u32>>,
 }
 
@@ -245,6 +252,10 @@ struct TermCollector {
    aliases: HashMap<u32, HashMap<Box<str>, u32>>,
    variant_names: Vec<String>,
 
+   /// Each variant's alternative weights by count, by variant number, `None` when it weighs
+   /// every occurrence the same.
+   variant_weights: Vec<Option<Box<WeightTable>>>,
+
    // Terms, by term number.
    token_bytes: String,
    token_ends: Vec<usize>,
@@ -259,8 +270,15 @@ struct TermCollector {
 
    /// Each term's first slot in `positions`, used only by terms that keep positions.
    position_starts: Vec<usize>,
+
+   /// Each term's first slot in `alternatives`, used only by terms of a weighted variant.
+   alternative_starts: Vec<usize>,
    ordinals: Vec<u32>,
    positions: Vec<u32>,
+
+   /// For each occurrence of a weighted variant's term, the alternatives at its position:
+   /// for a pair, the larger count of its two positions, which has the lower weight.
+   alternatives: Vec<u8>,
 }
 
 impl TermCollector {
@@ -274,6 +292,7 @@ impl TermCollector {
          by_token: HashTable::new(),
          aliases: HashMap::new(),
          variant_names: Vec::new(),
+         variant_weights: Vec::new(),
          token_bytes: String::new(),
          token_ends: Vec::new(),
          variants: Vec::new(),
@@ -281,13 +300,16 @@ impl TermCollector {
          counts: Vec::new(),
          starts: Vec::new(),
          position_starts: Vec::new(),
+         alternative_starts: Vec::new(),
          ordinals: Vec::new(),
          positions: Vec::new(),
+         alternatives: Vec::new(),
       }
    }
 
-   fn add_variant(&mut self, field_variant: String) -> u32 {
+   fn add_variant(&mut self, field_variant: String, weight: Option<AlternativeWeight>) -> u32 {
       self.variant_names.push(field_variant);
+      self.variant_weights.push(weight.map(|weight| Box::new(weight.list_weights())));
       (self.variant_names.len() - 1) as u32
    }
 
@@ -339,7 +361,8 @@ impl TermCollector {
       let Some(&existing) = self.terms.get(&key) else {
          let flags = (if is_chunk { FLAG_CHUNK } else { 0 })
             | (if is_scored { FLAG_SCORED } else { 0 })
-            | (if has_positions { FLAG_POSITIONS } else { 0 });
+            | (if has_positions { FLAG_POSITIONS } else { 0 })
+            | (if self.variant_weights[variant as usize].is_some() { FLAG_WEIGHTED } else { 0 });
          let term = self.add_term(hash, key, variant, token, flags);
 
          self.counts[term as usize] += 1;
@@ -409,17 +432,24 @@ impl TermCollector {
    fn allocate(&mut self) {
       let mut total = 0usize;
       let mut position_total = 0usize;
+      let mut alternative_total = 0usize;
 
       self.starts = Vec::with_capacity(self.counts.len() + 1);
       self.position_starts = Vec::with_capacity(self.counts.len());
+      self.alternative_starts = Vec::with_capacity(self.counts.len());
 
       for (term, count) in self.counts.iter_mut().enumerate() {
          self.starts.push(total);
          self.position_starts.push(position_total);
+         self.alternative_starts.push(alternative_total);
          total += *count as usize;
 
          if (self.flags[term] & FLAG_POSITIONS) != 0 {
             position_total += *count as usize;
+         }
+
+         if (self.flags[term] & FLAG_WEIGHTED) != 0 {
+            alternative_total += *count as usize;
          }
 
          *count = 0;
@@ -428,10 +458,13 @@ impl TermCollector {
       self.starts.push(total);
       self.ordinals = vec![0; total];
       self.positions = vec![0; position_total];
+      self.alternatives = vec![0; alternative_total];
    }
 
+   /// Place an occurrence; `alternatives` is the count of tokens at its position, which only
+   /// a weighted variant's term keeps.
    #[inline]
-   fn place(&mut self, term: u32, ordinal: u32, position: u32) {
+   fn place(&mut self, term: u32, ordinal: u32, position: u32, alternatives: u8) {
       let index = term as usize;
       let placed = self.counts[index] as usize;
       let slot = self.starts[index] + placed;
@@ -457,33 +490,55 @@ impl TermCollector {
          self.positions[position_slot] = position;
       }
 
+      if (self.flags[index] & FLAG_WEIGHTED) != 0 {
+         self.alternatives[self.alternative_starts[index] + placed] = alternatives;
+      }
+
       self.counts[index] += 1;
    }
 
    /// After the passes: sort the occurrences of each term that arrived out of order.
    fn sort_unsorted(&mut self) {
       for term in 0..self.flags.len() {
-         if (self.flags[term] & FLAG_UNSORTED) == 0 {
+         let flags = self.flags[term];
+
+         if (flags & FLAG_UNSORTED) == 0 {
             continue;
          }
 
          let range = self.starts[term]..self.starts[term + 1];
 
-         if (self.flags[term] & FLAG_POSITIONS) == 0 {
+         if (flags & (FLAG_POSITIONS | FLAG_WEIGHTED)) == 0 {
             self.ordinals[range].sort_unstable();
             continue;
          }
 
+         let length = range.len();
+         let has_positions = (flags & FLAG_POSITIONS) != 0;
+         let is_weighted = (flags & FLAG_WEIGHTED) != 0;
          let position_start = self.position_starts[term];
-         let positions = &mut self.positions[position_start..position_start + range.len()];
-         let ordinals = &mut self.ordinals[range];
-         let mut pairs: Vec<(u32, u32)> = ordinals.iter().copied().zip(positions.iter().copied()).collect();
+         let alternative_start = self.alternative_starts[term];
+         let mut occurrences: Vec<(u32, u32, u8)> = (0..length)
+            .map(|i| {
+               let position = if has_positions { self.positions[position_start + i] } else { 0 };
+               let alternatives = if is_weighted { self.alternatives[alternative_start + i] } else { 0 };
 
-         pairs.sort_unstable();
+               (self.ordinals[range.start + i], position, alternatives)
+            })
+            .collect();
 
-         for (i, (ordinal, position)) in pairs.into_iter().enumerate() {
-            ordinals[i] = ordinal;
-            positions[i] = position;
+         occurrences.sort_unstable();
+
+         for (i, (ordinal, position, alternatives)) in occurrences.into_iter().enumerate() {
+            self.ordinals[range.start + i] = ordinal;
+
+            if has_positions {
+               self.positions[position_start + i] = position;
+            }
+
+            if is_weighted {
+               self.alternatives[alternative_start + i] = alternatives;
+            }
          }
       }
    }
@@ -500,10 +555,26 @@ impl TermCollector {
       (1 + ordinals.windows(2).filter(|pair| pair[0] != pair[1]).count()) as u32
    }
 
-   /// Visit each of a term's units and its frequency there, in ordinal order.
-   fn for_each_frequency(&self, term: u32, mut visit: impl FnMut(u32, u32)) {
-      for run in self.term_ordinals(term).chunk_by(|a, b| a == b) {
-         visit(run[0], run.len() as u32);
+   /// Visit each of a term's units and its frequency there, in ordinal order: the count of
+   /// its occurrences, or for a weighted variant's term the sum of each occurrence's
+   /// alternative weight, summed in position order (docs/ranking.md#alternative-weight).
+   fn for_each_frequency(&self, term: u32, mut visit: impl FnMut(u32, f64)) {
+      let ordinals = self.term_ordinals(term);
+      let Some(weights) = &self.variant_weights[self.variants[term as usize] as usize] else {
+         for run in ordinals.chunk_by(|a, b| a == b) {
+            visit(run[0], run.len() as f64);
+         }
+         return;
+      };
+      let start = self.alternative_starts[term as usize];
+      let alternatives = &self.alternatives[start..start + ordinals.len()];
+      let mut offset = 0;
+
+      for run in ordinals.chunk_by(|a, b| a == b) {
+         let frequency = alternatives[offset..offset + run.len()].iter().map(|&count| weights[count as usize]).sum();
+
+         visit(run[0], frequency);
+         offset += run.len();
       }
    }
 
@@ -525,12 +596,13 @@ impl TermCollector {
       let positions = &self.positions[position_start..position_start + ordinals.len()];
       let mut offset = 0;
 
+      self.for_each_frequency(term, |_, frequency| result.frequencies.push(frequency));
+
       for run in ordinals.chunk_by(|a, b| a == b) {
          let mut unit_positions: Vec<u32> = positions[offset..offset + run.len()].to_vec();
 
          unit_positions.dedup();
          result.ordinals.push(run[0]);
-         result.frequencies.push(run.len() as u32);
          result.positions.push(unit_positions);
          offset += run.len();
       }
@@ -608,21 +680,35 @@ struct TextPlan<'a> {
    pairs_of: Option<&'a str>,
    max_empty_between: usize,
    common: HashSet<String>,
+
+   /// Whether the variant weighs alternatives, so that its pair positions need counts.
+   is_weighted: bool,
 }
 
 /// Visit each unit's tokens of a text variant, in ordinal order. A pair variant's tokens
-/// are derived from its source variant, never sent.
+/// are derived from its source variant, never sent. With `is_counted`, a weighted pair
+/// variant's tokens come with each pair position's count of alternatives: the larger of
+/// its two source positions'. Any other position's count is its own.
 fn for_each_text_unit(
    plan: &TextPlan<'_>,
    documents: &[SegmentDocument],
    chunk_base: &[u32],
-   mut visit: impl FnMut(u32, &[TokenPosition]) -> Result<()>,
+   is_counted: bool,
+   mut visit: impl FnMut(u32, &[TokenPosition], Option<&[u8]>) -> Result<()>,
 ) -> Result<()> {
    let mut visit_text = |text: Option<&Tokens>, ordinal: u32| -> Result<()> {
-      match plan.pairs_of {
-         None => visit(ordinal, get_unit_tokens(text, plan.variant_name)),
-         Some(source) => visit(ordinal, &list_text_pairs(get_unit_tokens(text, source), &plan.common, plan.max_empty_between)),
+      let Some(source) = plan.pairs_of else {
+         return visit(ordinal, get_unit_tokens(text, plan.variant_name), None);
+      };
+      let positions = get_unit_tokens(text, source);
+
+      if !(is_counted && plan.is_weighted) {
+         return visit(ordinal, &list_text_pairs(positions, &plan.common, plan.max_empty_between), None);
       }
+
+      let (pairs, counts) = list_counted_text_pairs(positions, &plan.common, plan.max_empty_between);
+
+      visit(ordinal, &pairs, Some(&counts))
    };
 
    for (ordinal, document) in documents.iter().enumerate() {
@@ -679,30 +765,32 @@ fn collect_terms(
          let config = &field.variants[variant_name];
          let field_variant = format!("{field_name}.{variant_name}");
          let common = pair_words.get(&field_variant).map(|words| words.iter().cloned().collect()).unwrap_or_default();
+         let weight = schema.get_alternative_weight(field_name, variant_name);
 
          plans.push(TextPlan {
             field_name,
             variant_name,
-            variant: collector.add_variant(field_variant),
+            variant: collector.add_variant(field_variant, weight),
             is_chunk: field.unit == Unit::Chunk,
             has_positions: config.positions,
             pairs_of: config.pairs_of.as_deref(),
             max_empty_between: config.max_empty_between as usize,
             common,
+            is_weighted: weight.is_some(),
          });
       }
    }
 
    for (field_name, field) in &schema.fields {
       if matches!(field, FieldDefinition::Keyword(keyword) if keyword.indexed) {
-         keywords.push((field_name.as_str(), collector.add_variant(get_keyword_variant(field_name))));
+         keywords.push((field_name.as_str(), collector.add_variant(get_keyword_variant(field_name), None)));
       }
    }
 
    for plan in &plans {
       let mut lengths = vec![0u32; if plan.is_chunk { chunk_count } else { documents.len() }];
 
-      for_each_text_unit(plan, documents, chunk_base, |ordinal, positions| {
+      for_each_text_unit(plan, documents, chunk_base, false, |ordinal, positions, _| {
          for token in positions.iter().flat_map(TokenPosition::tokens) {
             collector.count(plan.variant, plan.is_chunk, token, true, plan.has_positions)?;
          }
@@ -724,11 +812,13 @@ fn collect_terms(
    collector.allocate();
 
    for plan in &plans {
-      for_each_text_unit(plan, documents, chunk_base, |ordinal, positions| {
+      for_each_text_unit(plan, documents, chunk_base, true, |ordinal, positions, counts| {
          for (position, alternatives) in positions.iter().enumerate() {
+            let count = counts.map_or(alternatives.tokens().len() as u8, |counts| counts[position]);
+
             for token in alternatives.tokens() {
                if let Some(term) = collector.find(plan.variant, plan.is_chunk, token) {
-                  collector.place(term, ordinal, position as u32);
+                  collector.place(term, ordinal, position as u32, count);
                }
             }
          }
@@ -739,7 +829,7 @@ fn collect_terms(
    for &(field_name, variant) in &keywords {
       for_each_keyword(field_name, documents, |ordinal, value| {
          if let Some(term) = collector.find(variant, false, value) {
-            collector.place(term, ordinal, 0);
+            collector.place(term, ordinal, 0, 1);
          }
          Ok(())
       })?;
@@ -825,6 +915,22 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
       "doc/chunk-span-offsets.bin",
       &mut files,
    );
+   let alternatives = write_alternative_store(
+      schema,
+      Unit::Document,
+      documents.iter().map(|document| &document.text),
+      "alt/counts.bin",
+      "alt/offsets.bin",
+      &mut files,
+   );
+   let chunk_alternatives = write_alternative_store(
+      schema,
+      Unit::Chunk,
+      documents.iter().flat_map(|document| document.chunks.iter().map(|chunk| &chunk.text)),
+      "alt/chunk-counts.bin",
+      "alt/chunk-offsets.bin",
+      &mut files,
+   );
    let source = SourceRef { row_groups: write_source_groups(documents, &mut files)? };
 
    let mut entry = SegmentEntry {
@@ -849,8 +955,8 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
       words: None,
       spans,
       chunk_spans,
-      alternatives: None,
-      chunk_alternatives: None,
+      alternatives,
+      chunk_alternatives,
       objects: IndexMap::new(),
    };
 
@@ -1031,7 +1137,7 @@ async fn prepare_scoring(context: &LexicalContext<'_>, keys: &[(u64, u32)]) -> R
       collector.for_each_frequency(term, |ordinal, frequency| {
          let length = lengths.get(ordinal as usize).map_or(f64::NAN, |&length| f64::from(length));
 
-         max_score = js_max(max_score, get_bm25_score(idf, f64::from(frequency), length, average_length, bm25));
+         max_score = js_max(max_score, get_bm25_score(idf, frequency, length, average_length, bm25));
       });
 
       scoring.push(Some(TermScoring { idf, variant }));
@@ -1093,7 +1199,7 @@ async fn write_lexical_files(context: &LexicalContext<'_>, files: &mut Files) ->
                let info = &context.variants[variant];
                let length = info.lengths.get(ordinal as usize).map_or(f64::NAN, |&length| f64::from(length));
 
-               quantize_impact(get_bm25_score(idf, f64::from(frequency), length, averages[variant], &info.bm25), impact_scale)
+               quantize_impact(get_bm25_score(idf, frequency, length, averages[variant], &info.bm25), impact_scale)
             }
             None => 1,
          };
@@ -1390,36 +1496,94 @@ fn write_span_store<'a>(
    offsets: &str,
    files: &mut Files,
 ) -> Option<SpansRef> {
-   let fields: Vec<(&String, &String)> = schema
-      .fields
-      .iter()
-      .filter_map(|(name, field)| field.as_text().filter(|text| text.unit == unit).map(|text| (name, text)))
-      .flat_map(|(name, text)| text.variants.iter().filter(|(_, variant)| variant.spans).map(move |(variant, _)| (name, variant)))
-      .collect();
+   let store = UnitStore { unit, data, offsets, units_per_group: SPAN_UNITS_PER_GROUP };
 
-   if fields.is_empty() {
-      return None;
-   }
-
-   let units: Vec<&FieldSpans> = units.collect();
-   let groups: Vec<Vec<u8>> = units
-      .chunks(SPAN_UNITS_PER_GROUP)
-      .map(|chunk| {
+   write_unit_store(
+      schema,
+      &store,
+      |variant| variant.spans,
+      units,
+      files,
+      |chunk, fields| {
          let lists: Vec<Vec<Option<&SpanList>>> = chunk
             .iter()
             .map(|spans| fields.iter().map(|(name, variant)| spans.get(*name).and_then(|variants| variants.get(*variant))).collect())
             .collect();
 
          encode_span_group(&lists)
-      })
+      },
+   )
+}
+
+/// Write one unit kind's alternative counts, in groups as spans are, when the schema
+/// weighs alternatives for any of its text fields. `units` gives each unit's text in
+/// ordinal order.
+fn write_alternative_store<'a>(
+   schema: &IndexSchema,
+   unit: Unit,
+   units: impl Iterator<Item = &'a IndexMap<String, Tokens>>,
+   data: &str,
+   offsets: &str,
+   files: &mut Files,
+) -> Option<AlternativesRef> {
+   let store = UnitStore { unit, data, offsets, units_per_group: ALTERNATIVE_UNITS_PER_GROUP };
+
+   write_unit_store(
+      schema,
+      &store,
+      |variant| variant.alternative_weight.is_some(),
+      units,
+      files,
+      |chunk, fields| {
+         let lists: Vec<Vec<Vec<PositionCount>>> = chunk
+            .iter()
+            .map(|text| fields.iter().map(|(name, variant)| list_position_counts(get_unit_tokens(text.get(*name), variant))).collect())
+            .collect();
+
+         encode_alternative_group(&lists)
+      },
+   )
+}
+
+/// Where a store of unit groups goes, and its units' kind and group size.
+struct UnitStore<'s> {
+   unit: Unit,
+   data: &'s str,
+   offsets: &'s str,
+   units_per_group: usize,
+}
+
+/// Write a store of unit groups for the text field variants of one unit kind that `keeps`
+/// picks, when it picks any: the units in groups of `units_per_group`, each group encoded
+/// by `encode` from its units and the picked (field, variant) names.
+fn write_unit_store<U>(
+   schema: &IndexSchema,
+   store: &UnitStore<'_>,
+   keeps: impl Fn(&Variant) -> bool,
+   units: impl Iterator<Item = U>,
+   files: &mut Files,
+   encode: impl Fn(&[U], &[(&String, &String)]) -> Vec<u8>,
+) -> Option<SpansRef> {
+   let fields: Vec<(&String, &String)> = schema
+      .fields
+      .iter()
+      .filter_map(|(name, field)| field.as_text().filter(|text| text.unit == store.unit).map(|text| (name, text)))
+      .flat_map(|(name, text)| text.variants.iter().filter(|(_, variant)| keeps(variant)).map(move |(variant, _)| (name, variant)))
       .collect();
 
+   if fields.is_empty() {
+      return None;
+   }
+
+   let units: Vec<U> = units.collect();
+   let groups: Vec<Vec<u8>> = units.chunks(store.units_per_group).map(|chunk| encode(chunk, &fields)).collect();
+
    Some(SpansRef {
-      units_per_group: SPAN_UNITS_PER_GROUP as u32,
+      units_per_group: store.units_per_group as u32,
       groups: groups.len() as u32,
       fields: fields.iter().map(|(name, variant)| get_span_field_name(name, variant)).collect(),
-      data: files.add(data, concat_bytes(&groups)),
-      offsets: files.add(offsets, encode_group_offsets(&groups)),
+      data: files.add(store.data, concat_bytes(&groups)),
+      offsets: files.add(store.offsets, encode_group_offsets(&groups)),
    })
 }
 
@@ -1589,26 +1753,42 @@ fn write_audiences(documents: &[SegmentDocument], schema: &IndexSchema, files: &
 #[cfg(test)]
 mod tests {
    use super::*;
+   use crate::formats::lexical::alternatives::AlternativeGroup;
+   use crate::formats::lexical::pairs::get_pair_token;
 
    fn collect(occurrences: &[(&str, u32, u32)], plant: Option<(&str, &str)>) -> TermCollector {
+      let counted: Vec<(&str, u32, u32, u8)> =
+         occurrences.iter().map(|&(token, ordinal, position)| (token, ordinal, position, 1)).collect();
+
+      collect_weighed(&counted, plant, None)
+   }
+
+   /// Collect occurrences, each with its count of alternatives, into a variant with
+   /// `weight`.
+   fn collect_weighed(
+      occurrences: &[(&str, u32, u32, u8)],
+      plant: Option<(&str, &str)>,
+      weight: Option<AlternativeWeight>,
+   ) -> TermCollector {
       let mut collector = TermCollector::new(0, false);
-      let variant = collector.add_variant("body.text".to_string());
+      let variant = collector.add_variant("body.text".to_string(), weight);
+      let weighted = if weight.is_some() { FLAG_WEIGHTED } else { 0 };
 
       // A term planted under another token's key stands in for a real collision.
       if let Some((token, under)) = plant {
          let hash = collector.hasher.hash_one((variant, token));
 
-         collector.add_term(hash, get_term_key("body.text", under, 0), variant, token, FLAG_SCORED | FLAG_POSITIONS);
+         collector.add_term(hash, get_term_key("body.text", under, 0), variant, token, FLAG_SCORED | FLAG_POSITIONS | weighted);
       }
 
-      for &(token, _, _) in occurrences {
+      for &(token, _, _, _) in occurrences {
          collector.count(variant, false, token, true, true).unwrap();
       }
       collector.allocate();
-      for &(token, ordinal, position) in occurrences {
+      for &(token, ordinal, position, count) in occurrences {
          let term = collector.find(variant, false, token).unwrap();
 
-         collector.place(term, ordinal, position);
+         collector.place(term, ordinal, position, count);
       }
       collector.sort_unsorted();
       collector
@@ -1622,8 +1802,36 @@ mod tests {
 
       assert_eq!(collector.get_unit_count(term), 2);
       assert_eq!(finished.ordinals, vec![0, 2]);
-      assert_eq!(finished.frequencies, vec![2, 1]);
+      assert_eq!(finished.frequencies, vec![2.0, 1.0]);
       assert_eq!(finished.positions, vec![vec![0, 2], vec![1]]);
+   }
+
+   #[test]
+   fn a_weighted_term_s_frequency_sums_the_weight_of_each_occurrence() {
+      let weight = AlternativeWeight { half_at: 20.0, steepness: 4.27 };
+      let collector = collect_weighed(&[("a", 0, 0, 1), ("a", 0, 2, 20), ("a", 2, 1, 49), ("b", 2, 1, 49)], None, Some(weight));
+      let term = collector.terms[&get_term_key("body.text", "a", 0)];
+      let finished = collector.finish(term);
+      let mut visited = Vec::new();
+
+      collector.for_each_frequency(term, |ordinal, frequency| visited.push((ordinal, frequency)));
+
+      assert_eq!(finished.frequencies, vec![1.5, weight.get_weight(49)]);
+      assert_eq!(visited, vec![(0, 1.5), (2, weight.get_weight(49))]);
+      assert_eq!(finished.positions, vec![vec![0, 2], vec![1]]);
+   }
+
+   #[test]
+   fn an_out_of_order_weighted_term_keeps_each_occurrence_s_count() {
+      let weight = AlternativeWeight { half_at: 20.0, steepness: 4.27 };
+      let collector = collect_weighed(&[("b", 1, 0, 20), ("a", 0, 3, 1), ("b", 0, 5, 49)], Some(("a", "b")), Some(weight));
+      let term = collector.terms[&get_term_key("body.text", "b", 0)];
+      let finished = collector.finish(term);
+
+      assert!(collector.has_flag(term, FLAG_UNSORTED));
+      assert_eq!(finished.ordinals, vec![0, 1]);
+      assert_eq!(finished.frequencies, vec![1.0 + weight.get_weight(49), 0.5]);
+      assert_eq!(finished.positions, vec![vec![3, 5], vec![0]]);
    }
 
    #[test]
@@ -1635,14 +1843,95 @@ mod tests {
       assert_eq!(collector.collisions, 1);
       assert!(collector.has_flag(term, FLAG_UNSORTED));
       assert_eq!(finished.ordinals, vec![0, 1, 2]);
-      assert_eq!(finished.frequencies, vec![1, 1, 2]);
+      assert_eq!(finished.frequencies, vec![1.0, 1.0, 2.0]);
       assert_eq!(finished.positions, vec![vec![3], vec![0], vec![0]]);
+   }
+
+   fn get_weighted_schema() -> IndexSchema {
+      crate::schema::index_schema::parse_index_schema(serde_json::json!({
+         "fields": {
+            "body": {
+               "kind": "text",
+               "variants": {
+                  "exact": { "weight": 1, "positions": true, "alternativeWeight": { "halfAt": 20, "steepness": 4.27 } },
+                  "pairs": { "weight": 1, "pairsOf": "exact" },
+                  "plain": { "weight": 1 },
+               },
+            },
+            "passage": { "kind": "text", "unit": "chunk", "variants": { "plain": { "weight": 1 } } },
+         },
+      }))
+      .unwrap()
+   }
+
+   /// A document whose `body` holds `the`, then 20 alternatives at one position, then `sea`,
+   /// in each variant.
+   fn get_crowded_document() -> SegmentDocument {
+      let crowded: Vec<String> = (0..20).map(|index| format!("a{index}")).collect();
+      let tokens: Vec<TokenPosition> = vec!["the".into(), TokenPosition::new(crowded).unwrap(), "sea".into()];
+      let variants = IndexMap::from([("exact".to_string(), tokens.clone()), ("plain".to_string(), tokens)]);
+
+      SegmentDocument {
+         id: "d".to_string(),
+         version: 1,
+         text: IndexMap::from([("body".to_string(), variants)]),
+         chunks: vec![SegmentChunk { key: "c".to_string(), ..Default::default() }],
+         ..Default::default()
+      }
+   }
+
+   fn get_weighted_options(schema: &IndexSchema) -> SegmentWriteOptions<'_> {
+      SegmentWriteOptions {
+         schema,
+         segment_id: "s",
+         kind: SegmentKind::Base,
+         ord_base: 0,
+         term_key_salt: 0,
+         corpus: None,
+         is_corpus_total: false,
+         is_collision_fatal: true,
+         pair_words: None,
+      }
+   }
+
+   #[test]
+   fn a_pair_takes_the_lower_weight_of_its_two_positions() {
+      let schema = get_weighted_schema();
+      let options = get_weighted_options(&schema);
+      let pair_words = PairWords::from([("body.pairs".to_string(), vec!["the".to_string()])]);
+      let (collector, _) = collect_terms(&[get_crowded_document()], &options, &[0, 1], &pair_words).unwrap();
+      let get_frequency = |field_variant: &str, token: &str| {
+         let mut frequencies = Vec::new();
+
+         collector.for_each_frequency(collector.terms[&get_term_key(field_variant, token, 0)], |_, frequency| frequencies.push(frequency));
+         frequencies
+      };
+
+      assert_eq!(get_frequency("body.exact", "the"), vec![1.0]);
+      assert_eq!(get_frequency("body.exact", "a3"), vec![0.5]);
+      assert_eq!(get_frequency("body.pairs", &get_pair_token("the", "a3")), vec![0.5]);
+      assert_eq!(get_frequency("body.plain", "a3"), vec![1.0]);
+   }
+
+   #[tokio::test]
+   async fn writes_the_alternative_counts_of_weighted_variants_only() {
+      let schema = get_weighted_schema();
+      let written = write_segment(&[get_crowded_document()], &get_weighted_options(&schema)).await.unwrap();
+      let store = written.entry.alternatives.as_ref().unwrap();
+      let group = AlternativeGroup::parse(&written.files[&store.data], store.fields.len(), store.units_per_group as usize).unwrap();
+
+      assert_eq!(store.fields, vec!["body.exact"]);
+      assert_eq!((store.groups, store.units_per_group), (1, 128));
+      assert_eq!(group.get_counts(0, 0), &[(1, 20)]);
+      assert!(written.entry.chunk_alternatives.is_none());
+      // The offsets are bundled into the segment metadata.
+      assert!(!written.files.contains_key("alt/offsets.bin"));
    }
 
    #[test]
    fn a_fatal_collision_is_recognizable() {
       let mut collector = TermCollector::new(0, true);
-      let variant = collector.add_variant("body.text".to_string());
+      let variant = collector.add_variant("body.text".to_string(), None);
 
       let hash = collector.hasher.hash_one((variant, "a"));
 

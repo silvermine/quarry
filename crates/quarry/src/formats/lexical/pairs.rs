@@ -63,6 +63,18 @@ pub fn list_text_pairs(positions: &[TokenPosition], common: &HashSet<String>, ma
    list_neighbor_positions(positions, max_empty_between).filter_map(|(first, second)| list_position_pairs(first, second, common)).collect()
 }
 
+/// List the pair tokens of one value or chunk as [`list_text_pairs`] does, with the larger
+/// count of alternatives of the two source positions of each pair position.
+pub fn list_counted_text_pairs(positions: &[TokenPosition], common: &HashSet<String>, max_empty_between: usize) -> (TokenList, Vec<u8>) {
+   list_neighbor_positions(positions, max_empty_between)
+      .filter_map(|(first, second)| {
+         let count = first.tokens().len().max(second.tokens().len()) as u8;
+
+         list_position_pairs(first, second, common).map(|pair| (pair, count))
+      })
+      .unzip()
+}
+
 /// Get the pair tokens of two positions as one position: every combination of their
 /// alternatives that has two distinct tokens and includes a common word, or `None`.
 fn list_position_pairs(first: &TokenPosition, second: &TokenPosition, common: &HashSet<String>) -> Option<TokenPosition> {
