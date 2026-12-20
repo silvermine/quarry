@@ -74,7 +74,7 @@ from its first position to the first position of the next value. An
 
 A vector field with `rowCounts: true` ([Schema](../schema.md#field-options)) has a number
 column named `{field}.rows`. It holds each document's count of rows in the field: 0 or 1
-for a document-unit field, and the number of children with a vector for a child-unit
+for a document-unit field, and the number of chunks with a vector for a chunk-unit
 field. A [fallback field](../ranking.md#similarity-scoring) reads it.
 
 ## How queries use columns

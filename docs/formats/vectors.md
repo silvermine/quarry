@@ -8,7 +8,8 @@ Examples on this page use 1,024-dimension float32 vectors, but every format work
 dimension count.
 
 Each vector field in a segment is stored as four files: a binary signature matrix, an int8
-rescore matrix, a row map, and a partition directory. A query uses them in three stages:
+rescore matrix, a row map, and a partition directory. A chunk-unit field has a fifth file,
+the [chunk rows](#chunk-rows-bscr). A query uses the first four in three stages:
 
    1. Compare the query with the partition centroids and pick the nearest partitions.
    2. Scan the binary signatures in those partitions, skip rows of documents that the
@@ -169,12 +170,32 @@ After the header (record count = vector rows), entry *r* is eight bytes at byte 
 | Offset | Size | Type | Field |
 | --- | --- | --- | --- |
 | 0 | 4 | u32 | Segment-local document ordinal |
-| 4 | 4 | u32 | Child index into that document's `children` in the [document store](document-store.md#row-groups); `0xFFFFFFFF` when the vector belongs to the document itself |
+| 4 | 4 | u32 | Chunk index into that document's `chunks` in the [document store](document-store.md#row-groups); `0xFFFFFFFF` when the vector belongs to the document itself |
 
-With the child index, a result can report which child (passage) matched best, for deep
-linking. A query never reads the whole row map. It reads only the entries of the rows that
-it probes, with ranged reads that it sends in the same round as the probed signature
-ranges.
+With the chunk index, vector retrieval names the closest chunk of a document, which fusion
+can keep as the best chunk of the document ([ranking](../ranking.md#fusion)). A query
+never reads the whole row map. It reads only the entries of the rows that it probes, with
+ranged reads that it sends in the same round as the probed signature ranges.
+
+## Chunk rows (BSCR)
+
+A chunk-unit field also has `vec/{field}/chunk-rows.bin`, which maps each chunk of the
+segment to its vector row. After the header (record count = chunks in the segment), entry
+*c* is the `u32` at byte 16 + 4*c*: the row of the chunk with
+[chunk ordinal](README.md#ordinals) *c*, or `0xFFFFFFFF` when the chunk has no vector in
+this field. The manifest names the file as the `chunkRows` of the vector field.
+
+The [chunk scores](../query.md#chunk-scores) of a hit need the vector of each chunk of the
+hit. The row map goes from a row to its chunk, and the rows are in partition order, so the
+row map cannot find the vectors of those chunks. A query loads the whole file into the
+memory cache. The query then reads the rows of the chosen chunks from the int8 matrix with
+the merged reads of rescoring, within the limits that the
+[cost of chunk scores](../query.md#chunk-scores) gives. The file is 4 bytes for each
+chunk: a segment of 500,000 chunks has a file of 2 MB.
+
+Every segment that a build writes has chunk rows: a delta, a merge, and a rebuild. A
+segment built before version 0.9 has none, and its chunks get no meaning score until a
+merge or a rebuild writes the segment again.
 
 ## Partition directory (BSVP)
 
@@ -201,7 +222,7 @@ records *P* as the `partitions` of the vector field. The directory is bundled in
 
 The builder partitions each vector field of each segment with these steps, and it uses the
 schema's `partitioning` values. Input order is the order of the units of the vectors:
-document ordinal, then child index.
+document ordinal, then chunk index.
 
    1. Calculate *P*. If the threshold rows < `minRows`, *P* = 0. Otherwise *P* = min(rows,
       `maxPartitions`, max(64, round(√rows))), so a field never has more partitions than

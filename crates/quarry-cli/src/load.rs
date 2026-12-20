@@ -135,7 +135,7 @@ mod tests {
       parse_index_schema(json!({
          "fields": {
             "title": { "kind": "text", "unit": "document", "variants": { "exact": { "weight": 1, "positions": true } } },
-            "content": { "kind": "text", "unit": "child", "variants": { "exact": { "weight": 1, "positions": true } } },
+            "content": { "kind": "text", "unit": "chunk", "variants": { "exact": { "weight": 1, "positions": true } } },
             "site": { "kind": "keyword", "fast": true, "indexed": true },
          },
          "stored": [ "title" ],
@@ -150,7 +150,7 @@ mod tests {
          "id": "a", "op": "upsert", "version": 7,
          "fields": { "title": { "exact": [ "hello", "world" ] }, "site": [ "one" ] },
          "vectors": { "v": vector },
-         "children": [ { "key": "p1", "fields": { "content": { "exact": [ "x" ] } } } ],
+         "chunks": [ { "key": "p1", "fields": { "content": { "exact": [ "x" ] } } } ],
          "stored": { "title": "Hello world" },
          "audiences": [ { "type": "public" } ],
       })
@@ -162,7 +162,7 @@ mod tests {
       assert_eq!(document.fields["site"], FieldValue::Keywords(vec!["one".to_string()]));
       assert!(matches!(&document.fields["title"], FieldValue::Tokens(tokens) if tokens["exact"] == ["hello", "world"]));
       assert_eq!(document.vectors["v"], [1.5, -2.0]);
-      assert_eq!(document.children[0].key, "p1");
+      assert_eq!(document.chunks[0].key, "p1");
       assert_eq!(document.stored["title"], "Hello world");
       assert_eq!(document.audiences.len(), 1);
    }

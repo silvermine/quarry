@@ -17,12 +17,12 @@ use serde_json::{Map, Value};
 
 use crate::build::builder::{EpochSnapshot, JobContext};
 use crate::build::delta::{DeltaContent, ParentEpoch};
-use crate::build::segment_writer::{EncodedVectorRow, SegmentChild, SegmentDocument, SourceRef, Tokens};
+use crate::build::segment_writer::{EncodedVectorRow, SegmentChunk, SegmentDocument, SourceRef, Tokens};
 use crate::build::shared_dictionary_writer::build_shared_dictionary;
 use crate::errors::{QuarryError, Result};
 use crate::formats::permissions::{AccessEntry, Audience};
 use crate::formats::spans::FieldSpans;
-use crate::formats::vectors::NO_CHILD;
+use crate::formats::vectors::NO_CHUNK;
 use crate::ids::ksuid::generate_ksuid;
 
 fn corrupt(message: impl Into<String>) -> QuarryError {
@@ -44,8 +44,8 @@ struct SourceRow {
    keywords: IndexMap<String, Vec<String>>,
    #[serde(default)]
    values: IndexMap<String, f64>,
-   #[serde(default)]
-   children: Option<Vec<SourceRowChild>>,
+   #[serde(default, alias = "children")]
+   chunks: Option<Vec<SourceRowChunk>>,
    #[serde(default)]
    stored: Map<String, Value>,
    #[serde(default)]
@@ -57,7 +57,7 @@ struct SourceRow {
 }
 
 #[derive(Deserialize)]
-struct SourceRowChild {
+struct SourceRowChunk {
    #[serde(default)]
    key: Option<String>,
    #[serde(default)]
@@ -91,15 +91,15 @@ fn shrink_spans(mut spans: FieldSpans) -> FieldSpans {
    spans
 }
 
-impl SourceRowChild {
-   fn into_child(self) -> Result<SegmentChild> {
-      let key = self.key.ok_or_else(|| corrupt("source child has no key"))?;
+impl SourceRowChunk {
+   fn into_chunk(self) -> Result<SegmentChunk> {
+      let key = self.key.ok_or_else(|| corrupt("source chunk has no key"))?;
       let anchor = match self.anchor {
          Some(Value::String(anchor)) => Some(anchor),
          _ => None,
       };
 
-      Ok(SegmentChild { key, anchor, text: shrink_text(self.text), spans: shrink_spans(self.spans), ..SegmentChild::default() })
+      Ok(SegmentChunk { key, anchor, text: shrink_text(self.text), spans: shrink_spans(self.spans), ..SegmentChunk::default() })
    }
 }
 
@@ -110,7 +110,7 @@ impl SourceRow {
          .version
          .and_then(|version| version.parse::<u64>().ok())
          .ok_or_else(|| corrupt(format!("source row {id} has no valid version")))?;
-      let children = self.children.unwrap_or_default().into_iter().map(SourceRowChild::into_child).collect::<Result<Vec<_>>>()?;
+      let chunks = self.chunks.unwrap_or_default().into_iter().map(SourceRowChunk::into_chunk).collect::<Result<Vec<_>>>()?;
 
       Ok(SegmentDocument {
          id,
@@ -118,7 +118,7 @@ impl SourceRow {
          text: shrink_text(self.text),
          keywords: self.keywords,
          values: self.values,
-         children,
+         chunks,
          stored: self.stored,
          audiences: self.audiences,
          entries: self.entries,
@@ -221,7 +221,7 @@ pub fn get_segment_source(snapshot: &EpochSnapshot, segment_id: &str) -> Result<
 struct FieldVectorRows {
    field: String,
 
-   /// Each owner's row, by (ordinal, child index).
+   /// Each owner's row, by (ordinal, chunk index).
    rows: HashMap<(u32, u32), usize>,
    signatures: Bytes,
    int8: Bytes,
@@ -230,23 +230,23 @@ struct FieldVectorRows {
 }
 
 impl FieldVectorRows {
-   fn get(&self, ordinal: u32, child_index: u32) -> Option<EncodedVectorRow> {
-      let row = *self.rows.get(&(ordinal, child_index))?;
+   fn get(&self, ordinal: u32, chunk_index: u32) -> Option<EncodedVectorRow> {
+      let row = *self.rows.get(&(ordinal, chunk_index))?;
       let signature = &self.signatures[row * self.width..(row + 1) * self.width];
       let components = &self.int8[row * self.i8_width..(row + 1) * self.i8_width];
 
       Some(EncodedVectorRow { signature: signature.to_vec(), int8: components.iter().map(|&byte| byte as i8).collect() })
    }
 
-   /// Give a document and its children their stored rows.
+   /// Give a document and its chunks their stored rows.
    fn attach(&self, ordinal: u32, document: &mut SegmentDocument) {
-      if let Some(found) = self.get(ordinal, NO_CHILD) {
+      if let Some(found) = self.get(ordinal, NO_CHUNK) {
          document.vector_rows.insert(self.field.clone(), found);
       }
 
-      for (child_index, child) in document.children.iter_mut().enumerate() {
-         if let Some(found) = self.get(ordinal, child_index as u32) {
-            child.vector_rows.insert(self.field.clone(), found);
+      for (chunk_index, chunk) in document.chunks.iter_mut().enumerate() {
+         if let Some(found) = self.get(ordinal, chunk_index as u32) {
+            chunk.vector_rows.insert(self.field.clone(), found);
          }
       }
    }
@@ -291,7 +291,7 @@ pub async fn for_each_live_document(
          return Err(corrupt("rescore matrix is truncated"));
       }
 
-      let rows = owners.iter().enumerate().map(|(row, owner)| ((owner.document_ordinal, owner.child_index), row)).collect();
+      let rows = owners.iter().enumerate().map(|(row, owner)| ((owner.document_ordinal, owner.chunk_index), row)).collect();
 
       vector_rows.push(FieldVectorRows { field: field.clone(), rows, signatures, int8, width, i8_width });
    }
@@ -377,7 +377,7 @@ mod tests {
          "text": { "title": { "exact": [ "x", "y" ] } },
          "keywords": { "type": [ "t" ] },
          "values": { "date": 1.5 },
-         "children": [ { "key": "p1", "anchor": "#p1", "text": { "content": { "exact": [ "z" ] } } }, { "key": "p2", "text": {} } ],
+         "chunks": [ { "key": "p1", "anchor": "#p1", "text": { "content": { "exact": [ "z" ] } } }, { "key": "p2", "text": {} } ],
          "stored": { "title": "T" },
          "audiences": [ { "type": "role", "value": "r" } ],
       }))
@@ -387,8 +387,8 @@ mod tests {
       assert_eq!(document.version, 9_007_199_254_740_991);
       assert_eq!(document.text["title"]["exact"], vec!["x", "y"]);
       assert_eq!(document.values["date"], 1.5);
-      assert_eq!(document.children[0].anchor.as_deref(), Some("#p1"));
-      assert_eq!(document.children[1].anchor, None);
+      assert_eq!(document.chunks[0].anchor.as_deref(), Some("#p1"));
+      assert_eq!(document.chunks[1].anchor, None);
       assert_eq!(document.audiences[0].audience_type, "role");
       assert!(parse_source_row(&Map::new()).is_err());
    }
@@ -427,7 +427,7 @@ mod tests {
                id: format!("d{index}"),
                version: index + 1,
                text: text.clone(),
-               children: vec![SegmentChild { key: "p1".to_string(), anchor: Some("#p1".to_string()), text, ..SegmentChild::default() }],
+               chunks: vec![SegmentChunk { key: "p1".to_string(), anchor: Some("#p1".to_string()), text, ..SegmentChunk::default() }],
                stored: serde_json::from_value(serde_json::json!({ "title": "T", "nested": { "list": [ 1, 2.5, null ] } })).unwrap(),
                ..SegmentDocument::default()
             }
@@ -527,7 +527,7 @@ pub(crate) mod one_pass {
 
    impl SliceWriter<'_> {
       async fn push(&mut self, document: SegmentDocument) -> Result<()> {
-         self.units += 1 + document.children.len();
+         self.units += 1 + document.chunks.len();
          self.bytes += get_document_bytes(&document);
          self.slice.push(document);
 

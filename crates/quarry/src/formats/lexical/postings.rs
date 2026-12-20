@@ -20,7 +20,7 @@ const SKIP_ENTRY_SIZE: usize = 16;
 const BLOCKED_PREFIX_SIZE: usize = 8;
 const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
 
-/// One document (or child) in a term's posting list: its segment-local ordinal and its
+/// One document (or chunk) in a term's posting list: its segment-local ordinal and its
 /// precomputed one-byte impact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Posting {

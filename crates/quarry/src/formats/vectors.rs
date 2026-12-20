@@ -8,7 +8,7 @@ use crate::errors::{QuarryError, Result};
 use crate::formats::byte_writer::ByteWriter;
 use crate::formats::header::{read_header, read_header_versions, write_header, write_header_version, Magic, HEADER_SIZE};
 
-pub const NO_CHILD: u32 = 0xffff_ffff;
+pub const NO_CHUNK: u32 = 0xffff_ffff;
 
 const INT8_MAX: i32 = 127;
 const MIN_PARTITIONS: usize = 64;
@@ -115,12 +115,12 @@ pub fn get_int8_similarity(rows: &[u8], row_offset: usize, query: &[i8]) -> f64 
    sum as f64 / (INT8_MAX * INT8_MAX) as f64
 }
 
-/// A vector row's owner: the segment-local document ordinal and the child index within
-/// that document, or `NO_CHILD` when the vector belongs to the document itself.
+/// A vector row's owner: the segment-local document ordinal and the chunk index within
+/// that document, or `NO_CHUNK` when the vector belongs to the document itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowOwner {
    pub document_ordinal: u32,
-   pub child_index: u32,
+   pub chunk_index: u32,
 }
 
 #[inline]
@@ -155,7 +155,7 @@ pub fn encode_row_map(owners: &[RowOwner]) -> Vec<u8> {
 
    for owner in owners {
       writer.write_u32(owner.document_ordinal);
-      writer.write_u32(owner.child_index);
+      writer.write_u32(owner.chunk_index);
    }
 
    writer.into_bytes()
@@ -173,9 +173,48 @@ pub fn parse_row_map(bytes: &[u8]) -> Result<Vec<RowOwner>> {
       .map(|i| {
          let at = HEADER_SIZE + (8 * i);
 
-         RowOwner { document_ordinal: u32_at(bytes, at), child_index: u32_at(bytes, at + 4) }
+         RowOwner { document_ordinal: u32_at(bytes, at), chunk_index: u32_at(bytes, at + 4) }
       })
       .collect())
+}
+
+/// A chunk with no row in a chunk rows file.
+pub const NO_ROW: u32 = 0xffff_ffff;
+
+/// Map each chunk of a segment, by its chunk ordinal, to its vector row, or `NO_ROW`, from
+/// the row map of a chunk-unit field. `first_chunks` holds each document's first chunk
+/// ordinal, then the segment's chunk count.
+pub fn build_chunk_rows(owners: &[RowOwner], first_chunks: &[u32]) -> Vec<u32> {
+   let mut rows = vec![NO_ROW; first_chunks.last().copied().unwrap_or(0) as usize];
+
+   for (row, owner) in owners.iter().enumerate() {
+      rows[(first_chunks[owner.document_ordinal as usize] + owner.chunk_index) as usize] = row as u32;
+   }
+
+   rows
+}
+
+pub fn encode_chunk_rows(rows: &[u32]) -> Vec<u8> {
+   let mut writer = ByteWriter::with_capacity(HEADER_SIZE + (4 * rows.len()));
+
+   write_header(&mut writer, Magic::ChunkRows, rows.len() as u32, 0);
+
+   for row in rows {
+      writer.write_u32(*row);
+   }
+
+   writer.into_bytes()
+}
+
+pub fn parse_chunk_rows(bytes: &[u8]) -> Result<Vec<u32>> {
+   let header = read_header(bytes, Magic::ChunkRows)?;
+   let count = header.record_count as usize;
+
+   if bytes.len() < HEADER_SIZE + (4 * count) {
+      return Err(QuarryError::CorruptData("chunk rows are truncated".to_string()));
+   }
+
+   Ok((0..count).map(|index| u32_at(bytes, HEADER_SIZE + (4 * index))).collect())
 }
 
 /// The partition directory format version with P signature centroids, which builds before
@@ -563,13 +602,13 @@ mod tests {
    fn parses_row_map_and_partition_directory() {
       let mut map = header(b"BSVM", 2);
 
-      for value in [7u32, NO_CHILD, 9, 3] {
+      for value in [7u32, NO_CHUNK, 9, 3] {
          map.extend_from_slice(&value.to_le_bytes());
       }
 
       assert_eq!(
          parse_row_map(&map).unwrap(),
-         vec![RowOwner { document_ordinal: 7, child_index: NO_CHILD }, RowOwner { document_ordinal: 9, child_index: 3 },]
+         vec![RowOwner { document_ordinal: 7, chunk_index: NO_CHUNK }, RowOwner { document_ordinal: 9, chunk_index: 3 },]
       );
 
       let mut dir = header(b"BSVP", 2);
@@ -690,7 +729,7 @@ mod tests {
 
    #[test]
    fn encodes_matrices_and_row_maps() {
-      let owners = [RowOwner { document_ordinal: 4, child_index: NO_CHILD }, RowOwner { document_ordinal: 5, child_index: 2 }];
+      let owners = [RowOwner { document_ordinal: 4, chunk_index: NO_CHUNK }, RowOwner { document_ordinal: 5, chunk_index: 2 }];
       let signatures = encode_signature_matrix(&[1, 2, 3, 4], 1);
       let rescore = encode_rescore_matrix(&[-1, 127], 1);
 
@@ -703,5 +742,23 @@ mod tests {
       assert!(assert_valid_dims(64).is_ok());
       assert!(assert_valid_dims(0).is_err());
       assert!(assert_valid_dims(48).is_err());
+   }
+
+   #[test]
+   fn maps_each_chunk_to_its_row_and_a_chunk_without_a_vector_to_no_row() {
+      // Documents 0 and 1 have two chunks each, and chunk 0 of document 1 has no vector.
+      let owners = [
+         RowOwner { document_ordinal: 1, chunk_index: 1 },
+         RowOwner { document_ordinal: 0, chunk_index: 0 },
+         RowOwner { document_ordinal: 0, chunk_index: 1 },
+      ];
+      let rows = build_chunk_rows(&owners, &[0, 2, 4]);
+      let bytes = encode_chunk_rows(&rows);
+
+      assert_eq!(rows, vec![1, 2, NO_ROW, 0]);
+      assert_eq!(bytes.len(), HEADER_SIZE + 16);
+      assert_eq!(parse_chunk_rows(&bytes).unwrap(), rows);
+      assert!(parse_chunk_rows(&bytes[..bytes.len() - 1]).is_err());
+      assert_eq!(build_chunk_rows(&[], &[0]), Vec::<u32>::new());
    }
 }

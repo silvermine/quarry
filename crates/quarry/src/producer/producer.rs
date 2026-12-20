@@ -1146,7 +1146,7 @@ mod tests {
          "schemaHash": schema_hash,
          "termKeySalt": 1,
          "state": state,
-         "stats": { "docCount": 0, "childCount": 0, "fieldAvgLen": {} },
+         "stats": { "docCount": 0, "chunkCount": 0, "fieldAvgLen": {} },
          "segments": [],
          "objects": {},
       })

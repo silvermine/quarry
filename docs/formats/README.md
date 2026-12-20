@@ -19,7 +19,7 @@ other pages assume that you know it.
 
 | Document | Contents |
 | --- | --- |
-| [Conventions](README.md) (this page) | Byte order, varints, the file header and magic codes, segment metadata, term keys, ordinals and the child map, identifiers, integrity, and compatibility |
+| [Conventions](README.md) (this page) | Byte order, varints, the file header and magic codes, segment metadata, term keys, ordinals and the chunk map, identifiers, integrity, and compatibility |
 | [Manifest](manifest.md) | The commit-log entry that describes one epoch: segments, statistics, object table, and the rules for writing it |
 | [Lexical](lexical.md) | The dictionary index and blocks, the shared dictionary, posting lists with precomputed impacts, and positions |
 | [Fast values](fast-values.md) | Per-document columns for dates, numbers, and keywords that filters, recency, and tie-breaks use |
@@ -83,7 +83,7 @@ type, the flags are 0.
 | `BSSD` | Shared dictionary block | Terms in the block | [Lexical](lexical.md#shared-dictionary-bssd) |
 | `BSPO` | Posting file | Posting lists in the file | [Lexical](lexical.md#posting-file-bspo) |
 | `BSPS` | Position file | Term regions in the file | [Lexical](lexical.md#positions-bsps) |
-| `BSCM` | Child map | Documents in the segment | [Child map](#the-child-map-bscm) below |
+| `BSCM` | Chunk map | Documents in the segment | [Chunk map](#the-chunk-map-bscm) below |
 | `BSIM` | Document ID map | Documents in the segment | [Document store](document-store.md#document-id-map-bsim) |
 | `BSDV` | Delete versions | Entries | [Document store](document-store.md#delete-versions-bsdv) |
 | `BSFV` | Fast-value column | Documents in the segment | [Fast values](fast-values.md) |
@@ -97,6 +97,7 @@ type, the flags are 0.
 | `BSRO` | Row group offsets | Row groups | [Document store](document-store.md#row-group-offsets-bsro) |
 | `BSWL` | Word list | Variants | [Word lists](word-list.md) |
 | `BSSN` | Span group | Units in the group | [Document store](document-store.md#spans-bssn) |
+| `BSCR` | Chunk rows | Chunks in the segment | [Vectors](vectors.md#chunk-rows-bscr) |
 
 The header applies only to the formats in this table. A file in an established external
 format keeps that format unchanged and has no Quarry header:
@@ -110,7 +111,7 @@ format keeps that format unchanged and has no Quarry header:
 ## Segment metadata
 
 A segment holds several small structures that almost every query reads: the dictionary
-index, the child map, the permission string table and index, the row group offsets, and
+index, the chunk map, the permission string table and index, the row group offsets, and
 the partition directory of each vector field. If these structures were separate objects, a
 cold query would do one read for each structure on every segment that it reads. Each read
 has the full request latency of the store, even when it returns few bytes. Thus the
@@ -122,13 +123,13 @@ segment:
 
    * `dict/index.bin`, the [dictionary index](lexical.md#dictionary-index-bsdx), in a
      delta segment only
-   * `children.bin`, the [child map](#the-child-map-bscm)
+   * `chunks.bin`, the [chunk map](#the-chunk-map-bscm)
    * `aud/strings.json` and `aud/index.bin`, the [permission string table](permissions.md)
      and [index](permissions.md#index-bspx)
    * `aud/entries.bin`, the [entry map](permissions.md#access-entries), in an index that
      has access entries
    * `doc/offsets.bin`, the [row group offsets](document-store.md#row-group-offsets-bsro)
-   * `doc/span-offsets.bin` and `doc/child-span-offsets.bin`, the offsets of the
+   * `doc/span-offsets.bin` and `doc/chunk-span-offsets.bin`, the offsets of the
      [span groups](document-store.md#spans-bssn)
    * every `vec/{field}/partitions.bin`, the
      [partition directories](vectors.md#partition-directory-bsvp)
@@ -260,36 +261,36 @@ new number.
 **Vector row ordinals.** Vector rows are numbered densely from 0 in partition order,
 separately for each vector field in each segment ([vectors](vectors.md)).
 
-**Child ordinals.** Children are the entries of child-unit fields, such as the passages of
-a document (see [schema](../schema.md#units-documents-and-children)). Children are
-numbered densely from 0 per segment, contiguously by document. The children of document
-*d* are child ordinals firstChild[*d*] to firstChild[*d* + 1] − 1, in the order in which
-the document lists them. The index of a child within its document is its child ordinal
-minus firstChild[*d*]. The document store and the vector row map use this index. Postings
-of a child-unit field hold child ordinals in place of document ordinals.
+**Chunk ordinals.** Chunks are the entries of chunk-unit fields, such as the passages of a
+document (see [schema](../schema.md#units-documents-and-chunks)). Chunks are numbered
+densely from 0 per segment, contiguously by document. The chunks of document *d* are chunk
+ordinals firstChunk[*d*] to firstChunk[*d* + 1] − 1, in the order in which the document
+lists them. The index of a chunk within its document is its chunk ordinal minus
+firstChunk[*d*]. The document store and the vector row map use this index. Postings of a
+chunk-unit field hold chunk ordinals in place of document ordinals.
 
-### The child map (BSCM)
+### The chunk map (BSCM)
 
-The child map converts between document ordinals and child ordinals. After the header
-(record count = documents in the segment), it stores the child count of each document in
+The chunk map converts between document ordinals and chunk ordinals. After the header
+(record count = documents in the segment), it stores the chunk count of each document in
 ordinal order:
 
    * For a count below 255: one byte.
    * For a count of 255 or more: the byte 255, then a `u32` count.
 
-Most documents have few children, so the file is about one byte per document. That is
+Most documents have few chunks, so the file is about one byte per document. That size is
 small enough to go in the [segment metadata](#segment-metadata).
 
-A reader rebuilds firstChild[docCount + 1] by prefix sums: firstChild[0] = 0, and
-firstChild[*d* + 1] = firstChild[*d*] + the count of document *d*. Thus
-firstChild[docCount] is the child count of the segment, and a document with no children
-has firstChild[*d*] = firstChild[*d* + 1].
+A reader rebuilds firstChunk[docCount + 1] by prefix sums: firstChunk[0] = 0, and
+firstChunk[*d* + 1] = firstChunk[*d*] + the count of document *d*. Thus
+firstChunk[docCount] is the chunk count of the segment, and a document with no chunks has
+firstChunk[*d*] = firstChunk[*d* + 1].
 
-   * To find the document of a child, binary-search for the largest *d* with
-     firstChild[*d*] ≤ the child ordinal.
-   * To find the children of a document, read two adjacent entries.
+   * To find the document of a chunk, binary-search for the largest *d* with
+     firstChunk[*d*] ≤ the chunk ordinal.
+   * To find the chunks of a document, read two adjacent entries.
 
-A segment whose schema has no child-unit fields has no child map.
+A segment whose schema has no chunk-unit fields has no chunk map.
 
 ## Identifiers
 
@@ -348,7 +349,64 @@ checksum value, which is the form that S3 reports.
    * Reserved fields are written as zero and ignored on read.
    * New file types and new manifest keys can be added without a version change. A reader
      ignores manifest keys that it does not know.
-   * A change to an existing layout changes the format version of that file type. A
-     reader can continue to read the earlier versions, as it does for the
-     [partition directory](vectors.md#partition-directory-bsvp). A builder writes only the
-     newest version.
+   * A change to the binary layout of an existing file type changes the format version of
+     that file type. A reader can continue to read the earlier versions, as it does for
+     the [partition directory](vectors.md#partition-directory-bsvp). A builder writes only
+     the newest version.
+   * A renamed JSON key or file name does not change a format version. A new reader reads
+     the old name, but an old reader cannot read the new one. Such a change gives its
+     upgrade order, as [names before "chunk"](#names-before-chunk) does.
+
+### Names before "chunk"
+
+Before version 0.9, a chunk was a "child", and the stored names used that word. A reader
+still reads each old name, so that an upgrade needs no rebuild. A builder writes only the
+new names.
+
+| Where | Old name | New name |
+| --- | --- | --- |
+| Schema | `"unit": "child"` | `"unit": "chunk"` |
+| Schema | `collapse.breadthBonus.perExtraChild` | `perExtraChunk` |
+| Manifest stats, segment entry, tombstone entry | `childCount` | `chunkCount` |
+| Segment entry | `children`, `childSpans` | `chunks`, `chunkSpans` |
+| Segment files | `children.bin`, `doc/child-spans.bin`, `doc/child-span-offsets.bin` | `chunks.bin`, `doc/chunk-spans.bin`, `doc/chunk-span-offsets.bin` |
+| Document store rows and source rows | `children` | `chunks` |
+| Parts of a transaction | An upsert's `children` | `chunks` |
+| Stored counts of a rebuild task | `childCount` | `chunkCount` |
+
+A segment entry names its own files, so a reader finds the old files through it. A segment
+that a build keeps still has its old names, and a segment that a build writes has the new
+names. A producer accepts only `chunks`; a builder reads the old name in parts that an
+earlier producer wrote.
+
+The [schema hash](../schema.md#which-changes-require-a-rebuild) uses the old words, so the
+hash of an existing index does not change.
+
+**Upgrade order.** No format version changed, so software before 0.9 cannot read the new
+names. That software refuses them as corrupt data, not as an unknown version. Upgrade in
+this order:
+
+   1. Query workers and garbage collection.
+   2. Builders.
+   3. Producers.
+
+A caller of searches can send [`chunks`](../query.md#chunks) or `highlight.commonShare`
+only after every query worker has version 0.9: an engine before 0.9 refuses both. Until
+the caller sends `chunks`, a chunk-unit field gets no highlight and no match details.
+
+The change is one way. After the first epoch that a 0.9 builder commits, or the first part
+that a 0.9 producer writes, software before 0.9 cannot read the index. To go back to that
+software, roll back to an epoch from before the upgrade.
+
+**When the old names can go.** A later version can stop reading the old names only when no
+stored object still has them:
+
+   * a merge or a rebuild has written every segment of every index again;
+   * every producer has version 0.9 or later, and `changeRetentionDays` have passed since
+     the last part that an earlier producer wrote, because a builder can apply the parts
+     again until then;
+   * `rollbackSeconds` have passed since the last epoch with an old segment was
+     superseded, because that epoch stays restorable, and garbage collection reads its
+     manifest until then.
+
+That version must say so in its changelog.

@@ -250,12 +250,13 @@ async fn searches_suggests_and_gets() {
 
    assert_eq!((found.status, found.body["documents"].as_array().unwrap().len()), (StatusCode::OK, 1));
 
-   let passages = harness.post("/v1/indexes/test/search", json!({ "tokens": { "exact": [ "harbor" ] }, "passages": { "k": 2 } })).await;
+   let chunks = harness.post("/v1/indexes/test/search", json!({ "tokens": { "exact": [ "harbor" ] }, "chunks": { "return": 2 } })).await;
+   let hit = &chunks.body["hits"][0];
 
-   assert_eq!(passages.status, StatusCode::OK, "{}", passages.body);
-   assert_eq!(passages.body["hits"][0]["passages"], json!({ "children": 0, "matched": 0, "best": [] }));
+   assert_eq!(chunks.status, StatusCode::OK, "{}", chunks.body);
+   assert_eq!((&hit["chunkCount"], &hit["matchedChunks"], &hit["chunks"]), (&json!(0), &json!(0), &json!([])));
 
-   let refused = harness.post("/v1/indexes/test/search", json!({ "tokens": { "exact": [ "harbor" ] }, "passages": { "k": 0 } })).await;
+   let refused = harness.post("/v1/indexes/test/search", json!({ "tokens": { "exact": [ "harbor" ] }, "chunks": { "return": 0 } })).await;
 
    assert_eq!((refused.status, &refused.body["error"]["kind"]), (StatusCode::BAD_REQUEST, &json!("invalid")));
 }

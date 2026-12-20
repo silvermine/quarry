@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use crate::errors::Result;
 use crate::formats::vectors::{
-   get_int8_dot, get_int8_similarity, get_signature, hamming, quantize_int8, Centroids, PartitionDirectory, NO_CHILD,
+   get_int8_dot, get_int8_similarity, get_signature, hamming, quantize_int8, Centroids, PartitionDirectory, NO_CHUNK,
 };
 use crate::manifest::segment_entry::VectorFieldRecord;
 use crate::query::request::{NormalizedRequest, QueryVector};
@@ -22,7 +22,7 @@ const ROW_MAP_GAP_BYTES: usize = 8192;
 const ROW_OWNER_BYTES: usize = 8;
 const INELIGIBLE: u16 = u16::MAX;
 
-/// A document's vector score, with its best child.
+/// A document's vector score, with its best chunk.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VectorScore {
    pub segment_index: usize,
@@ -30,8 +30,8 @@ pub struct VectorScore {
    pub score: f64,
    pub best_row: u32,
 
-   /// The best row's child index, or `None` for a document-level vector.
-   pub best_child_index: Option<u32>,
+   /// The best row's chunk index, or `None` for a document-level vector.
+   pub best_chunk_index: Option<u32>,
 }
 
 /// A contiguous run of matrix rows: a probed partition, or every row of an unpartitioned
@@ -42,7 +42,7 @@ pub type ProbeRange = RowRange;
 struct SelectedRow {
    row: usize,
    document: u32,
-   child: u32,
+   chunk: u32,
 }
 
 #[inline]
@@ -117,7 +117,7 @@ fn select_nearest_rows(selection: &RowSelection<'_>, mut is_eligible: impl FnMut
          SelectedRow {
             row: ranges[index].start + (at / ROW_OWNER_BYTES),
             document: u32_at(owners[index], at),
-            child: u32_at(owners[index], at + 4),
+            chunk: u32_at(owners[index], at + 4),
          }
       })
       .collect()
@@ -332,7 +332,7 @@ fn fold_rows<'a>(
    let mut scores: Vec<VectorScore> = Vec::with_capacity(selected.len());
    let mut row_scores: Vec<Vec<f64>> = Vec::new();
 
-   for SelectedRow { row, document, child } in selected {
+   for SelectedRow { row, document, chunk } in selected {
       // A row the read did not return scores as an all-zero vector would.
       let score = match row_bytes(row) {
          Some(bytes) => get_int8_similarity(bytes, 0, int8_query),
@@ -344,7 +344,7 @@ fn fold_rows<'a>(
          ordinal: document,
          score,
          best_row: row as u32,
-         best_child_index: if child == NO_CHILD { None } else { Some(child) },
+         best_chunk_index: if chunk == NO_CHUNK { None } else { Some(chunk) },
       };
 
       let slot = match by_document.get(&document) {
@@ -438,6 +438,27 @@ pub async fn search_segment_vectors(
    Ok(fold_rows(selected, segment_index, &int8_query, breadth, |row| rescore_rows.get(&row).map(|bytes| &bytes[..])))
 }
 
+/// A similarity above a floor, as a share of the rest of the range, from 0 to 1.
+pub(crate) fn get_floored(similarity: f64, floor: f64) -> f64 {
+   ((similarity - floor) / (1.0 - floor)).max(0.0)
+}
+
+/// Read rows of a field's int8 matrix with the merged reads of rescoring, and give each
+/// row's similarity to the query, as rescoring calculates it.
+pub(crate) async fn read_row_similarities(
+   segment: &SegmentState,
+   record: &VectorFieldRecord,
+   values: &[f32],
+   rows: &[usize],
+) -> Result<HashMap<usize, f64>> {
+   let i8_dims = record.i8_dims as usize;
+   let gap = RESCORE_GAP_BYTES.checked_div(i8_dims).unwrap_or(usize::MAX);
+   let read = segment.reader.read_matrix_rows(&record.i8, i8_dims, rows, gap).await?;
+   let query = quantize_int8(values, i8_dims);
+
+   Ok(read.into_iter().map(|(row, bytes)| (row, get_int8_similarity(&bytes, 0, &query))).collect())
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;
@@ -466,7 +487,15 @@ mod tests {
    }
 
    fn list_owners(ordinals: &[u32]) -> Vec<u8> {
-      ordinals.iter().flat_map(|ordinal| [ordinal.to_le_bytes(), NO_CHILD.to_le_bytes()].concat()).collect()
+      ordinals.iter().flat_map(|ordinal| [ordinal.to_le_bytes(), NO_CHUNK.to_le_bytes()].concat()).collect()
+   }
+
+   #[test]
+   fn a_similarity_at_or_below_the_floor_floors_to_0() {
+      assert_eq!(get_floored(0.2, 0.2), 0.0);
+      assert_eq!(get_floored(0.1, 0.2), 0.0);
+      assert_eq!(get_floored(0.75, 0.5), 0.5);
+      assert_eq!(get_floored(1.0, 0.0), 1.0);
    }
 
    #[test]
@@ -573,17 +602,17 @@ mod tests {
    #[test]
    fn folds_rows_into_documents_by_maximum_similarity_in_first_met_order() {
       let selected = vec![
-         SelectedRow { row: 0, document: 5, child: 0 },
-         SelectedRow { row: 1, document: 2, child: NO_CHILD },
-         SelectedRow { row: 2, document: 5, child: 1 },
-         SelectedRow { row: 3, document: 5, child: 2 },
+         SelectedRow { row: 0, document: 5, chunk: 0 },
+         SelectedRow { row: 1, document: 2, chunk: NO_CHUNK },
+         SelectedRow { row: 2, document: 5, chunk: 1 },
+         SelectedRow { row: 3, document: 5, chunk: 2 },
       ];
       let rows: [&[u8]; 4] = [&[1], &[3], &[2], &[2]];
       let scores = fold_rows(selected, 4, &[1], Breadth { decay: 0.0, floor: 0.0 }, |row| if row == 1 { None } else { Some(rows[row]) });
 
       assert_eq!(scores.len(), 2);
-      assert_eq!((scores[0].ordinal, scores[0].best_row, scores[0].best_child_index), (5, 2, Some(1)));
-      assert_eq!((scores[1].ordinal, scores[1].score, scores[1].best_child_index), (2, 0.0, None));
+      assert_eq!((scores[0].ordinal, scores[0].best_row, scores[0].best_chunk_index), (5, 2, Some(1)));
+      assert_eq!((scores[1].ordinal, scores[1].score, scores[1].best_chunk_index), (2, 0.0, None));
    }
 
    #[test]
@@ -666,7 +695,7 @@ mod tests {
             });
             let actual: Vec<serde_json::Value> = scores
                .iter()
-               .map(|s| serde_json::json!([s.ordinal, hex::encode(s.score.to_le_bytes()), s.best_row, s.best_child_index]))
+               .map(|s| serde_json::json!([s.ordinal, hex::encode(s.score.to_le_bytes()), s.best_row, s.best_chunk_index]))
                .collect();
 
             assert_eq!(&actual, result["scores"].as_array().unwrap(), "segment {} query {}", id, qi);

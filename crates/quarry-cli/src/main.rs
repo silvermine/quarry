@@ -68,7 +68,7 @@ struct BuildArgs {
    #[arg(long = "rebuild-budget", global = true, default_value_t = 600)]
    rebuild_budget_seconds: u64,
 
-   /// Units (documents plus children) per base segment
+   /// Units (documents plus chunks) per base segment
    #[arg(long, global = true)]
    max_segment_units: Option<u64>,
 

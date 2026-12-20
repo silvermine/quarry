@@ -15,7 +15,7 @@ use crate::build::log::get_segment_prefix;
 use crate::cache::lru_cache::LruCache;
 use crate::errors::{QuarryError, Result};
 use crate::formats::document_store::{
-   decode_child_map, decode_group_offsets, decode_raw_row_group, decode_row_group, DocumentRow, IDMap, RawRowGroup,
+   decode_chunk_map, decode_group_offsets, decode_raw_row_group, decode_row_group, DocumentRow, IDMap, RawRowGroup,
 };
 use crate::formats::fast_values::{FastValueColumn, FastValueKind};
 use crate::formats::header::HEADER_SIZE;
@@ -30,7 +30,8 @@ use crate::formats::lexical::postings::{
 use crate::formats::permissions::{AttributeSpec, BitmapRange, PermissionIndex};
 use crate::formats::roaring::{decode_roaring, TombstoneSet};
 use crate::formats::segment_meta::parse_segment_meta;
-use crate::formats::vectors::{parse_partition_directory, parse_row_map, PartitionDirectory, RowOwner};
+use crate::formats::spans::SpanGroup;
+use crate::formats::vectors::{parse_chunk_rows, parse_partition_directory, parse_row_map, PartitionDirectory, RowOwner};
 use crate::manifest::segment_entry::{SegmentEntry, SpansRef, VectorFieldRecord};
 use crate::metrics::read_context::record_read;
 use crate::metrics::read_trace::{is_tracing, run_traced_read, trace_read};
@@ -66,6 +67,11 @@ fn downcast<T: Any + Send + Sync>(object: CachedObject) -> Result<Arc<T>> {
 /// Get a cached object of a known type, if it is cached.
 fn get_cached<T: Any + Send + Sync>(cache: &LruCache<CachedObject>, key: &str) -> Option<Arc<T>> {
    cache.get(key).and_then(|object| object.downcast::<T>().ok())
+}
+
+/// The cache key of a parsed span group.
+fn get_span_group_key(object_key: &str, index: u32) -> String {
+   format!("{object_key}#{index}:spans")
 }
 
 /// Load and cache an object once, however many callers ask concurrently.
@@ -571,10 +577,10 @@ impl SegmentReader {
       self.load(&audiences.strings, parse_string_list).await
    }
 
-   /// Get the child map: `first_child[d]` for each document d, plus the total child
+   /// Get the chunk map: `first_chunk[d]` for each document d, plus the total chunk
    /// count, or `None` when the segment has none.
-   pub async fn get_child_map(&self) -> Result<Option<Arc<Vec<u32>>>> {
-      self.get_count_map(self.entry.children.as_ref()).await
+   pub async fn get_chunk_map(&self) -> Result<Option<Arc<Vec<u32>>>> {
+      self.get_count_map(self.entry.chunks.as_ref()).await
    }
 
    /// Get the entry map: each document's first access entry, plus the total entry count,
@@ -589,7 +595,7 @@ impl SegmentReader {
          return Ok(None);
       };
 
-      Ok(Some(self.load(key, |bytes| decode_child_map(&bytes)).await?))
+      Ok(Some(self.load(key, |bytes| decode_chunk_map(&bytes)).await?))
    }
 
    pub async fn get_id_map(&self) -> Result<Arc<IDMap>> {
@@ -611,17 +617,22 @@ impl SegmentReader {
       }
    }
 
-   /// The span group that holds a unit, as stored: a document's for `spans`, or a child's,
-   /// by child ordinal, for `childSpans`. Readers keep only the unit they need.
-   pub async fn get_span_group(&self, store: &SpansRef, unit: u32) -> Result<Arc<Bytes>> {
+   /// The span group that holds a unit: a document's for `spans`, or a chunk's, by chunk
+   /// ordinal, for `chunkSpans`, parsed with the offset of each list, as the memory cache
+   /// keeps it.
+   pub async fn get_span_group(&self, store: &SpansRef, unit: u32) -> Result<Arc<SpanGroup>> {
       let index = (unit / store.units_per_group) as usize;
       let (key, start, end) = self.get_group_range(&store.data, &store.offsets, index).await?;
 
-      get_or_load(&self.cache, &format!("{key}#{index}"), || async {
-         let bytes = self.store.get(&key, to_range(start, end - start)).await?;
-         let size = bytes.len() as u64;
+      get_or_load(&self.cache, &get_span_group_key(&key, index as u32), || async {
+         let group = SpanGroup::parse(
+            self.store.get(&key, to_range(start, end - start)).await?,
+            store.fields.len(),
+            store.units_per_group as usize,
+         )?;
+         let size = group.byte_length() as u64;
 
-         Ok((bytes, size))
+         Ok((group, size))
       })
       .await
    }
@@ -629,7 +640,7 @@ impl SegmentReader {
    /// The span groups that hold the units from `start` to before `end`, by group index.
    /// The groups are adjacent in their object, so each run of groups not yet cached is
    /// one ranged read, and each group is cached as `get_span_group` caches it.
-   pub async fn get_span_groups(&self, store: &SpansRef, start: u32, end: u32) -> Result<Vec<(u32, Arc<Bytes>)>> {
+   pub async fn get_span_groups(&self, store: &SpansRef, start: u32, end: u32) -> Result<Vec<(u32, Arc<SpanGroup>)>> {
       if start >= end {
          return Ok(Vec::new());
       }
@@ -646,7 +657,7 @@ impl SegmentReader {
       let mut runs: Vec<Vec<u32>> = Vec::new();
 
       for index in first..=last {
-         match get_cached::<Bytes>(&self.cache, &format!("{key}#{index}")) {
+         match get_cached::<SpanGroup>(&self.cache, &get_span_group_key(&key, index)) {
             Some(cached) => found.push((index, cached)),
             None => match runs.last_mut() {
                Some(run) if run.last() == Some(&(index - 1)) => run.push(index),
@@ -668,9 +679,10 @@ impl SegmentReader {
                let (group_start, group_end) = get_range(index)?;
                // A copy: a slice would keep the buffer of the whole read alive while the
                // cache counts only the group's bytes.
-               let group = Arc::new(Bytes::copy_from_slice(&bytes[(group_start - run_start) as usize..(group_end - run_start) as usize]));
+               let copy = Bytes::copy_from_slice(&bytes[(group_start - run_start) as usize..(group_end - run_start) as usize]);
+               let group = Arc::new(SpanGroup::parse(copy, store.fields.len(), store.units_per_group as usize)?);
 
-               self.cache.set(&format!("{key}#{index}"), group.clone() as CachedObject, group.len() as u64);
+               self.cache.set(&get_span_group_key(key, index), group.clone() as CachedObject, group.byte_length() as u64);
                groups.push((index, group));
             }
 
@@ -722,6 +734,16 @@ impl SegmentReader {
 
    pub async fn get_row_map(&self, field: &VectorFieldRecord) -> Result<Arc<Vec<RowOwner>>> {
       self.load(&field.rowmap, |bytes| parse_row_map(&bytes)).await
+   }
+
+   /// Each chunk's vector row in a chunk-unit field, by chunk ordinal; `None` for a
+   /// segment built before the file existed.
+   pub async fn get_chunk_rows(&self, field: &VectorFieldRecord) -> Result<Option<Arc<Vec<u32>>>> {
+      let Some(key) = &field.chunk_rows else {
+         return Ok(None);
+      };
+
+      Ok(Some(self.load(key, |bytes| parse_chunk_rows(&bytes)).await?))
    }
 
    /// Read several row ranges of a matrix-shaped file (a header, then fixed-size rows):
@@ -1006,15 +1028,15 @@ mod tests {
       let serving: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
       let variant = json!({ "weight": 1.0, "positions": true, "spans": true });
       let schema =
-         parse_index_schema(json!({ "fields": { "body": { "kind": "text", "unit": "child", "variants": { "exact": variant } } } }));
-      let child =
+         parse_index_schema(json!({ "fields": { "body": { "kind": "text", "unit": "chunk", "variants": { "exact": variant } } } }));
+      let chunk =
          json!({ "fields": { "body": { "exact": [ "harbor", "ferry" ] } }, "spans": { "body": { "exact": [ [ 0, 6 ], [ 7, 12 ] ] } } });
-      let children: Vec<Value> =
-         (0..400).map(|index| json!({ "key": format!("c{index}"), "fields": child["fields"], "spans": child["spans"] })).collect();
+      let chunks: Vec<Value> =
+         (0..400).map(|index| json!({ "key": format!("c{index}"), "fields": chunk["fields"], "spans": chunk["spans"] })).collect();
       let producer = Producer::new(durable.clone());
       let mut transaction = producer.begin_replace("test", Some(schema.unwrap()), Some(1)).await.unwrap();
 
-      transaction.upsert_value(&json!({ "id": "long", "children": children }), Some(1)).unwrap();
+      transaction.upsert_value(&json!({ "id": "long", "chunks": chunks }), Some(1)).unwrap();
       transaction.commit().await.unwrap();
       Engine::new(EngineOptions::new(durable.clone(), serving.clone())).build("test").await.unwrap();
 
@@ -1026,23 +1048,77 @@ mod tests {
 
       let manifest =
          parse_manifest(&durable.get(&format!("{}{}", get_index_prefix("test"), get_log_key(epoch)), None).await.unwrap()).unwrap();
-      let entry = Arc::new(manifest.segments.into_iter().find(|entry| entry.child_spans.is_some()).unwrap());
-      let store = entry.child_spans.clone().unwrap();
+      let entry = Arc::new(manifest.segments.into_iter().find(|entry| entry.chunk_spans.is_some()).unwrap());
+      let store = entry.chunk_spans.clone().unwrap();
       let cache = Arc::new(LruCache::<CachedObject>::new(1 << 30));
       let reader = SegmentReader::new(Arc::new(TieredStore::new(serving, durable)), "test", entry.clone(), cache.clone(), None);
 
       // One group in the middle is already cached, so the read is two runs.
       let middle = reader.get_span_group(&store, store.units_per_group).await.unwrap();
       let before = cache.get_stats().bytes;
-      let groups = reader.get_span_groups(&store, 0, entry.child_count).await.unwrap();
-      let read: Vec<&Arc<Bytes>> = groups.iter().filter(|(index, _)| *index != 1).map(|(_, group)| group).collect();
+      let groups = reader.get_span_groups(&store, 0, entry.chunk_count).await.unwrap();
+      let read: Vec<&Arc<SpanGroup>> = groups.iter().filter(|(index, _)| *index != 1).map(|(_, group)| group).collect();
 
       assert!(groups.len() >= 4);
       assert!(groups.iter().any(|(index, group)| *index == 1 && Arc::ptr_eq(group, &middle)));
 
       // Each group read owns a buffer of its own length, so the cache counts what it holds.
-      assert!(read.iter().all(|group| group.is_unique()));
-      assert_eq!(cache.get_stats().bytes - before, read.iter().map(|group| group.len() as u64).sum::<u64>());
+      assert!(read.iter().all(|group| group.is_buffer_unique()));
+      assert_eq!(cache.get_stats().bytes - before, read.iter().map(|group| group.byte_length() as u64).sum::<u64>());
+   }
+
+   #[tokio::test]
+   async fn the_chunk_rows_of_a_build_agree_with_its_row_map() {
+      use crate::engine::{Engine, EngineOptions};
+      use crate::formats::vectors::NO_ROW;
+      use crate::manifest::manifest::{get_log_key, parse_manifest};
+      use crate::producer::format::encode_vector_value;
+      use crate::producer::producer::Producer;
+      use crate::schema::index_schema::parse_index_schema;
+      use crate::testing::memory_blob_store::MemoryBlobStore;
+
+      let durable: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+      let serving: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+      let schema = parse_index_schema(json!({
+         "fields": {
+            "titleVector": { "kind": "vector", "unit": "document", "dims": 32 },
+            "chunkVector": { "kind": "vector", "unit": "chunk", "dims": 32 },
+         },
+      }));
+      let vector = |axis: usize| {
+         let mut values = vec![0.0f32; 32];
+
+         values[axis] = 1.0;
+         encode_vector_value(&values)
+      };
+      let with_vector = |key: &str, axis: usize| json!({ "key": key, "vectors": { "chunkVector": vector(axis) } });
+      let producer = Producer::new(durable.clone());
+      let mut transaction = producer.begin_replace("test", Some(schema.unwrap()), Some(1)).await.unwrap();
+
+      transaction
+         .upsert_value(
+            &json!({ "id": "a", "vectors": { "titleVector": vector(0) }, "chunks": [ with_vector("a0", 1), { "key": "a1" } ] }),
+            Some(1),
+         )
+         .unwrap();
+      transaction.upsert_value(&json!({ "id": "b", "chunks": [ with_vector("b0", 2), with_vector("b1", 3) ] }), Some(1)).unwrap();
+      transaction.commit().await.unwrap();
+      Engine::new(EngineOptions::new(durable.clone(), serving.clone())).build("test").await.unwrap();
+
+      let manifest = parse_manifest(&durable.get(&format!("indexes/test/{}", get_log_key(1)), None).await.unwrap()).unwrap();
+      let entry = Arc::new(manifest.segments.into_iter().next().unwrap());
+      let cache = Arc::new(LruCache::<CachedObject>::new(1 << 30));
+      let reader = SegmentReader::new(Arc::new(TieredStore::new(serving, durable)), "test", entry.clone(), cache, None);
+      let field = &entry.vectors["chunkVector"];
+      let rows = reader.get_chunk_rows(field).await.unwrap().unwrap();
+      let owners = reader.get_row_map(field).await.unwrap();
+      let chunk_owners: Vec<Option<(u32, u32)>> = rows
+         .iter()
+         .map(|&row| (row != NO_ROW).then(|| (owners[row as usize].document_ordinal, owners[row as usize].chunk_index)))
+         .collect();
+
+      assert_eq!(chunk_owners, vec![Some((0, 0)), None, Some((1, 0)), Some((1, 1))]);
+      assert!(reader.get_chunk_rows(&entry.vectors["titleVector"]).await.unwrap().is_none());
    }
 
    #[tokio::test]
@@ -1098,8 +1174,8 @@ mod tests {
          let reader = SegmentReader::new(store.clone(), &index, entry.clone(), cache.clone(), None);
          let id = entry.id.clone();
 
-         step!(format!("{}:childmap", id), {
-            let map = reader.get_child_map().await.unwrap().unwrap();
+         step!(format!("{}:chunkmap", id), {
+            let map = reader.get_chunk_map().await.unwrap().unwrap();
             json!([map.len(), map[map.len() - 1], sum_of(&map)])
          });
          step!(format!("{}:idmap", id), json!(reader.get_id_map().await.unwrap().entry_count()));
@@ -1224,7 +1300,7 @@ mod tests {
             });
             step!(format!("{}:rowmap", id), {
                let map = reader.get_row_map(field).await.unwrap();
-               json!([map.len(), { "documentOrdinal": map[3].document_ordinal, "childIndex": map[3].child_index }])
+               json!([map.len(), { "documentOrdinal": map[3].document_ordinal, "chunkIndex": map[3].chunk_index }])
             });
          }
       }

@@ -21,18 +21,19 @@ use crate::js_math::{js_max, js_min};
 use crate::manifest::manifest::{SharedDictionaryRef, TombstoneEntry};
 use crate::manifest::segment_entry::{get_row_group_record, SegmentEntry};
 use crate::metrics::read_context::{run_with_read_stats, ReadStats};
+use crate::query::chunks::{list_page_chunks, plan_chunks, ChunkPage, HitChunks, PageHit};
 use crate::query::collapse::{collapse, list_collapse_keys};
 use crate::query::exact::{list_exact_matches, ExactCandidate};
 use crate::query::exact_value::list_exact_value_holders;
 use crate::query::facets::{count_facets, FacetCounts};
 use crate::query::field_match::list_field_match_bonuses;
 use crate::query::highlight::{list_highlights, Highlight};
+use crate::query::highlight_words::{build_highlight_words, plan_highlight_words, FieldWords, HighlightWords};
 use crate::query::idf::get_idf;
 use crate::query::keyword_match::{list_keyword_clauses, KeywordClause};
 use crate::query::lexical::{get_score_ceiling, plan_terms, plan_typed_terms, LexicalScore, PlannedTerm};
-use crate::query::match_details::{measure_page, plan_match_details, HitMatchDetails, MatchPlan, MatchSummary, MeasuredHit};
+use crate::query::match_details::{measure_page, plan_match_details, HitMatchDetails, HitMeasures, MatchPlan, MatchSummary, MeasuredHit};
 use crate::query::maxscore::{retrieve_lexical, LexicalContext, EVERY_MATCH};
-use crate::query::passages::{list_passages, plan_passages, read_passages, HitPassages, PassageInput};
 use crate::query::phrase::{join_synonym_tokens, list_phrase_bonuses, list_phrase_pairs, list_phrase_tokens, PhraseCandidate};
 use crate::query::request::{
    to_exact_request, to_word_list_request, AppliesTo, BelowFloor, Claim, Filter, MatchMode, NormalizedRequest, PhraseOptions, QueryVector,
@@ -43,9 +44,9 @@ use crate::query::segment_reader::{load_tombstones, CachedObject, SegmentReader,
 use crate::query::segment_state::SegmentState;
 use crate::query::shared_dictionary::SharedDictionary;
 use crate::query::sort::{compare_sort_values, list_sort_values, SortScalar};
-use crate::query::vector::{search_segment_vectors, Breadth, VectorScore};
+use crate::query::vector::{get_floored, search_segment_vectors, Breadth, VectorScore};
 use crate::query::word_rules::{apply_word_rules, list_documents_holding_all, list_word_forms};
-use crate::schema::index_schema::{FieldDefinition, FusionMethod, IndexSchema, SortOrder};
+use crate::schema::index_schema::{FieldDefinition, FusionMethod, IndexSchema, SortOrder, Unit};
 use crate::synonyms::expand::{SynonymIndex, SynonymTerm};
 use crate::synonyms::synonym_set::{get_synonym_set_key, parse_synonym_set};
 
@@ -94,9 +95,14 @@ pub struct SearchHit {
    #[serde(skip_serializing_if = "Option::is_none")]
    pub word_lists: Option<Vec<Option<RankedScore>>>,
 
-   /// The best child's document store reference, `{ key, anchor? }`, as stored.
+   /// The similarity above its floor of each document-unit vector of the request whose list
+   /// found the hit, by field, when the request asks for chunks.
    #[serde(skip_serializing_if = "Option::is_none")]
-   pub best_child: Option<serde_json::Value>,
+   pub meaning: Option<IndexMap<String, f64>>,
+
+   /// The hit's chunk counts and top chunks, when the request asks for chunks.
+   #[serde(flatten)]
+   pub chunks: Option<HitChunks>,
    pub stored: StoredFields,
 
    /// The hit's sort values then its ID, when the request sorts by fields: the
@@ -111,10 +117,6 @@ pub struct SearchHit {
    /// How the hit's fields match the query's words, when the request asks for details.
    #[serde(skip_serializing_if = "Option::is_none")]
    pub match_details: Option<HitMatchDetails>,
-
-   /// The hit's best children, when the request asks for passages.
-   #[serde(skip_serializing_if = "Option::is_none")]
-   pub passages: Option<HitPassages>,
 
    /// How many other candidates share the hit's collapse value, when the request
    /// collapses.
@@ -193,6 +195,11 @@ pub struct SearchResponse {
    /// The words, weights, and settings every hit's match details used.
    #[serde(rename = "matchDetails", skip_serializing_if = "Option::is_none")]
    pub match_details: Option<MatchSummary>,
+
+   /// The IDF of each query word in each highlighted field variant, and whether the word
+   /// is common there, when the request sends `highlight.commonShare`.
+   #[serde(rename = "highlightWords", skip_serializing_if = "Option::is_none")]
+   pub highlight_words: Option<HighlightWords>,
    pub reads: ReadCounts,
 }
 
@@ -203,6 +210,7 @@ struct ScopeResult {
    below_floor: bool,
    facets: Vec<FacetCounts>,
    match_summary: Option<MatchSummary>,
+   highlight_words: Vec<FieldWords>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -233,10 +241,10 @@ struct Candidate {
    /// The tier the final order sorts by before score; lower tiers come first.
    tier: u32,
 
-   /// The document's best rank so far in a list that gives it a child, which decides its
-   /// best child.
+   /// The document's best rank so far in a list that gives it a chunk, which decides its
+   /// best chunk.
    best_rank: Option<usize>,
-   best_child_index: Option<u32>,
+   best_chunk_index: Option<u32>,
    tie_values: Vec<Option<f64>>,
 
    /// The request's sort values, when it sorts by fields.
@@ -260,7 +268,7 @@ impl Candidate {
          word_lists: Vec::new(),
          tier: 0,
          best_rank: None,
-         best_child_index: None,
+         best_chunk_index: None,
          tie_values: Vec::new(),
          sort_values: Vec::new(),
          collapsed: None,
@@ -268,17 +276,17 @@ impl Candidate {
       }
    }
 
-   /// Take the child of the list that ranks this document best among the lists that give
-   /// it a child, the earlier list on equal ranks. A list with no child for the document,
-   /// as a document-unit field has none, never replaces a child.
-   fn offer_best_child(&mut self, rank: usize, best_child_index: Option<u32>) {
-      let Some(child) = best_child_index else {
+   /// Take the chunk of the list that ranks this document best among the lists that give
+   /// it a chunk, the earlier list on equal ranks. A list with no chunk for the document,
+   /// as a document-unit field has none, never replaces a chunk.
+   fn offer_best_chunk(&mut self, rank: usize, best_chunk_index: Option<u32>) {
+      let Some(chunk) = best_chunk_index else {
          return;
       };
 
       if self.best_rank.is_none_or(|best| rank < best) {
          self.best_rank = Some(rank);
-         self.best_child_index = Some(child);
+         self.best_chunk_index = Some(chunk);
       }
    }
 
@@ -551,7 +559,7 @@ struct FusedItem {
    segment_index: usize,
    ordinal: u32,
    score: f64,
-   best_child_index: Option<u32>,
+   best_chunk_index: Option<u32>,
 }
 
 struct FusedList {
@@ -593,7 +601,7 @@ fn find_or_add_candidate<'a>(
 }
 
 /// Fuse ranked lists, each document gaining its weighted credit from every list that holds
-/// it (docs/ranking.md#fusion). A document's best child comes from the best-ranked list
+/// it (docs/ranking.md#fusion). A document's best chunk comes from the best-ranked list
 /// that gives it one, the earlier list on equal ranks.
 fn fuse(lists: &[FusedList], view: &EpochView, rule: FusionRule) -> Vec<Candidate> {
    let mut candidates: Vec<Candidate> = Vec::new();
@@ -616,7 +624,7 @@ fn fuse_into(candidates: &mut Vec<Candidate>, by_key: &mut HashMap<u64, usize>, 
 
          candidate.set_list(list.name, ListRank { rank, score: item.score });
          candidate.score += scale.credit(list.weight, rank, item.score, list.rrf_k);
-         candidate.offer_best_child(rank, item.best_child_index);
+         candidate.offer_best_chunk(rank, item.best_chunk_index);
       }
    }
 }
@@ -924,7 +932,7 @@ async fn apply_phrase(
 
    let phrase_candidates: Vec<PhraseCandidate> = ordered[..window]
       .iter()
-      .map(|hit| PhraseCandidate { segment: segments[hit.segment_index].clone(), ordinal: hit.ordinal, child_index: hit.best_child_index })
+      .map(|hit| PhraseCandidate { segment: segments[hit.segment_index].clone(), ordinal: hit.ordinal, chunk_index: hit.best_chunk_index })
       .collect();
 
    let bonuses = list_phrase_bonuses(&phrase_candidates, &pairs, &view.schema, request).await?;
@@ -1128,10 +1136,6 @@ async fn build_hits(
 
       let stored = view.schema.stored.iter().filter_map(|name| row.get(name).map(|value| (name.clone(), value.clone()))).collect();
 
-      let best_child = candidate.best_child_index.and_then(|child| {
-         row.get("children").and_then(|children| children.as_array()).and_then(|children| children.get(child as usize)).cloned()
-      });
-
       let id = get_row_id(&row)?;
       let sort = (!request.sort.is_empty()).then(|| get_hit_sort(candidate, &id));
 
@@ -1146,12 +1150,12 @@ async fn build_hits(
 
             (0..request.word_lists.len()).map(|index| get(index).map(RankedScore::from)).collect()
          }),
-         best_child,
+         meaning: None,
+         chunks: None,
          stored: StoredFields(stored),
          sort,
          highlights: None,
          match_details: None,
-         passages: None,
          collapsed: candidate.collapsed,
          matched_entries: segments[candidate.segment_index].list_matched_entries(candidate.ordinal),
       })
@@ -1303,7 +1307,7 @@ fn add_similarity(
          let candidate = find_or_add_candidate(candidates, by_key, key, score.segment_index, score.ordinal);
          let rank = index + 1;
 
-         candidate.offer_best_child(rank, score.best_child_index);
+         candidate.offer_best_chunk(rank, score.best_chunk_index);
 
          if candidate.vector.is_none_or(|vector| score.score > vector.score) {
             candidate.vector = Some(ListRank { rank, score: score.score });
@@ -1396,7 +1400,7 @@ fn add_fallback_scores(lists: Vec<SimilarityList>, view: &EpochView, request: &N
 }
 
 fn from_lexical(score: &LexicalScore) -> FusedItem {
-   FusedItem { segment_index: score.segment_index, ordinal: score.ordinal, score: score.score, best_child_index: score.best_child_index }
+   FusedItem { segment_index: score.segment_index, ordinal: score.ordinal, score: score.score, best_chunk_index: score.best_chunk_index }
 }
 
 async fn search_in_scope(
@@ -1449,7 +1453,7 @@ async fn search_in_scope(
       false => Cow::Borrowed(request),
    };
 
-   let (lexical, exact, vector, similarity, unknown_word, keyword_hits, word_lists, match_plan) = futures::try_join!(
+   let (lexical, exact, vector, similarity, unknown_word, keyword_hits, word_lists, match_plan, highlight_words) = futures::try_join!(
       get_lexical_list(&segments, view, request, &synonym_terms),
       async {
          // In exact mode the main list already searches only exact tokens.
@@ -1476,6 +1480,12 @@ async fn search_in_scope(
          match &request.match_details {
             Some(details) => plan_match_details(&segments, &view.schema, request, details, &held_tokens).await.map(Some),
             None => Ok(None),
+         }
+      },
+      async {
+         match (&request.highlight, request.common_share) {
+            (Some(fields), Some(_)) => plan_highlight_words(&segments, &view.schema, request, fields).await,
+            _ => Ok(Vec::new()),
          }
       },
    )?;
@@ -1515,7 +1525,7 @@ async fn search_in_scope(
                segment_index: score.segment_index,
                ordinal: score.ordinal,
                score: score.score,
-               best_child_index: score.best_child_index,
+               best_chunk_index: score.best_chunk_index,
             }),
          },
       ];
@@ -1579,61 +1589,80 @@ async fn search_in_scope(
          Some(fields) => try_join_all(page.iter().map(|candidate| {
             let segment = &segments[candidate.segment_index];
 
-            list_highlights(segment, candidate.ordinal, candidate.best_child_index, fields, &held_tokens, &view.schema)
+            list_highlights(segment, candidate.ordinal, fields, &held_tokens, &view.schema)
          }))
          .await
          .map(Some),
          None => Ok(None),
       }
    };
-   let details = async {
-      match &match_plan {
-         Some(plan) => list_match_details(plan, page, &segments, request, &similarity).await.map(Some),
-         None => Ok(None),
-      }
-   };
-   let passages = async {
-      match &request.passages {
+   let chunks = async {
+      match &request.chunks {
          Some(options) => {
-            let plan = plan_passages(&view.schema, request, &held_tokens);
-            let inputs: Vec<PassageInput<'_>> = page
+            let plan = plan_chunks(&view.schema, request, &held_tokens);
+            let chunk_page = ChunkPage {
+               segments: &segments,
+               terms: &lexical.terms,
+               options,
+               plan: &plan,
+               highlight: request.highlight.as_deref(),
+               held_tokens: &held_tokens,
+               schema: &view.schema,
+            };
+            let hits: Vec<PageHit> = page
                .iter()
-               .map(|candidate| PassageInput {
-                  segments: &segments,
+               .map(|candidate| PageHit {
                   segment_index: candidate.segment_index,
                   ordinal: candidate.ordinal,
-                  terms: &lexical.terms,
-                  options,
-                  plan: &plan,
-                  highlight: request.highlight.as_deref(),
-                  held_tokens: &held_tokens,
-                  schema: &view.schema,
+                  best_chunk: candidate.best_chunk_index,
                })
                .collect();
 
-            list_page_passages(&inputs).await.map(Some)
+            list_page_chunks(&chunk_page, &hits).await.map(Some)
          }
          None => Ok(None),
       }
    };
-   let (mut hits, highlights, details, passages) =
-      futures::try_join!(build_hits(page, &segments, view, request), highlights, details, passages)?;
+   let found = match match_plan.is_some() || request.chunks.is_some() {
+      true => map_similarity(&similarity, page),
+      false => Vec::new(),
+   };
+   // Match info measures the returned chunks, so only it waits for them.
+   let is_after_chunks = request.chunks.as_ref().is_some_and(|options| options.match_info);
+   let details = async {
+      match (&match_plan, is_after_chunks) {
+         (Some(plan), false) => list_match_details(plan, page, &segments, request, &found, None).await,
+         _ => Ok(Vec::new()),
+      }
+   };
+   let (mut hits, highlights, chunks, details) =
+      futures::try_join!(build_hits(page, &segments, view, request), highlights, chunks, details)?;
+   let measures = match (&match_plan, is_after_chunks) {
+      (Some(plan), true) => list_match_details(plan, page, &segments, request, &found, chunks.as_deref()).await?,
+      _ => details,
+   };
+   let is_on_hits = request.match_details.as_ref().is_some_and(|details| details.is_on_hits);
 
    for (hit, highlights) in hits.iter_mut().zip(highlights.into_iter().flatten()) {
       hit.highlights = Some(highlights);
    }
 
-   for (hit, details) in hits.iter_mut().zip(details.into_iter().flatten()) {
-      hit.match_details = Some(details);
+   for ((hit, candidate), chunks) in hits.iter_mut().zip(page).zip(chunks.into_iter().flatten()) {
+      hit.meaning = Some(get_document_meaning(candidate, request, &found, &view.schema));
+      hit.chunks = Some(chunks);
    }
 
-   for (hit, passages) in hits.iter_mut().zip(passages.into_iter().flatten()) {
-      hit.passages = Some(passages);
+   for (hit, measures) in hits.iter_mut().zip(measures) {
+      for (chunk, info) in hit.chunks.iter_mut().flat_map(|chunks| chunks.chunks.iter_mut()).zip(measures.chunks) {
+         chunk.match_info = Some(info);
+      }
+
+      hit.match_details = is_on_hits.then_some(measures.details);
    }
 
    let match_summary = match_plan.map(|plan| plan.summary);
 
-   Ok(ScopeResult { hits, candidates: candidate_count, below_floor: is_below_floor, facets, match_summary })
+   Ok(ScopeResult { hits, candidates: candidate_count, below_floor: is_below_floor, facets, match_summary, highlight_words })
 }
 
 /// Load the candidates' sort values, and count them and their facets, so the counts
@@ -1845,65 +1874,75 @@ async fn browse(segments: &[Arc<SegmentState>], view: &EpochView, request: &Norm
    let page = &sorted[request.from.min(sorted.len())..page_end.min(sorted.len())];
    let hits = build_hits(page, segments, view, request).await?;
 
-   Ok(ScopeResult { hits, candidates: documents.len(), below_floor: false, facets, match_summary: None })
+   Ok(ScopeResult { hits, candidates: documents.len(), below_floor: false, facets, match_summary: None, highlight_words: Vec::new() })
 }
 
-/// List the passages of a page's hits: every hit's reads in one round, beside the rows
-/// that give each child's document store reference, then each hit's scores, one hit at a
-/// time, yielding between hits so that a long page is not one long poll.
-async fn list_page_passages(inputs: &[PassageInput<'_>]) -> Result<Vec<HitPassages>> {
-   let reads =
-      try_join_all(inputs.iter().map(|input| try_join(read_passages(input), read_row(input.segments, input.segment_index, input.ordinal))))
-         .await?;
-   let mut listed = Vec::with_capacity(inputs.len());
+/// Each similarity vector's list as a map from each document of the page to its
+/// similarity.
+fn map_similarity(similarity: &[Vec<VectorScore>], page: &[Candidate]) -> Vec<HashMap<(usize, u32), f64>> {
+   let keys: HashSet<(usize, u32)> = page.iter().map(|candidate| (candidate.segment_index, candidate.ordinal)).collect();
+   let on_page = |score: &&VectorScore| keys.contains(&(score.segment_index, score.ordinal));
 
-   for (input, (read, row)) in inputs.iter().zip(&reads) {
-      let mut passages = list_passages(input, read).await?;
-      let children = row.get("children").and_then(|children| children.as_array());
-
-      for passage in &mut passages.best {
-         passage.child = children.and_then(|children| children.get(passage.index as usize)).cloned();
-      }
-
-      listed.push(passages);
-      tokio::task::yield_now().await;
-   }
-
-   Ok(listed)
+   similarity
+      .iter()
+      .map(|scores| scores.iter().filter(on_page).map(|score| ((score.segment_index, score.ordinal), score.score)).collect())
+      .collect()
 }
 
-/// Measure each returned hit's match (docs/query.md#match-details). A similarity vector
-/// measures a hit that its list found.
+/// The similarity above its floor of each vector of the request whose list found the
+/// hit, by field: the measure that match details give.
+fn list_vector_measures<'a>(
+   candidate: &Candidate,
+   request: &'a NormalizedRequest,
+   found: &'a [HashMap<(usize, u32), f64>],
+) -> impl Iterator<Item = (&'a SimilarityVector, f64)> + 'a {
+   let key = (candidate.segment_index, candidate.ordinal);
+
+   request.vectors.iter().zip(found).filter_map(move |(vector, scores)| {
+      let score = scores.get(&key)?;
+
+      Some((vector, get_floored(*score, vector.floor)))
+   })
+}
+
+/// The measure of each document-unit vector of the request whose list found the hit, by
+/// field.
+fn get_document_meaning(
+   candidate: &Candidate,
+   request: &NormalizedRequest,
+   found: &[HashMap<(usize, u32), f64>],
+   schema: &IndexSchema,
+) -> IndexMap<String, f64> {
+   list_vector_measures(candidate, request, found)
+      .filter(|(vector, _)| schema.get_unit(&vector.query.field) == Some(Unit::Document))
+      .map(|(vector, measure)| (vector.query.field.clone(), measure))
+      .collect()
+}
+
+/// Measure each returned hit's match (docs/query.md#match-details), and each of its
+/// returned chunks. A similarity vector measures a hit that its list found.
 async fn list_match_details(
    plan: &MatchPlan,
    page: &[Candidate],
    segments: &[Arc<SegmentState>],
    request: &NormalizedRequest,
-   similarity: &[Vec<VectorScore>],
-) -> Result<Vec<HitMatchDetails>> {
-   let found: Vec<HashMap<(usize, u32), f64>> =
-      similarity.iter().map(|scores| scores.iter().map(|score| ((score.segment_index, score.ordinal), score.score)).collect()).collect();
-
+   found: &[HashMap<(usize, u32), f64>],
+   chunks: Option<&[HitChunks]>,
+) -> Result<Vec<HitMeasures>> {
    let hits = page
       .iter()
-      .map(|candidate| {
-         let key = (candidate.segment_index, candidate.ordinal);
-         let vectors = request
-            .vectors
-            .iter()
-            .zip(&found)
-            .filter_map(|(vector, scores)| {
-               let score = scores.get(&key)?;
-
-               Some((vector.query.field.clone(), ((score - vector.floor) / (1.0 - vector.floor)).max(0.0)))
-            })
-            .collect();
+      .enumerate()
+      .map(|(position, candidate)| {
+         let vectors =
+            list_vector_measures(candidate, request, found).map(|(vector, measure)| (vector.query.field.clone(), measure)).collect();
+         let returned =
+            chunks.and_then(|chunks| chunks.get(position)).map(|chunks| chunks.chunks.iter().map(|chunk| chunk.index).collect());
 
          MeasuredHit {
             segment: &segments[candidate.segment_index],
             segment_index: candidate.segment_index,
             ordinal: candidate.ordinal,
-            best_child: candidate.best_child_index,
+            chunks: returned.unwrap_or_default(),
             vectors,
          }
       })
@@ -1912,11 +1951,11 @@ async fn list_match_details(
    measure_page(plan, hits).await
 }
 
-/// Every highlight of a hit: its own, then those of its passages.
+/// Every highlight of a hit: its own, then those of its chunks.
 fn list_highlights_mut(hit: &mut SearchHit) -> impl Iterator<Item = &mut Highlight> {
-   let passages = hit.passages.iter_mut().flat_map(|passages| passages.best.iter_mut());
+   let chunks = hit.chunks.iter_mut().flat_map(|chunks| chunks.chunks.iter_mut());
 
-   hit.highlights.iter_mut().flatten().chain(passages.flat_map(|passage| passage.highlights.iter_mut().flatten()))
+   hit.highlights.iter_mut().flatten().chain(chunks.flat_map(|chunk| chunk.highlights.iter_mut().flatten()))
 }
 
 /// Run one query against one epoch (docs/query.md and docs/ranking.md).
@@ -1945,6 +1984,10 @@ pub async fn search_epoch(context: &SearchContext, view: &EpochView, request: No
       }
    }
 
+   let highlight_words = request.common_share.map(|share| {
+      build_highlight_words(found.highlight_words, share, |variant, index| get_typed_index(&rewritten.rewrites, variant, index))
+   });
+
    Ok(SearchResponse {
       index: view.index.clone(),
       epoch: view.epoch,
@@ -1956,6 +1999,7 @@ pub async fn search_epoch(context: &SearchContext, view: &EpochView, request: No
       facets: found.facets,
       rewrites: rewritten.rewrites,
       match_details: match_summary,
+      highlight_words,
       reads: ReadCounts::from_stats(&stats),
    })
 }
@@ -1963,6 +2007,21 @@ pub async fn search_epoch(context: &SearchContext, view: &EpochView, request: No
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn a_list_with_no_chunk_does_not_erase_the_best_chunk() {
+      let mut candidate = Candidate::new(0, 0, 0);
+
+      // The word list ranks the document third and names its second chunk; the vector list
+      // ranks it first and names none.
+      candidate.offer_best_chunk(3, Some(1));
+      candidate.offer_best_chunk(1, None);
+      assert_eq!((candidate.best_rank, candidate.best_chunk_index), (Some(3), Some(1)));
+
+      candidate.offer_best_chunk(2, Some(0));
+      candidate.offer_best_chunk(2, Some(4));
+      assert_eq!((candidate.best_rank, candidate.best_chunk_index), (Some(2), Some(0)));
+   }
 
    #[test]
    fn hits_serialize_as_the_ts_json() {
@@ -1973,26 +2032,26 @@ mod tests {
          lexical: Some(RankedScore { rank: 2, score: 1.25 }),
          vector: None,
          word_lists: None,
-         best_child: Some(serde_json::json!({ "key": "c1" })),
+         meaning: None,
+         chunks: None,
          stored: StoredFields(vec![("title".to_string(), serde_json::json!("T")), ("a".to_string(), serde_json::json!(1))]),
          sort: None,
          highlights: None,
          match_details: None,
-         passages: None,
          collapsed: None,
          matched_entries: None,
       };
 
       assert_eq!(
          serde_json::to_string(&hit).unwrap(),
-         r#"{"rank":1,"id":"d1","score":0.5,"lexical":{"rank":2,"score":1.25},"bestChild":{"key":"c1"},"stored":{"title":"T","a":1}}"#
+         r#"{"rank":1,"id":"d1","score":0.5,"lexical":{"rank":2,"score":1.25},"stored":{"title":"T","a":1}}"#
       );
    }
 
    #[test]
    fn scales_a_list_by_rank_range_or_spread() {
       let scale = |scores: &[f64], method: FusionMethod| {
-         let items = scores.iter().map(|&score| FusedItem { segment_index: 0, ordinal: 0, score, best_child_index: None }).collect();
+         let items = scores.iter().map(|&score| FusedItem { segment_index: 0, ordinal: 0, score, best_chunk_index: None }).collect();
          let list = FusedList { name: FusedListName::Lexical, weight: 1.0, rrf_k: 60.0, ceiling: 12.0, items };
 
          ListScale::new(&list, FusionRule { method, share_exponent: 2.0 })

@@ -9,7 +9,7 @@ epoch one time per epoch.
 
 ## Counting
 
-   * A word counts a document one time when the document, or any of its children, holds
+   * A word counts a document one time when the document, or any of its chunks, holds
      the word in any text field that has the variant.
    * With the [scope](../schema.md#word-lists) `claims`, a document counts only when the
      claims in `wordList.claims` can see it, under the same rules that a query uses

@@ -156,21 +156,44 @@ are not set.
 | `matches_the_golden_results_on_a_real_index` (ignored) | `query/vector.rs` | `QUARRY_VECTOR_GOLDEN`, `QUARRY_VECTOR_SEGMENTS` | Per-segment vector search results |
 | `gets_what_searches_return` (ignored) | `query/get.rs` | `QUARRY_GOLDEN_DATA`, `QUARRY_GOLDEN_REQUESTS` | Every hit that a search returns comes back from a get, in order, with the same stored fields |
 | `matches_the_golden_reads_on_a_real_index` | `query/segment_reader.rs` | `QUARRY_READER_GOLDEN`, `QUARRY_GOLDEN_DATA` | Every value and request count of the recorded reads |
-| `matches_the_golden_state_on_a_real_index` | `query/segment_state.rs` | `QUARRY_STATE_GOLDEN`, `QUARRY_GOLDEN_DATA` | Eligibility verdicts and child lookups |
+| `matches_the_golden_state_on_a_real_index` | `query/segment_state.rs` | `QUARRY_STATE_GOLDEN`, `QUARRY_GOLDEN_DATA` | Eligibility verdicts and chunk lookups |
 | `matches_the_golden_validation` | `producer/format.rs` | `QUARRY_PRODUCER_GOLDEN` | Every case of a validation dump |
 | `matches_the_golden_compiler` | `synonyms/compile.rs` | `QUARRY_SYNONYM_GOLDEN` | Parsing, compiling, and linting synonym rules |
 
 The `quarry-bench` crate does the same for whole queries. It runs the requests in golden
 files over a local index. It checks that each request returns exactly the golden hits, IDs
 and scores in order. It compares wall time and processor time with the times that the
-golden run recorded.
+golden run recorded. With `--chunks <json>`, it also runs each request with that JSON as
+its [`chunks`](query.md#chunks) option, checks that the chunks change no hit, and reports
+the time that they add. Its `cold` mode drops the files of the index from the page cache
+before each request. It fails when the drop fails, and warns when part of the index stays
+in the page cache.
+
+## The 0.8 index fixture
+
+`crates/quarry/tests/fixtures/index-0.8` is a small index that the builder and producer of
+version 0.8 wrote, before "chunk" replaced "child". It also holds a committed transaction
+that no build applied. `tests/old_chunk_words.rs` copies the index into memory stores, and
+checks that this version searches the index, builds on it, and keeps its schema hash
+([names before "chunk"](formats/README.md#names-before-chunk)).
+
+To make the fixture again, copy `crates/quarry/tests/fixtures/make_index_0_8.rs` into
+`crates/quarry/tests/` of a checkout of `v0.8.0`, and run it there:
+
+```bash
+FIXTURE_OUT=/tmp/index-0.8 cargo test -p silvermine-quarry --test make_index_0_8
+```
+
+Then put the `durable` and `serving` folders that the run writes in place of those of the
+fixture. The new fixture has other KSUIDs, so the tests read no fixed key.
 
 ## Planned tests
 
 **Planned, not built:** the tests in this section, besides the
 [read-budget tests](#read-budget-tests) above and the
 [brute-force reference](ranking.md#how-to-test-it) for exactness. The suite has no
-property-testing dependency and no fixtures directory, and no test stops a builder partway
+property-testing dependency and no fixtures of the binary formats (only
+[the 0.8 index fixture](#the-08-index-fixture)), and no test stops a builder partway
 through a commit. The design:
 
    * **Permission predicate properties.** Property-based tests generate random document

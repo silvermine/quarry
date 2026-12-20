@@ -88,9 +88,9 @@ pub fn is_delete(op: &ParsedOperation) -> bool {
 }
 
 /// Get a document's units, the measure `maxSegmentUnits` bounds: the document plus its
-/// children.
+/// chunks.
 pub fn get_units(document: &SegmentDocument) -> usize {
-   1 + document.children.len()
+   1 + document.chunks.len()
 }
 
 /// Whether a document's fast keyword values for a field include a value: the test a
@@ -365,8 +365,8 @@ impl CorpusStatistics for ParentStatistics<'_> {
       self.parent.manifest.stats.doc_count as u64
    }
 
-   fn child_count(&self) -> u64 {
-      self.parent.manifest.stats.child_count as u64
+   fn chunk_count(&self) -> u64 {
+      self.parent.manifest.stats.chunk_count as u64
    }
 
    fn get_average_length(&self, field_variant: &str) -> Option<f64> {
@@ -900,21 +900,21 @@ pub async fn write_tombstones(
 
    for (&segment_index, ordinals) in additions {
       let segment = &parent.manifest.segments[segment_index];
-      let child_map = parent.readers[segment_index].get_child_map().await?;
+      let chunk_map = parent.readers[segment_index].get_chunk_map().await?;
       let key = format!("{folder}{}.roar", segment.id);
       let mut union: Vec<u32> = parent.tombstones[segment_index].iter().copied().chain(ordinals.iter().copied()).collect();
 
       union.sort_unstable();
       union.dedup();
 
-      let child_count: u64 = union
+      let chunk_count: u64 = union
          .iter()
-         .map(|&ordinal| child_map.as_ref().map_or(0, |map| u64::from(map[ordinal as usize + 1] - map[ordinal as usize])))
+         .map(|&ordinal| chunk_map.as_ref().map_or(0, |map| u64::from(map[ordinal as usize + 1] - map[ordinal as usize])))
          .sum();
 
       content.files.insert(key.clone(), Bytes::from(encode_roaring(union.iter().copied())));
       content.mirror.push(key.clone());
-      content.tombstones.insert(segment.id.clone(), TombstoneEntry { key, count: union.len() as u64, child_count });
+      content.tombstones.insert(segment.id.clone(), TombstoneEntry { key, count: union.len() as u64, chunk_count });
    }
 
    Ok(())

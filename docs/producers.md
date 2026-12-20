@@ -305,7 +305,7 @@ refuses an operation that violates the [encoding table](#value-encoding) or the 
    * a token array of the wrong shape;
    * a vector of the wrong length or with a non-finite component;
    * tokens for a [pair variant](ranking.md#pair-terms);
-   * a duplicate child key;
+   * a duplicate chunk key;
    * [spans](#spans) that do not match their tokens;
    * an undeclared audience attribute;
    * more than 65,535 audiences;
@@ -682,7 +682,7 @@ document. There are no partial updates.
       "contentType": [ "news" ],
       "site": [ "web", "app" ]
    },
-   "children": [
+   "chunks": [
       {
          "key": "p12",
          "anchor": "#p12",
@@ -710,20 +710,20 @@ The parts of an upsert:
 
    * **`fields`** holds the document-unit fields (`unit: "document"` in the schema): text
      fields as token streams per variant, and `keyword`, `date`, and `number` values.
-   * **`children`** holds the child entries, such as passages, for child-unit fields
-     (`unit: "child"`). Each child has a `key`, an optional `anchor` that the document
+   * **`chunks`** holds the chunk entries, such as passages, for chunk-unit fields
+     (`unit: "chunk"`). Each chunk has a `key`, an optional `anchor` that the document
      store returns with hits (for example, a fragment to link to), its own `fields` for
-     child-unit text fields, and its own `vectors` for child-unit vector fields.
-     Child-unit fields appear only in children. Document-unit fields appear only in
+     chunk-unit text fields, and its own `vectors` for chunk-unit vector fields.
+     Chunk-unit fields appear only in chunks. Document-unit fields appear only in
      `fields`.
-   * **`vectors`** (in a child, or at the top level for a document-unit vector field) maps
+   * **`vectors`** (in a chunk, or at the top level for a document-unit vector field) maps
      each vector field to its embedding.
    * **`stored`** holds the values returned with each hit, for the fields that the
      schema's `stored` list names (see [document store](formats/document-store.md)).
    * **`audiences`** lists the audience records that can see the document (see
      [permissions](formats/permissions.md)). When the list is omitted or empty, the
      schema's `defaultVisibility` applies.
-   * **`spans`** (in a child, or at the top level for document-unit fields) holds the
+   * **`spans`** (in a chunk, or at the top level for document-unit fields) holds the
      character [spans](#spans) of text variants that keep spans.
    * **`entries`** lists the document's
      [access entries](formats/permissions.md#access-entries), when the schema declares
@@ -761,7 +761,7 @@ A **delete** names the document and a version:
 | `keyword` fields | Always an array of strings, even for one value |
 | `date` fields | An ISO 8601 date (`YYYY-MM-DD`, meaning midnight UTC) or a date-time with an offset; stored as milliseconds since the Unix epoch, UTC |
 | `number` fields | A JSON number |
-| `children` | An array. Each child's `key` is unique within its document, and the child's position in the array becomes its index within the document |
+| `chunks` | An array. Each chunk's `key` is unique within its document, and the chunk's position in the array becomes its index within the document |
 | Vectors | Base64 of exactly the schema's dimension count (`dims`) of little-endian float32 values, every one finite (no NaN or infinity) |
 | `stored` | An object of JSON values, one per stored field |
 | Audiences | An array of at most 65,535 records. Each record has a `type` string, an optional `value` string (a record without one matches claims of its type with any value; see [permissions](formats/permissions.md)), and optional `attributes`. `attributes` maps each attribute name declared in the schema to a string (an `exact` attribute) or a non-empty array of at most 65,535 strings (an `anyOf` attribute). Duplicate `anyOf` values are removed |
@@ -853,7 +853,7 @@ They count characters of the text that the producer analyzed, in a unit that the
 chooses.
 
 `spans` is keyed by field, then by variant, as the text fields are. It is at the top level
-for document-unit fields, and in each child for child-unit fields. Each value is an array
+for document-unit fields, and in each chunk for chunk-unit fields. Each value is an array
 parallel to the variant's token array: a `[start, end]` pair for a position that holds a
 token, and `null` for an empty position.
 
@@ -865,7 +865,7 @@ token, and `null` for an empty position.
 The rules are:
 
    * The variant must keep spans, and the field must be in the same place (top level or
-     child) as its tokens.
+     chunk) as its tokens.
    * The array has one entry for each entry of the token array.
    * An entry is `null` exactly where the position is empty.
    * `start` and `end` are integers from 0 to 2,147,483,647, and `start` ≤ `end`.

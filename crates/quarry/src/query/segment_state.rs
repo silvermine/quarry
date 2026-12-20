@@ -168,16 +168,16 @@ async fn load_visibility(
    Ok(visibility)
 }
 
-/// Bracket the document that owns a child at or after a starting document, in doubling
-/// steps, so a child just past the start takes a step or two. Returns the lowest and
-/// highest documents that can own the child.
-fn gallop(first_child: &[u32], start: usize, child_ordinal: u32) -> (usize, usize) {
-   let last_document = first_child.len().saturating_sub(2);
+/// Bracket the document that owns a chunk at or after a starting document, in doubling
+/// steps, so a chunk just past the start takes a step or two. Returns the lowest and
+/// highest documents that can own the chunk.
+fn gallop(first_chunk: &[u32], start: usize, chunk_ordinal: u32) -> (usize, usize) {
+   let last_document = first_chunk.len().saturating_sub(2);
    let mut low = start;
    let mut step = 1;
 
    while start + step <= last_document {
-      if first_child[start + step] > child_ordinal {
+      if first_chunk[start + step] > chunk_ordinal {
          return (low, start + step - 1);
       }
 
@@ -216,7 +216,7 @@ pub struct SegmentState {
    /// claims.
    entry_filters: Vec<Arc<FilterCheck>>,
 
-   child_map: Option<Arc<Vec<u32>>>,
+   chunk_map: Option<Arc<Vec<u32>>>,
    entry_map: Option<Arc<Vec<u32>>>,
 
    // 0 = not yet decided, 1 = eligible, 2 = not eligible. Atomics only so the state can
@@ -229,20 +229,20 @@ pub struct SegmentState {
    /// The documents a word list may hold, when the request's minimum limits them.
    word_matches: OnceLock<HashSet<u32>>,
 
-   /// The document the last child lookup found.
+   /// The document the last chunk lookup found.
    document_hint: AtomicU32,
 }
 
-/// A document's child ordinal range, for `get_child_range`.
+/// A document's chunk ordinal range, for `get_chunk_range`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChildRange {
+pub struct ChunkRange {
    pub start: u32,
    pub end: u32,
 }
 
 impl SegmentState {
    /// Load a segment's visibility data for a request's filters and claims: filter
-   /// columns, the permission payload and string table, and the child map. Callers run
+   /// columns, the permission payload and string table, and the chunk map. Callers run
    /// this in round 1.
    pub async fn load(
       reader: Arc<SegmentReader>,
@@ -256,7 +256,7 @@ impl SegmentState {
 
       let (entry_filters, filters): (Vec<&Filter>, Vec<&Filter>) = filters.iter().partition(|filter| schema.is_entry_field(filter.field()));
 
-      let (filters, entry_filters, index, strings, child_map, entry_map) = futures::try_join!(
+      let (filters, entry_filters, index, strings, chunk_map, entry_map) = futures::try_join!(
          try_join_all(filters.iter().map(|filter| SegmentState::load_filter(&reader, filter, schema))),
          try_join_all(entry_filters.iter().map(|filter| SegmentState::load_filter(&reader, filter, schema))),
          async {
@@ -271,7 +271,7 @@ impl SegmentState {
                None => Ok(Arc::new(Vec::new())),
             }
          },
-         reader.get_child_map(),
+         reader.get_chunk_map(),
          reader.get_entry_map(),
       )?;
 
@@ -299,7 +299,7 @@ impl SegmentState {
          tombstones,
          filters: filters.into_iter().map(Arc::new).collect(),
          entry_filters: entry_filters.into_iter().map(Arc::new).collect(),
-         child_map,
+         chunk_map,
          entry_map,
          verdicts,
          visibility,
@@ -324,7 +324,7 @@ impl SegmentState {
          tombstones: self.tombstones.clone(),
          filters: with(&self.filters, document_filters),
          entry_filters: with(&self.entry_filters, entry_filters),
-         child_map: self.child_map.clone(),
+         chunk_map: self.chunk_map.clone(),
          entry_map: self.entry_map.clone(),
          verdicts: self.verdicts.iter().map(carry).collect(),
          visibility: self.visibility.clone(),
@@ -424,32 +424,32 @@ impl SegmentState {
       self.verdicts[ordinal as usize].load(Ordering::Relaxed) == 2 || !self.is_visible(ordinal) || self.tombstones.has(ordinal)
    }
 
-   /// Find a child's document by binary search of the child map.
-   pub fn get_document_of_child(&self, child_ordinal: u32) -> u32 {
-      let Some(first_child) = self.child_map.as_deref() else {
-         return child_ordinal;
+   /// Find a chunk's document by binary search of the chunk map.
+   pub fn get_document_of_chunk(&self, chunk_ordinal: u32) -> u32 {
+      let Some(first_chunk) = self.chunk_map.as_deref() else {
+         return chunk_ordinal;
       };
 
       // Postings arrive in ordinal order, so the last document found usually owns the
-      // next child too, and a miss is usually just past it: search forward from there
-      // in doubling steps, and from the start only when the child is before it.
+      // next chunk too, and a miss is usually just past it: search forward from there
+      // in doubling steps, and from the start only when the chunk is before it.
       let hint = self.document_hint.load(Ordering::Relaxed) as usize;
-      let last_document = first_child.len().saturating_sub(2);
+      let last_document = first_chunk.len().saturating_sub(2);
 
-      if first_child[hint] <= child_ordinal && child_ordinal < first_child[hint + 1] {
+      if first_chunk[hint] <= chunk_ordinal && chunk_ordinal < first_chunk[hint + 1] {
          return hint as u32;
       }
 
       let (mut low, mut high) =
-         if first_child[hint] <= child_ordinal { gallop(first_child, hint, child_ordinal) } else { (0, last_document) };
+         if first_chunk[hint] <= chunk_ordinal { gallop(first_chunk, hint, chunk_ordinal) } else { (0, last_document) };
 
-      // The last document whose first child is at or before the child owns it;
-      // documents without children share their successor's first child and sort
+      // The last document whose first chunk is at or before the chunk owns it;
+      // documents without chunks share their successor's first chunk and sort
       // before it.
       while low < high {
          let middle = (low + high + 1) >> 1;
 
-         if first_child[middle] <= child_ordinal {
+         if first_chunk[middle] <= chunk_ordinal {
             low = middle;
          } else {
             high = middle - 1;
@@ -460,12 +460,12 @@ impl SegmentState {
       low as u32
    }
 
-   /// Get a document's child ordinal range: the first child ordinal and one past the
+   /// Get a document's chunk ordinal range: the first chunk ordinal and one past the
    /// last.
-   pub fn get_child_range(&self, ordinal: u32) -> ChildRange {
-      match self.child_map.as_deref() {
-         Some(first_child) => ChildRange { start: first_child[ordinal as usize], end: first_child[ordinal as usize + 1] },
-         None => ChildRange { start: 0, end: 0 },
+   pub fn get_chunk_range(&self, ordinal: u32) -> ChunkRange {
+      match self.chunk_map.as_deref() {
+         Some(first_chunk) => ChunkRange { start: first_chunk[ordinal as usize], end: first_chunk[ordinal as usize + 1] },
+         None => ChunkRange { start: 0, end: 0 },
       }
    }
 
@@ -565,15 +565,15 @@ mod tests {
 
    #[test]
    fn gallop_brackets_the_owning_document() {
-      // Documents 0..5 own children [0,2), [2,2), [2,5), [5,6), [6,9).
-      let first_child = [0, 2, 2, 5, 6, 9];
+      // Documents 0..5 own chunks [0,2), [2,2), [2,5), [5,6), [6,9).
+      let first_chunk = [0, 2, 2, 5, 6, 9];
 
-      assert_eq!(gallop(&first_child, 0, 5), (2, 3));
-      assert_eq!(gallop(&first_child, 0, 8), (4, 4));
-      assert_eq!(gallop(&first_child, 3, 5), (3, 3));
+      assert_eq!(gallop(&first_chunk, 0, 5), (2, 3));
+      assert_eq!(gallop(&first_chunk, 0, 8), (4, 4));
+      assert_eq!(gallop(&first_chunk, 3, 5), (3, 3));
    }
 
-   /// Compares verdicts and child lookups with a golden dump of the same requests over a
+   /// Compares verdicts and chunk lookups with a golden dump of the same requests over a
    /// real index. Set `QUARRY_STATE_GOLDEN` to the dumped JSON and
    /// `QUARRY_GOLDEN_DATA` to the index's data folder to run it.
    #[tokio::test]
@@ -610,20 +610,20 @@ mod tests {
          let state = SegmentState::load(reader, tombstones, &schema, &request.filters, &request.claims).await.unwrap();
          let eligible: Vec<u32> = (0..entry.doc_count).filter(|&ordinal| state.is_eligible(ordinal)).collect();
          let known = (0..entry.doc_count).filter(|&ordinal| state.is_known_ineligible(ordinal)).count();
-         let total = entry.child_count as i64;
+         let total = entry.chunk_count as i64;
          let step = (total / 997).max(1) as usize;
-         let mut children: Vec<u32> = (0..total).step_by(step).map(|child| state.get_document_of_child(child as u32)).collect();
+         let mut chunks: Vec<u32> = (0..total).step_by(step).map(|chunk| state.get_document_of_chunk(chunk as u32)).collect();
 
-         for child in [total - 1, 0, 5, total / 3, (total / 3) + 1, 2, total - 2] {
-            if child >= 0 && child < total {
-               children.push(state.get_document_of_child(child as u32));
+         for chunk in [total - 1, 0, 5, total / 3, (total / 3) + 1, 2, total - 2] {
+            if chunk >= 0 && chunk < total {
+               chunks.push(state.get_document_of_chunk(chunk as u32));
             }
          }
 
          let ranges: Vec<[u32; 2]> = [0, 1, 7, entry.doc_count - 1]
             .iter()
             .map(|&ordinal| {
-               let range = state.get_child_range(ordinal);
+               let range = state.get_chunk_range(ordinal);
 
                [range.start, range.end]
             })
@@ -635,7 +635,10 @@ mod tests {
          assert_eq!(eligible.len() as u64, case["eligible"].as_u64().unwrap(), "eligible {}", label);
          assert_eq!(sum, case["sum"].as_u64().unwrap(), "sum {}", label);
          assert_eq!(known as u64, case["known"].as_u64().unwrap(), "known {}", label);
-         assert_eq!(serde_json::to_value(&children).unwrap(), case["children"], "children {}", label);
+         // Golden files written before the rename to "chunk" name the list `children`.
+         let expected = case.get("chunks").unwrap_or(&case["children"]);
+
+         assert_eq!(&serde_json::to_value(&chunks).unwrap(), expected, "chunks {}", label);
          assert_eq!(serde_json::to_value(&ranges).unwrap(), case["ranges"], "ranges {}", label);
       }
    }

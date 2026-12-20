@@ -73,7 +73,7 @@ pub struct EngineOptions {
    /// What the host running a build can do (docs/builder.md#the-builder-loop).
    pub host: Option<Arc<dyn BuilderHost>>,
 
-   /// The most units (documents plus children) one segment a build writes holds, which
+   /// The most units (documents plus chunks) one segment a build writes holds, which
    /// bounds the builder's memory.
    pub max_segment_units: Option<u64>,
 
@@ -886,7 +886,7 @@ mod tests {
               "kind": if segment.kind == crate::manifest::segment_entry::SegmentKind::Base { "base" } else { "delta" },
               "ordBase": segment.ord_base,
               "docCount": segment.doc_count,
-              "childCount": segment.child_count,
+              "chunkCount": segment.chunk_count,
               "impactScale": segment.impact_scale,
               "objects": segment.objects.len(),
               "postings": segment.postings.len(),

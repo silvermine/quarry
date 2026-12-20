@@ -6,7 +6,7 @@ the ordinals of the results back into data that a person can see:
    * The identifier of the document.
    * Its stored fields, such as a title, a URL, a content type, and an excerpt for the
      result snippet.
-   * The keys and anchors of its children, for deep linking.
+   * The keys and anchors of its chunks, for deep linking.
 
 A query reads the document store only for the page of results that it returns, typically
 about ten documents. Thus the size of the document store never affects the hot path.
@@ -63,7 +63,7 @@ order, one per document. A row holds:
 | `ord` | The segment-local ordinal |
 | `id` | The document identifier |
 | Each `stored` field | The value from the upsert's `stored` object, omitted when the document had none |
-| `children` | An array of `{ "key", "anchor" }` for the document's children, in child-index order; a child's index in this array is its child ordinal minus the document's first child ordinal ([child ordinals](README.md#ordinals)), and the [vector row map](vectors.md#row-map-bsvm) refers to children by that index |
+| `chunks` | An array of `{ "key", "anchor" }` for the document's chunks, in chunk-index order; a chunk's index in this array is its chunk ordinal minus the document's first chunk ordinal ([chunk ordinals](README.md#ordinals)), and the [vector row map](vectors.md#row-map-bsvm) refers to chunks by that index |
 
 ```json
 [
@@ -74,7 +74,7 @@ order, one per document. A row holds:
       "url": "https://example.org/doc-48112",
       "contentType": "article",
       "snippet": "Solar panel efficiency has climbed steadily…",
-      "children": [ { "key": "p1", "anchor": "#p1" }, { "key": "p12", "anchor": "#p12" } ]
+      "chunks": [ { "key": "p1", "anchor": "#p1" }, { "key": "p12", "anchor": "#p12" } ]
    }
 ]
 ```
@@ -126,10 +126,10 @@ holds:
 | `text` | Document-unit text fields: field, then variant, then the token array |
 | `keywords` | Keyword field values: field, then the array of values |
 | `values` | `date` and `number` field values; dates in milliseconds since the Unix epoch |
-| `children` | Each child's `key`, optional `anchor`, and `text` (child-unit text fields), in child-index order |
+| `chunks` | Each chunk's `key`, optional `anchor`, and `text` (chunk-unit text fields), in chunk-index order |
 | `stored` | The operation's `stored` object |
 | `audiences` | The operation's audiences, with `anyOf` values deduplicated |
-| `spans` | The document's [spans](#spans-bssn) as the producer sent them: field, then variant, then the array; omitted when it has none. Each child also has its own `spans` |
+| `spans` | The document's [spans](#spans-bssn) as the producer sent them: field, then variant, then the array; omitted when it has none. Each chunk also has its own `spans` |
 
 Source rows do not hold vectors, by design. A merge copies the sign signature and the int8
 rescore components of each vector row from the old segment, through its
@@ -143,25 +143,25 @@ times the size of the rows that the index uses.
 A text variant with `spans` keeps the character span of each token position that the
 producer sent ([spans](../producers.md#spans)). Only [highlights](../query.md#highlights)
 read them, for the returned page. Spans are not in the display rows, because the spans of
-a document with many children are many times the size of its row, and every query reads
+a document with many chunks are many times the size of its row, and every query reads
 rows.
 
-A segment has one span store for document-unit fields and one for child-unit fields, each
-when the schema keeps spans for any field of that unit. The `spans` and `childSpans` keys
+A segment has one span store for document-unit fields and one for chunk-unit fields, each
+when the schema keeps spans for any field of that unit. The `spans` and `chunkSpans` keys
 of the segment entry name them ([manifest](manifest.md#segment-entries)):
 
 | Store | Units, in order | Data | Offsets |
 | --- | --- | --- | --- |
 | Document-unit fields | Documents, by ordinal | `doc/spans.bin` | `doc/span-offsets.bin` |
-| Child-unit fields | Children, by [child ordinal](README.md#ordinals) | `doc/child-spans.bin` | `doc/child-span-offsets.bin` |
+| Chunk-unit fields | Chunks, by [chunk ordinal](README.md#ordinals) | `doc/chunk-spans.bin` | `doc/chunk-span-offsets.bin` |
 
 Units are packed into groups of `unitsPerGroup` (128). Every group of a store is in its
 data object, one after the other. The offsets object has the layout of the
 [row group offsets](#row-group-offsets-bsro), and it is bundled into the
 [segment metadata](README.md#segment-metadata). Group *i* holds units *i* ×
-`unitsPerGroup` up to the next group. Thus a highlight reads one group for its document,
-or one for its best child, and never more than one group, however many children the
-document has.
+`unitsPerGroup` up to the next group. Thus a highlight of a document reads one group,
+however many chunks the document has. The [chunks](../query.md#chunks) of a hit read every
+group of its chunk range, in one ranged read.
 
 Each group is a `BSSN` file: the [file header](README.md#file-header), format version 1
 (record count = units in the group), then each unit in order. A unit holds one list for
@@ -176,6 +176,15 @@ each entry of the store's `fields`, in that order. A list is:
 A zigzag varint holds the signed delta *d* as the unsigned varint
 (*d* << 1) ^ (*d* >> 63). Spans can overlap or go back, so a delta can be negative. A
 reader rejects a span outside 0 to 2,147,483,647.
+
+A group has no index of its units, so a reader finds the list of a unit only by reading
+every list before it. A chunk-unit group can hold tens of thousands of spans, and a page
+reads several units of each group. Thus a query reader reads a group one time when the
+reader loads the group, and keeps the offset of each list with the group in the memory
+cache. The reader then decodes only the lists that a highlight needs. The reader checks
+the spans of a list when it decodes the list. A group with more units than
+`unitsPerGroup`, with more lists than its bytes can hold (each list takes at least one
+byte), or with bytes after its last list, is corrupt data.
 
 ## Document ID map (BSIM)
 

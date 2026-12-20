@@ -435,7 +435,7 @@ async fn a_vector_list_keeps_only_its_own_depth() {
 }
 
 fn get_chunk_schema() -> Value {
-   json!({ "fields": { "chunkVector": { "kind": "vector", "unit": "child", "dims": DIMS } } })
+   json!({ "fields": { "chunkVector": { "kind": "vector", "unit": "chunk", "dims": DIMS } } })
 }
 
 fn make_chunk(key: &str, axes: &[usize]) -> Value {
@@ -445,8 +445,8 @@ fn make_chunk(key: &str, axes: &[usize]) -> Value {
 #[tokio::test]
 async fn one_document_cannot_fill_the_vector_oversample() {
    let documents = [
-      json!({ "id": "many", "children": [ make_chunk("p0", &[0]), make_chunk("p1", &[0]), make_chunk("p2", &[0]) ] }),
-      json!({ "id": "one", "children": [ make_chunk("p0", &[0, 1]) ] }),
+      json!({ "id": "many", "chunks": [ make_chunk("p0", &[0]), make_chunk("p1", &[0]), make_chunk("p2", &[0]) ] }),
+      json!({ "id": "one", "chunks": [ make_chunk("p0", &[0, 1]) ] }),
    ];
    let engine = build_engine_with(get_chunk_schema(), &documents).await;
    let search = |rows_per_document: usize| {
@@ -466,8 +466,8 @@ async fn one_document_cannot_fill_the_vector_oversample() {
 #[tokio::test]
 async fn a_breadth_decay_lets_many_close_chunks_outrank_one_closer_chunk() {
    let documents = [
-      json!({ "id": "one", "children": [ make_chunk("p0", &[0]) ] }),
-      json!({ "id": "many", "children": [ make_chunk("p0", &[0, 1]), make_chunk("p1", &[0, 2]), make_chunk("p2", &[0, 3]) ] }),
+      json!({ "id": "one", "chunks": [ make_chunk("p0", &[0]) ] }),
+      json!({ "id": "many", "chunks": [ make_chunk("p0", &[0, 1]), make_chunk("p1", &[0, 2]), make_chunk("p2", &[0, 3]) ] }),
    ];
    let engine = build_engine_with(get_chunk_schema(), &documents).await;
    let search = |decay: f64| {
@@ -485,8 +485,8 @@ async fn a_breadth_decay_lets_many_close_chunks_outrank_one_closer_chunk() {
 #[tokio::test]
 async fn a_breadth_decay_adds_each_close_chunk_above_the_floor_in_similarity_scoring() {
    let documents = [
-      json!({ "id": "one", "children": [ make_chunk("p0", &[0]) ] }),
-      json!({ "id": "many", "children": [ make_chunk("p0", &[0, 1]), make_chunk("p1", &[0, 2]), make_chunk("p2", &[0, 3]) ] }),
+      json!({ "id": "one", "chunks": [ make_chunk("p0", &[0]) ] }),
+      json!({ "id": "many", "chunks": [ make_chunk("p0", &[0, 1]), make_chunk("p1", &[0, 2]), make_chunk("p2", &[0, 3]) ] }),
    ];
    let engine = build_engine_with(get_chunk_schema(), &documents).await;
    let search =
@@ -1105,31 +1105,36 @@ async fn a_browse_breaks_ties_by_the_schema_tie_breaks() {
 }
 
 #[tokio::test]
-async fn highlights_read_a_child_field_in_the_best_child_only() {
+async fn highlights_read_a_chunk_field_in_the_returned_chunks_only() {
    let schema = json!({
       "fields": {
          "title": { "kind": "text", "variants": { "exact": { "weight": 1.0, "positions": true } } },
-         "body": { "kind": "text", "unit": "child", "variants": { "exact": { "weight": 1.0, "positions": true } } },
+         "body": { "kind": "text", "unit": "chunk", "variants": { "exact": { "weight": 1.0, "positions": true } } },
       },
    });
    let documents = [json!({
       "id": "a",
       "fields": { "title": { "exact": [ "quiet", "harbor" ] } },
-      "children": [
+      "chunks": [
          { "key": "p0", "fields": { "body": { "exact": [ "harbor", "lights" ] } } },
          { "key": "p1", "fields": { "body": { "exact": [ "the", "storm", "over", "the", "storm", "harbor" ] } } },
       ],
    })];
    let engine = build_engine_with(schema, &documents).await;
-   let request = json!({ "index": "test", "tokens": { "exact": [ "storm", "harbor" ] }, "highlight": { "fields": [ "body", "title" ] } });
+   let request = json!({
+      "index": "test",
+      "tokens": { "exact": [ "storm", "harbor" ] },
+      "highlight": { "fields": [ "body", "title" ] },
+      "chunks": { "return": 1 },
+   });
    let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
+   let hit = serde_json::to_value(&response.hits[0]).unwrap();
 
+   assert_eq!(hit["highlights"], json!([ { "field": "title", "variant": "exact", "positions": [1], "words": [1] } ]));
+   assert_eq!(hit["chunks"][0]["key"], json!("p1"));
    assert_eq!(
-      serde_json::to_value(&response.hits[0].highlights).unwrap(),
-      json!([
-         { "field": "body", "variant": "exact", "child": 1, "positions": [1, 4, 5], "words": [0, 0, 1] },
-         { "field": "title", "variant": "exact", "positions": [1], "words": [1] },
-      ])
+      hit["chunks"][0]["highlights"],
+      json!([ { "field": "body", "variant": "exact", "positions": [1, 4, 5], "words": [0, 0, 1], "forms": [ "storm", "storm", "harbor" ] } ])
    );
 
    let bad = json!({ "index": "test", "tokens": { "exact": [ "storm" ] }, "highlight": { "fields": [ "nope" ] } });
@@ -1183,40 +1188,6 @@ async fn collapse_keeps_one_result_per_value_and_counts_the_rest() {
 
       assert!(engine.search(serde_json::from_value(request.clone()).unwrap()).await.is_err(), "{request}");
    }
-}
-
-#[tokio::test]
-async fn a_list_with_no_child_does_not_erase_the_best_child() {
-   let schema = json!({
-      "fields": {
-         "body": { "kind": "text", "unit": "child", "variants": { "exact": { "weight": 1.0 } } },
-         "documentVector": { "kind": "vector", "unit": "document", "dims": DIMS },
-      },
-   });
-   let make = |id: &str, bodies: &[&[&str]], axes: &[usize]| {
-      let children: Vec<Value> = bodies
-         .iter()
-         .enumerate()
-         .map(|(index, body)| json!({ "key": format!("p{index}"), "fields": { "body": { "exact": body } } }))
-         .collect();
-
-      json!({ "id": id, "children": children, "vectors": { "documentVector": encode(&get_axis_vector(axes)) } })
-   };
-   let documents = [
-      make("first", &[&["storm", "storm"]], &[5]),
-      make("second", &[&["storm"]], &[6]),
-      make("third", &[&["calm"], &["storm", "over", "the", "quiet", "harbor", "tonight"]], &[0]),
-   ];
-   let engine = build_engine_with(schema, &documents).await;
-   let vector = json!({ "field": "documentVector", "f32": encode(&get_axis_vector(&[0])) });
-   let request = json!({ "index": "test", "tokens": { "exact": [ "storm" ] }, "vector": vector });
-   let response = engine.search(serde_json::from_value(request).unwrap()).await.unwrap();
-   let third = response.hits.iter().find(|hit| hit.id == "third").unwrap();
-
-   // The vector list ranks the document first but names no child; the word list ranks it
-   // third and found its second child.
-   assert_eq!((third.vector.unwrap().rank, third.lexical.unwrap().rank), (1, 3));
-   assert_eq!(third.best_child.as_ref().map(|child| child["key"].clone()), Some(json!("p1")));
 }
 
 fn get_two_field_schema() -> Value {
@@ -1852,16 +1823,16 @@ fn get_fallback_schema(row_counts: bool) -> Value {
    json!({
       "fields": {
          "titleVector": { "kind": "vector", "unit": "document", "dims": DIMS },
-         "chunkVector": { "kind": "vector", "unit": "child", "dims": DIMS, "rowCounts": row_counts },
+         "chunkVector": { "kind": "vector", "unit": "chunk", "dims": DIMS, "rowCounts": row_counts },
       },
    })
 }
 
 fn get_fallback_documents() -> Vec<Value> {
    vec![
-      json!({ "id": "bodied", "vectors": { "titleVector": encode(&get_axis_vector(&[1])) }, "children": [ make_chunk("p0", &[0, 1]) ] }),
+      json!({ "id": "bodied", "vectors": { "titleVector": encode(&get_axis_vector(&[1])) }, "chunks": [ make_chunk("p0", &[0, 1]) ] }),
       json!({ "id": "title-only", "vectors": { "titleVector": encode(&get_axis_vector(&[0])) } }),
-      json!({ "id": "far-body", "vectors": { "titleVector": encode(&get_axis_vector(&[0])) }, "children": [ make_chunk("p0", &[5]) ] }),
+      json!({ "id": "far-body", "vectors": { "titleVector": encode(&get_axis_vector(&[0])) }, "chunks": [ make_chunk("p0", &[5]) ] }),
    ]
 }
 

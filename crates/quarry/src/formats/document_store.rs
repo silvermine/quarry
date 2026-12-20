@@ -1,5 +1,5 @@
 //! The document store (docs/formats/document-store.md): row groups and source rows as
-//! gzip-compressed JSON, their offsets, the child map, the document ID map, and the
+//! gzip-compressed JSON, their offsets, the chunk map, the document ID map, and the
 //! delete-versions file with its filter deletes. Row JSON is written exactly as
 //! `JSON.stringify` writes it, so the decompressed bytes match every other builder's.
 
@@ -34,8 +34,8 @@ const ID_MAP_ENTRY_SIZE: usize = 24;
 const DELETE_ENTRY_SIZE: usize = 32;
 const SOURCE_ROWS_PER_GROUP: usize = MAX_ROWS_PER_GROUP;
 
-/// A child count of this or more is stored as this byte followed by a `u32` count.
-const CHILD_COUNT_ESCAPE: u32 = 255;
+/// A chunk count of this or more is stored as this byte followed by a `u32` count.
+const CHUNK_COUNT_ESCAPE: u32 = 255;
 
 /// Header flag bit 0 of a delete-versions file: a filter-delete region follows the
 /// string region.
@@ -51,7 +51,7 @@ pub fn get_id_hash(document_id: &str) -> u64 {
    u64::from_be_bytes(first)
 }
 
-/// One document's display row in the document store: `ord`, `id`, `children`, and the
+/// One document's display row in the document store: `ord`, `id`, `chunks`, and the
 /// stored fields, as the JSON object the builder wrote.
 pub type DocumentRow = serde_json::Map<String, serde_json::Value>;
 
@@ -99,6 +99,12 @@ impl RawRowGroup {
 
       serde_json::from_str(row.get()).map_err(|err| QuarryError::CorruptData(format!("a row is not a JSON object: {err}")))
    }
+}
+
+/// The keys and anchors of a row's chunks, in chunk-index order. A row written before
+/// the rename to "chunk" lists them as `children`.
+pub fn get_row_chunks(row: &DocumentRow) -> Option<&Vec<serde_json::Value>> {
+   row.get("chunks").or_else(|| row.get("children")).and_then(serde_json::Value::as_array)
 }
 
 /// Decompress a row group, and split it into the JSON text of its rows.
@@ -211,21 +217,21 @@ pub fn encode_row_group<T: JsJson>(rows: &[T]) -> Result<Vec<u8>> {
    gzip(rows.to_js_json().as_bytes(), Compression::best())
 }
 
-/// A child's key and anchor, as its document's display row lists it.
+/// A chunk's key and anchor, as its document's display row lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChildReference<'a> {
+pub struct ChunkReference<'a> {
    pub key: &'a str,
    pub anchor: Option<&'a str>,
 }
 
 /// Build a document's display row: `ord`, `id`, each stored field the document has, in
-/// the schema's order, then `children`.
+/// the schema's order, then `chunks`.
 pub fn build_document_row<'a>(
    ord: u32,
    id: &str,
    stored_names: &[String],
    stored: &Map<String, Value>,
-   children: impl IntoIterator<Item = ChildReference<'a>>,
+   chunks: impl IntoIterator<Item = ChunkReference<'a>>,
 ) -> DocumentRow {
    let mut row = DocumentRow::new();
 
@@ -238,14 +244,14 @@ pub fn build_document_row<'a>(
       }
    }
 
-   let children = children
+   let chunks = chunks
       .into_iter()
-      .map(|child| {
+      .map(|chunk| {
          let mut reference = Map::new();
 
-         reference.insert("key".to_string(), Value::from(child.key));
+         reference.insert("key".to_string(), Value::from(chunk.key));
 
-         if let Some(anchor) = child.anchor {
+         if let Some(anchor) = chunk.anchor {
             reference.insert("anchor".to_string(), Value::from(anchor));
          }
 
@@ -253,7 +259,7 @@ pub fn build_document_row<'a>(
       })
       .collect();
 
-   row.insert("children".to_string(), Value::Array(children));
+   row.insert("chunks".to_string(), Value::Array(chunks));
    row
 }
 
@@ -299,47 +305,47 @@ pub fn decode_group_offsets(bytes: &[u8]) -> Result<Vec<u32>> {
    (0..(header.record_count as usize + 1)).map(|_| reader.read_u32()).collect()
 }
 
-/// Decode a child map, or an object of the same format, into running totals: each
-/// document's first child, then the total count.
-pub fn decode_child_map(bytes: &[u8]) -> Result<Vec<u32>> {
-   let header = read_header(bytes, Magic::ChildMap)?;
+/// Decode a chunk map, or an object of the same format, into running totals: each
+/// document's first chunk, then the total count.
+pub fn decode_chunk_map(bytes: &[u8]) -> Result<Vec<u32>> {
+   let header = read_header(bytes, Magic::ChunkMap)?;
    let count = header.record_count as usize;
    let mut reader = ByteReader::at(bytes, HEADER_SIZE);
 
    // Each document takes at least one byte, so a count the bytes cannot hold is corrupt.
    if count > reader.remaining() {
-      return Err(QuarryError::CorruptData("a child map is shorter than its document count".to_string()));
+      return Err(QuarryError::CorruptData("a chunk map is shorter than its document count".to_string()));
    }
 
-   let mut first_child = vec![0u32; count + 1];
+   let mut first_chunk = vec![0u32; count + 1];
 
    // Counts are one byte each, except 255, which introduces a u32 count.
    for document in 0..count {
       let byte = reader.read_u8()?;
-      let children = if byte == 255 { reader.read_u32()? } else { byte as u32 };
+      let chunks = if byte == 255 { reader.read_u32()? } else { byte as u32 };
 
-      first_child[document + 1] = first_child[document].wrapping_add(children);
+      first_chunk[document + 1] = first_chunk[document].wrapping_add(chunks);
    }
 
-   Ok(first_child)
+   Ok(first_chunk)
 }
 
-/// Encode the child map from each document's first child ordinal (`child_base`, with the
-/// total child count last) as each document's child count: one byte for the usual count
+/// Encode the chunk map from each document's first chunk ordinal (`chunk_base`, with the
+/// total chunk count last) as each document's chunk count: one byte for the usual count
 /// and five for a large one.
-pub fn encode_child_map(child_base: &[u32]) -> Vec<u8> {
-   let documents = child_base.len().saturating_sub(1);
-   let mut writer = ByteWriter::with_capacity(HEADER_SIZE + child_base.len());
+pub fn encode_chunk_map(chunk_base: &[u32]) -> Vec<u8> {
+   let documents = chunk_base.len().saturating_sub(1);
+   let mut writer = ByteWriter::with_capacity(HEADER_SIZE + chunk_base.len());
 
-   write_header(&mut writer, Magic::ChildMap, documents as u32, 0);
+   write_header(&mut writer, Magic::ChunkMap, documents as u32, 0);
 
-   for pair in child_base.windows(2) {
+   for pair in chunk_base.windows(2) {
       let count = pair[1] - pair[0];
 
-      if count < CHILD_COUNT_ESCAPE {
+      if count < CHUNK_COUNT_ESCAPE {
          writer.write_u8(count as u8);
       } else {
-         writer.write_u8(CHILD_COUNT_ESCAPE as u8);
+         writer.write_u8(CHUNK_COUNT_ESCAPE as u8);
          writer.write_u32(count);
       }
    }
@@ -351,13 +357,13 @@ pub fn encode_child_map(child_base: &[u32]) -> Vec<u8> {
 pub type Tokens = IndexMap<String, TokenList>;
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-pub struct SourceChild {
+pub struct SourceChunk {
    pub key: String,
    #[serde(default)]
    pub anchor: Option<String>,
    pub text: IndexMap<String, Tokens>,
 
-   /// The child's character spans; a child with none leaves the key out.
+   /// The chunk's character spans; a chunk with none leaves the key out.
    #[serde(default)]
    pub spans: FieldSpans,
 }
@@ -372,7 +378,8 @@ pub struct SourceRow {
    pub text: IndexMap<String, Tokens>,
    pub keywords: IndexMap<String, Vec<String>>,
    pub values: IndexMap<String, f64>,
-   pub children: Vec<SourceChild>,
+   #[serde(alias = "children")]
+   pub chunks: Vec<SourceChunk>,
    pub stored: Map<String, Value>,
    pub audiences: Vec<Audience>,
 
@@ -399,7 +406,7 @@ pub fn write_js_spans(spans: &FieldSpans, out: &mut String) {
    }
 }
 
-impl JsJson for SourceChild {
+impl JsJson for SourceChunk {
    fn write_js_json(&self, out: &mut String) {
       out.push('{');
       write_js_key("key", true, out);
@@ -430,8 +437,8 @@ impl JsJson for SourceRow {
       self.keywords.write_js_json(out);
       write_js_key("values", false, out);
       self.values.write_js_json(out);
-      write_js_key("children", false, out);
-      self.children.write_js_json(out);
+      write_js_key("chunks", false, out);
+      self.chunks.write_js_json(out);
       write_js_key("stored", false, out);
       self.stored.write_js_json(out);
       write_js_key("audiences", false, out);
@@ -728,14 +735,14 @@ mod tests {
    }
 
    #[test]
-   fn child_maps_round_trip_and_refuse_a_count_the_bytes_cannot_hold() {
-      let first_child = vec![0, 2, 2, 302, 303];
-      let mut bytes = encode_child_map(&first_child);
+   fn chunk_maps_round_trip_and_refuse_a_count_the_bytes_cannot_hold() {
+      let first_chunk = vec![0, 2, 2, 302, 303];
+      let mut bytes = encode_chunk_map(&first_chunk);
 
-      assert_eq!(decode_child_map(&bytes).unwrap(), first_child);
+      assert_eq!(decode_chunk_map(&bytes).unwrap(), first_chunk);
 
       bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-      assert!(decode_child_map(&bytes).is_err());
+      assert!(decode_chunk_map(&bytes).is_err());
    }
    use std::io::Write;
 
@@ -749,7 +756,7 @@ mod tests {
    fn decodes_row_groups() {
       let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
 
-      encoder.write_all(br#"[{"ord":0,"id":"a","children":[],"title":"T"}]"#).unwrap();
+      encoder.write_all(br#"[{"ord":0,"id":"a","chunks":[],"title":"T"}]"#).unwrap();
 
       let rows = decode_row_group(&encoder.finish().unwrap()).unwrap();
 
@@ -787,13 +794,13 @@ mod tests {
    fn builds_and_encodes_display_rows() {
       let stored: Map<String, Value> = serde_json::from_str(r#"{"url":"u","title":"T","extra":1}"#).unwrap();
       let names = ["title".to_string(), "url".to_string(), "missing".to_string()];
-      let children = [ChildReference { key: "c0", anchor: None }, ChildReference { key: "c1", anchor: Some("#c1") }];
+      let chunks = [ChunkReference { key: "c0", anchor: None }, ChunkReference { key: "c1", anchor: Some("#c1") }];
       let rows: Vec<DocumentRow> =
-         (0..130).map(|ord| build_document_row(ord, &format!("d{}", ord), &names, &stored, children.iter().cloned())).collect();
+         (0..130).map(|ord| build_document_row(ord, &format!("d{}", ord), &names, &stored, chunks.iter().cloned())).collect();
 
       assert_eq!(
          rows[0].to_js_json(),
-         r##"{"ord":0,"id":"d0","title":"T","url":"u","children":[{"key":"c0"},{"key":"c1","anchor":"#c1"}]}"##
+         r##"{"ord":0,"id":"d0","title":"T","url":"u","chunks":[{"key":"c0"},{"key":"c1","anchor":"#c1"}]}"##
       );
 
       let encoded = encode_row_groups(&rows).unwrap();
@@ -813,7 +820,7 @@ mod tests {
    fn round_trips_source_rows() {
       let text = concat!(
          r##"{"id":"a","version":"18446744073709551615","text":{"title":{"exact":[""##,
-         r##"x","y"]}},"keywords":{"k":["v"]},"values":{"n":1.5,"1":2},"children":[{"key":"c0"##,
+         r##"x","y"]}},"keywords":{"k":["v"]},"values":{"n":1.5,"1":2},"chunks":[{"key":"c0"##,
          r##"","text":{}},{"key":"c1","anchor":"#c1","text":{"body":{"loose":["z"]}}}],"stored":{"title"##,
          r##"":"T"},"audiences":[{"type":"t","attributes":{}},{"type":"t","value":"v","attributes":{"ge"##,
          r##"o":["a","b"],"site":"s"}}]}"##,
@@ -835,10 +842,10 @@ mod tests {
    }
 
    #[test]
-   fn encodes_child_maps_with_escaped_counts() {
-      let bytes = encode_child_map(&[0, 2, 2, 302]);
+   fn encodes_chunk_maps_with_escaped_counts() {
+      let bytes = encode_chunk_map(&[0, 2, 2, 302]);
 
-      assert_eq!(read_header(&bytes, Magic::ChildMap).unwrap().record_count, 3);
+      assert_eq!(read_header(&bytes, Magic::ChunkMap).unwrap().record_count, 3);
       assert_eq!(&bytes[HEADER_SIZE..], &[2, 0, 255, 44, 1, 0, 0]);
    }
 

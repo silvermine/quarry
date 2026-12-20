@@ -108,7 +108,7 @@ bitmaps of the audience groups and the unlabeled bitmap then mark entry numbers,
 document ordinals. Three more things are stored:
 
    * `aud/entries.bin` holds the number of entries of each document, in the format of the
-     [child map](README.md#the-child-map-bscm). It is bundled into the
+     [chunk map](README.md#the-chunk-map-bscm). It is bundled into the
      [segment metadata](README.md#segment-metadata), and the manifest names it as
      `audiences.entries`.
    * Each entry field has a [keyword column](fast-values.md) with one record for each

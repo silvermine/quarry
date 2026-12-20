@@ -16,7 +16,7 @@ pub enum Magic {
    DictionaryIndex,
    Postings,
    Positions,
-   ChildMap,
+   ChunkMap,
    DocumentIDMap,
    DeleteVersions,
    FastValues,
@@ -31,6 +31,7 @@ pub enum Magic {
    SharedDictionary,
    WordList,
    Spans,
+   ChunkRows,
 }
 
 impl Magic {
@@ -40,7 +41,7 @@ impl Magic {
          Magic::DictionaryIndex => "BSDX",
          Magic::Postings => "BSPO",
          Magic::Positions => "BSPS",
-         Magic::ChildMap => "BSCM",
+         Magic::ChunkMap => "BSCM",
          Magic::DocumentIDMap => "BSIM",
          Magic::DeleteVersions => "BSDV",
          Magic::FastValues => "BSFV",
@@ -55,6 +56,7 @@ impl Magic {
          Magic::SharedDictionary => "BSSD",
          Magic::WordList => "BSWL",
          Magic::Spans => "BSSN",
+         Magic::ChunkRows => "BSCR",
       }
    }
 }

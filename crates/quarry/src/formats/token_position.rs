@@ -26,7 +26,7 @@ pub enum TokenPosition {
    Empty,
 }
 
-/// A value's or child's tokens for one variant, in text order.
+/// A value's or chunk's tokens for one variant, in text order.
 pub type TokenList = Vec<TokenPosition>;
 
 impl TokenPosition {

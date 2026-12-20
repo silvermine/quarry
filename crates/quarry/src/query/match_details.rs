@@ -34,8 +34,6 @@ use crate::schema::index_schema::{IndexSchema, Unit, Variant};
 pub struct FieldDetails {
    pub field: String,
    pub variant: String,
-   #[serde(skip_serializing_if = "Option::is_none")]
-   pub child: Option<u32>,
    pub coverage: f64,
    #[serde(skip_serializing_if = "Option::is_none")]
    pub strength: Option<f64>,
@@ -106,8 +104,8 @@ pub struct MatchSummary {
 
 /// A token's dictionary entry in each segment, by segment index, and its document frequency
 /// summed over them, as stored.
-struct TermEntries {
-   frequency: f64,
+pub(crate) struct TermEntries {
+   pub(crate) frequency: f64,
    entries: Vec<Option<DictionaryEntry>>,
 }
 
@@ -375,7 +373,7 @@ fn limit_words(
 }
 
 /// Look up, in every segment, each token that can hold a word of each field variant.
-async fn list_term_entries(
+pub(crate) async fn list_term_entries(
    segments: &[Arc<SegmentState>],
    field_variants: impl Iterator<Item = (String, &String)>,
    held_tokens: &Tokens,
@@ -521,26 +519,29 @@ fn get_field_similarity(
    Ok(best)
 }
 
-/// The unit a hit is measured in for a field: the document, or its best child; `None` for
-/// a child-unit field when the hit has no best child.
-fn get_measured_unit(hit: &MeasuredHit<'_>, measured: &MeasuredField) -> Option<u32> {
-   let is_child = measured.unit == Unit::Child;
+/// The units a hit is measured in for a field: its document for a document-unit field,
+/// and each of its listed chunks for a chunk-unit field.
+fn list_measured_units(hit: &MeasuredHit<'_>, measured: &MeasuredField) -> Vec<u32> {
+   let candidate = |chunk_index| PhraseCandidate { segment: hit.segment.clone(), ordinal: hit.ordinal, chunk_index };
 
-   if is_child && hit.best_child.is_none() {
-      return None;
+   match measured.unit {
+      Unit::Document => vec![get_candidate_range(&candidate(None), false).start()],
+      Unit::Chunk => hit.chunks.iter().map(|&chunk| get_candidate_range(&candidate(Some(chunk)), true).start()).collect(),
    }
-
-   let candidate = PhraseCandidate { segment: hit.segment.clone(), ordinal: hit.ordinal, child_index: hit.best_child };
-
-   Some(get_candidate_range(&candidate, is_child).start())
 }
 
-fn measure_field(plan: &MatchPlan, hit: &MeasuredHit<'_>, field: usize, reads: &PageReads, columns: &PageColumns) -> Result<FieldDetails> {
+fn measure_field(
+   plan: &MatchPlan,
+   hit: &MeasuredHit<'_>,
+   field: usize,
+   unit: u32,
+   reads: &PageReads,
+   columns: &PageColumns,
+) -> Result<FieldDetails> {
    let measured = &plan.fields[field];
    let mut details = FieldDetails {
       field: measured.field.clone(),
       variant: measured.variant.clone(),
-      child: None,
       coverage: 0.0,
       strength: None,
       proximity: None,
@@ -548,10 +549,6 @@ fn measure_field(plan: &MatchPlan, hit: &MeasuredHit<'_>, field: usize, reads: &
       similarity: None,
       value: None,
    };
-   let Some(unit) = get_measured_unit(hit, measured) else {
-      return Ok(details);
-   };
-
    let words = &plan.words[&measured.variant];
    let forms = &plan.held_tokens[&measured.variant];
    let held: Vec<HeldWord> =
@@ -560,7 +557,6 @@ fn measure_field(plan: &MatchPlan, hit: &MeasuredHit<'_>, field: usize, reads: &
    let held_weight: f64 = measured.weights.iter().zip(&held).filter(|(_, word)| word.is_held).map(|(weight, _)| weight).sum();
    let strength: f64 = measured.weights.iter().zip(&held).map(|(weight, word)| weight * word.share).sum();
 
-   details.child = hit.best_child.filter(|_| measured.unit == Unit::Child);
    details.coverage = if total > 0.0 { held_weight / total } else { 0.0 };
    details.strength = Some(if total > 0.0 { strength / (total * (measured.k1 + 1.0)) } else { 0.0 });
 
@@ -580,13 +576,21 @@ fn measure_field(plan: &MatchPlan, hit: &MeasuredHit<'_>, field: usize, reads: &
    Ok(details)
 }
 
-/// A returned hit to measure, with each similarity vector's measure of it, by field.
+/// A returned hit to measure, with the indexes of the chunks to measure, and each
+/// similarity vector's measure of it, by field.
 pub struct MeasuredHit<'a> {
    pub segment: &'a Arc<SegmentState>,
    pub segment_index: usize,
    pub ordinal: u32,
-   pub best_child: Option<u32>,
+   pub chunks: Vec<u32>,
    pub vectors: IndexMap<String, f64>,
+}
+
+/// A hit's measures: its match details, in its document-unit fields, and the match info of
+/// each of its listed chunks, in the chunk-unit fields, in the order listed.
+pub struct HitMeasures {
+   pub details: HitMatchDetails,
+   pub chunks: Vec<Vec<FieldDetails>>,
 }
 
 /// Read what the page's hits hold of each word: each form's postings once per segment and
@@ -602,7 +606,7 @@ async fn read_page(plan: &MatchPlan, hits: &[MeasuredHit<'_>]) -> Result<(PageRe
       let segment = segment_hits[0].segment;
 
       for (field, measured) in plan.fields.iter().enumerate() {
-         let mut units: Vec<u32> = segment_hits.iter().filter_map(|hit| get_measured_unit(hit, measured)).collect();
+         let mut units: Vec<u32> = segment_hits.iter().flat_map(|hit| list_measured_units(hit, measured)).collect();
 
          units.sort_unstable();
          units.dedup();
@@ -639,16 +643,29 @@ async fn read_page(plan: &MatchPlan, hits: &[MeasuredHit<'_>]) -> Result<(PageRe
    Ok((reads, columns))
 }
 
-/// Measure the page's hits in every planned field variant, in hit order.
-pub async fn measure_page(plan: &MatchPlan, hits: Vec<MeasuredHit<'_>>) -> Result<Vec<HitMatchDetails>> {
+/// Measure the page's hits in every planned field variant, in hit order: each hit in the
+/// document-unit fields, and each of its listed chunks in the chunk-unit fields.
+pub async fn measure_page(plan: &MatchPlan, hits: Vec<MeasuredHit<'_>>) -> Result<Vec<HitMeasures>> {
    let (reads, columns) = read_page(plan, &hits).await?;
 
    hits
       .into_iter()
       .map(|hit| {
-         let fields = (0..plan.fields.len()).map(|field| measure_field(plan, &hit, field, &reads, &columns)).collect::<Result<_>>()?;
+         let mut fields = Vec::new();
+         let mut chunks = vec![Vec::new(); hit.chunks.len()];
 
-         Ok(HitMatchDetails { fields, vectors: hit.vectors })
+         for (field, measured) in plan.fields.iter().enumerate() {
+            for (place, unit) in list_measured_units(&hit, measured).into_iter().enumerate() {
+               let details = measure_field(plan, &hit, field, unit, &reads, &columns)?;
+
+               match measured.unit {
+                  Unit::Document => fields.push(details),
+                  Unit::Chunk => chunks[place].push(details),
+               }
+            }
+         }
+
+         Ok(HitMeasures { details: HitMatchDetails { fields, vectors: hit.vectors }, chunks })
       })
       .collect()
 }

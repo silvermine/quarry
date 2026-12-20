@@ -1270,7 +1270,7 @@ mod tests {
          files.iter().map(|file| (file.to_string(), json!({ "bytes": 1, "crc64nvme": "AA==" }))).collect();
 
       json!({
-         "id": id, "kind": "base", "ordBase": 0, "docCount": 1, "childCount": 0, "impactScale": 1,
+         "id": id, "kind": "base", "ordBase": 0, "docCount": 1, "chunkCount": 0, "impactScale": 1,
          "idmap": "idmap.bin", "dict": { "index": "dict/index.bin", "blocks": "dict/blocks.bin", "terms": 0 },
          "postings": [], "positions": [], "fast": {}, "vectors": {},
          "docstore": { "rowsPerGroup": 128, "groups": 1, "rows": "doc/rows.bin", "offsets": "doc/offsets.bin" },
@@ -1351,7 +1351,7 @@ mod tests {
             "kind": "delta", "createdAt": "2026-10-01T00:00:00Z", "builder": format!("build-{}", spec.epoch),
             "schema": { "fields": { "tag": { "kind": "keyword" } } }, "schemaHash": "sha256:00",
             "settings": spec.settings, "termKeySalt": 0, "state": state_key,
-            "stats": { "docCount": 1, "childCount": 0, "fieldAvgLen": {} },
+            "stats": { "docCount": 1, "chunkCount": 0, "fieldAvgLen": {} },
             "segments": segments, "objects": { state_key.clone(): { "bytes": 1, "crc64nvme": "AA==" } },
          });
 
@@ -1920,7 +1920,7 @@ mod tests {
       epoch.extra = json!({
          "deletes": "deletes/k.bin",
          "synonyms": "sha256:ab12",
-         "tombstones": { "seg1": { "key": "tombstones/k/seg1.roar", "count": 1, "childCount": 0 } },
+         "tombstones": { "seg1": { "key": "tombstones/k/seg1.roar", "count": 1, "chunkCount": 0 } },
          "sharedDictionary": { "index": "shared/s/dict-index.bin", "blocks": "shared/s/dict-blocks.bin", "segments": ["seg1"] },
       });
 

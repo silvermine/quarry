@@ -227,7 +227,7 @@ of three forms: inline JSON, `@path` to read a file, or `-` to read standard inp
 | `--allow-bucket <name>` | `QUARRY_ALLOWED_BUCKETS` | None | A bucket the command may use ([the safety allow list](#the-safety-allow-list)). Repeat the option or separate names with commas |
 | `--rebuild-mode <mode>` | None | `single` | How a replace's rebuild runs: `single`, `serial`, or `parallel` ([rebuild modes](builder.md#rebuild-modes)) |
 | `--rebuild-budget <seconds>` | None | 600 | How long a serial rebuild runs per invocation |
-| `--max-segment-units <n>` | None | The builder's own | Units (documents plus children) per base segment |
+| `--max-segment-units <n>` | None | The builder's own | Units (documents plus chunks) per base segment |
 | `--max-segment-mb <n>` | None | None | MiB that the documents of one base segment can take in memory while it is written ([bounded memory](builder.md#bounded-memory)) |
 | `--rebuild-workers <n>` | None | None | With `--rebuild-mode parallel`, run stored rebuild tasks in this many child processes |
 
@@ -303,7 +303,7 @@ A number that does not parse is the same as an unset variable.
 | `ONE_BUCKET` | Every host | Off | The durable bucket is the serving tier too, and `SERVING_BUCKET` is not read ([one tier](#one-tier)). Only `true` turns it on |
 | `SERVING_BUCKET` | Every host | Required without `ONE_BUCKET` | The serving tier's bucket. The query host reads it through the S3 Express One Zone adapter, and the other hosts through the S3 adapter |
 | `THREADS` | Every host | 1 | Runtime worker threads. 1 runs a single-threaded runtime |
-| `MAX_SEGMENT_UNITS` | Build, task | The builder's default | The most units (documents plus children) one segment of a rebuild or a merge holds, which bounds the memory of the task that writes it ([rebuild modes](builder.md#rebuild-modes)). |
+| `MAX_SEGMENT_UNITS` | Build, task | The builder's default | The most units (documents plus chunks) one segment of a rebuild or a merge holds, which bounds the memory of the task that writes it ([rebuild modes](builder.md#rebuild-modes)). |
 | `MAX_SEGMENT_MB` | Build, task | 3072 | The most MiB that the documents of one such segment can take in memory, by [estimate](builder.md#bounded-memory). The task then uses about twice that. The default is for a task function with 8 GB or more. Give both functions the same value, about a third of the memory of the task function |
 | `MAX_SOCKETS` | Query | 64 | Serving-tier reads in flight at once |
 | `CACHE_MB` | Query | The engine's default | The in-memory block cache's size, in MiB ([the caches](query.md#the-caches)) |

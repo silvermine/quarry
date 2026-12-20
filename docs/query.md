@@ -372,7 +372,7 @@ The structures that a query uses for every request are small and stay cached on 
 worker:
 
    * the manifest;
-   * the [metadata](formats/README.md#segment-metadata) of each segment (the child map,
+   * the [metadata](formats/README.md#segment-metadata) of each segment (the chunk map,
      permission index and string table, row group offsets, and partition directories, plus
      the dictionary index of a delta segment);
    * the shared dictionary index of the epoch;
@@ -406,7 +406,7 @@ needs, by ranged reads. It never downloads a whole structure before it answers:
      Then it reads the dictionary blocks for the term keys of the query (C4). For one key,
      it makes one ranged read of one shared block for all the base segments together, plus
      one block read in each delta segment. The metadata is one read per segment. It
-     contains the partition directories, the child map, the permission index and string
+     contains the partition directories, the chunk map, the permission index and string
      table, the row group offsets, and the dictionary index of a delta segment. Thus no
      later round reads any of them.
    * In round 1, it reads only the permission groups that the claims name
@@ -662,9 +662,9 @@ into a vector.
 | `sortAllMatches` | With a `sort` and `tokens`: `true` to sort every document that matches the words, not only the best within `depth` ([Sort](#sort)) | `false` |
 | `searchAfter` | A sorted page's cursor: the `sort` of the last hit of the previous page ([Sort](#sort)) | None |
 | `collapse` | `{ "field": ... }`, a fast keyword field: return one result per value of it ([Collapse](#collapse)) | None |
-| `highlight` | `{}`, or `{ "fields": [...] }` naming text fields: report where each returned hit holds the query's words ([Highlights](#highlights)) | No highlights; with `{}`, the searched `fields` |
+| `highlight` | `{}`, or an object with `fields`, naming text fields, and `commonShare` (0 to 1): report where each returned hit holds the query's words, and with `commonShare`, which query words are common ([Highlights](#highlights)). `commonShare` needs `tokens` | No highlights; with `{}`, the searched `fields` and no `highlightWords` |
 | `matchDetails` | `{}`, or an object with `fields` (text fields), and `maxWords` (1 to 64) with `rankBy` (a `field.variant`) and, optionally, `spans`: measure how each returned hit matches the query's words ([Match details](#match-details)) | No details; with `{}`, the searched `fields` then the fields of each `wordLists` entry, and every word |
-| `passages` | `{}`, or an object with `k` (1 to 20) and `prefer` (tokens by variant, each a token that `tokens` sends for that variant): give the best children of each returned hit, with their scores and highlights ([Passages](#passages)). Needs `tokens`, and a `k` of at most 200 | No passages; with `{}`, a `k` of 3 and no `prefer` |
+| `chunks` | `{}`, or an object with `return` (1 to 20), `weight` (0 to 1), `meaningScale` (`none` or `search`), `prefer` (tokens by variant, each a token that `tokens` sends for that variant), and `matchInfo` (`true` or `false`): score every chunk of each returned hit, and give its top chunks with their scores, highlights, and match info ([Chunks](#chunks)). Needs a `k` of at most 200 | No chunks; with `{}`, a `return` of 3, a `weight` of 0.5, `meaningScale` `none`, no `prefer`, and no match info |
 | `claims` | The caller's permission claims ([Permissions](formats/permissions.md)) | None |
 | `phrase.enabled` | Whether to run the phrase rescore | `queryDefaults.phraseEnabled`, `true` by default |
 | `phrase.window` | How many top fused candidates the phrase rescore examines | `queryDefaults.rescoreWindow` |
@@ -826,7 +826,7 @@ not hold, as filters do for other values:
 }
 ```
 
-   * A document holds a word when any searched field or child holds the word. Synonyms do
+   * A document holds a word when any searched field or chunk holds the word. Synonyms do
      not count: a rule is about the words themselves.
    * `required` needs every distinct word in its list. `excluded` removes any document
      that holds one of its words. The words of these two rules do not need to be in
@@ -993,8 +993,7 @@ contains `highlights`, one entry per field variant that holds a query word:
 
 ```json
 "highlights": [
-   { "field": "body", "variant": "exact", "child": 3, "positions": [ 12, 13, 40 ], "words": [ 0, 1, 0 ] },
-   { "field": "title", "variant": "exact", "positions": [ 0 ], "words": [ 1 ] }
+   { "field": "title", "variant": "exact", "positions": [ 0, 2 ], "words": [ 1, 0 ] }
 ]
 ```
 
@@ -1022,16 +1021,78 @@ contains `highlights`, one entry per field variant that holds a query word:
      [spans](producers.md#spans) and the producer sent them for the unit: the
      `[start, end]` of each position, as the producer sent it. Otherwise the entry has no
      `spans`.
-   * **Child-unit fields** report only the best child of the hit, as `child`. `child` is
-     the index of that child within the document, and it is the same child that
-     `bestChild` names. A hit with no best child reports no child-unit field.
-     [Passages](#passages) give the highlights of more children.
+   * **Chunk-unit fields** are highlighted in each returned chunk of the hit, with
+     [`chunks`](#chunks), and not in the hit's own `highlights`. Without `chunks`, a
+     chunk-unit field gets no highlight, whether `highlight.fields` names it or the
+     defaults hold it. Thus a request that a caller made for an engine before 0.9 still
+     gets an answer.
    * **Cost.** Highlights read positions for the returned page only, and phrase rescoring
      has often read them already. A field with no positions has no entry. A hit that holds
      no query word in a field has no entry for that field. For each requested field
-     variant that keeps spans, a hit also reads the span group of its document or best
-     child, whether or not the field holds a query word. The read runs in parallel with
-     the positions, so it adds no round.
+     variant that keeps spans, a hit also reads the span group of its document, whether or
+     not the field holds a query word. The read runs in parallel with the positions, so it
+     adds no round.
+
+**Common words.** When each marked word of a snippet is a very common word, such as "the"
+and "to" of the query "the ferry to the harbor", the marks tell the reader nothing. A
+caller can then show the snippet without marks. With `highlight.commonShare`, a number
+from 0 to 1, the response tells which query words are common, from the rarity of each word
+in the index. The highlights do not change: the caller still uses each position and span
+to choose the sentence and to find a phrase.
+
+```json
+"highlight": { "fields": [ "title" ], "commonShare": 0.5 },
+"tokens": { "exact": [ "the", "ferry", "to", "the", "harbor" ] }
+```
+
+gives:
+
+```json
+"highlightWords": {
+   "title.exact": [
+      { "position": 0, "idf": 0.02, "common": true },
+      { "position": 1, "idf": 3.1, "common": false },
+      { "position": 2, "idf": 0.09, "common": true },
+      { "position": 3, "idf": 0.02, "common": true },
+      { "position": 4, "idf": 2.4, "common": false }
+   ]
+}
+```
+
+   * **Keys** are `{field}.{variant}`, as the keys of match details, for each variant of
+     each highlight field that highlights count (see Variants above). Fields come in the
+     order of the highlight fields, and variants in name order. A key is in the response
+     also when no hit holds a word there.
+   * **Entries.** Each word position of `tokens[variant]` has one entry, in position
+     order. `position` is the index of the position in the request as sent, the same index
+     that `words` gives. A repeated word has an entry at each of its positions. An empty
+     position has no entry. When [repair](#wildcards-and-repair) replaces a word with
+     several, they give one entry at the index of the replaced word, with the highest
+     `idf` of them.
+   * **`idf`** is the IDF of the word in the field variant over the whole epoch, as the
+     [weights](#match-details) of match details calculate it: df and N count the units of
+     every segment of the epoch. It is the IDF that the impacts of ranking hold until
+     deltas change the totals ([Strength from the impacts](#match-details)). Thus each
+     segment and each hit gives a word the same IDF. Synonyms do not change it.
+   * **Several forms.** A position of several forms, such as a citation in several written
+     forms or a [wildcard](#wildcards-and-repair), takes the IDF of its rarest form, as
+     the [rarest form leads](ranking.md#words-with-alternatives) in ranking. Thus such a
+     position is common only when each of its forms is common. (The weights of match
+     details take the most common form.)
+   * **Words that the index does not hold.** A form that no unit of the field variant
+     holds has the highest IDF that the index can give, but no snippet can mark the form.
+     Thus the form does not count for the IDF of its position when another form of the
+     position is held. A position whose forms are all not held has that IDF, is never
+     common, and does not count for the highest `idf` of the key. For example, with the
+     query "ferry xqz", where no unit holds "xqz", "ferry" is the rarest word of the key.
+   * **`common`** is `true` when the `idf` of the word is less than `commonShare` times
+     the highest `idf` of the held words of the key. Thus the rarest held word of a key is
+     never common, a query of one word has no common word, and with `commonShare` 0 no
+     word is common.
+   * **Cost.** The engine looks up the words of each highlighted field variant in the
+     dictionary, in round C4, beside the lookups of retrieval. It reads nothing more for
+     each hit. A highlighted field variant that the query does not search can add
+     dictionary blocks to C4.
 
 ### Match details
 
@@ -1044,8 +1105,7 @@ every hit's measures used:
 "matchDetails": {
    "fields": [
       { "field": "title", "variant": "exact", "coverage": 1, "strength": 0.82, "proximity": 1, "inOrder": 1, "similarity": 0.8 },
-      { "field": "phrases", "variant": "exact", "coverage": 1, "strength": 0.9, "similarity": 1, "value": 2 },
-      { "field": "body", "variant": "exact", "child": 3, "coverage": 0.67, "strength": 0.41, "proximity": 0.5, "inOrder": 0.5 }
+      { "field": "phrases", "variant": "exact", "coverage": 1, "strength": 0.9, "similarity": 1, "value": 2 }
    ],
    "vectors": { "chunkVector": 0.61 }
 }
@@ -1054,9 +1114,14 @@ every hit's measures used:
 **The fields.** By default, the details measure the searched `fields`, then the fields of
 each [extra word list](ranking.md#extra-word-lists), each one time, so a field that only a
 word list uses is measured too. `matchDetails.fields` names other fields. Each field is
-measured in each variant that the request sends tokens for and the field declares. A
-child-unit field is measured in the best child of the hit, as `child`. A hit with no best
-child has `coverage` 0 for that field and no other measure.
+measured in each variant that the request sends tokens for and the field declares.
+
+A hit measures only its document-unit fields. Each returned chunk measures the chunk-unit
+fields, as its `matchInfo`, when the request sends `chunks.matchInfo` ([Chunks](#chunks)).
+Without `chunks.matchInfo`, a chunk-unit field is not measured, whether
+`matchDetails.fields` names it or the defaults hold it. With `chunks.matchInfo` and no
+`matchDetails`, the chunks measure the chunk-unit fields of the defaults, the hits have no
+`matchDetails`, and the response still gives the words, weights, and settings below.
 
 **The words.** The words of a variant are the distinct words of its tokens, in order of
 first occurrence, as the [phrase rescore](ranking.md#proximity-mode) and
@@ -1108,8 +1173,8 @@ so upgrade the engines before the clients send it.
 
 **The weights.** The weight of a word in a field variant is its IDF over the whole index,
 as stored: ln(1 + (N − df + 0.5) / (df + 0.5)), where df is the sum over the segments of
-the units that hold the word, and N is the sum of the units (documents, or children for a
-child-unit field). A word with alternatives takes the weight of its most common
+the units that hold the word, and N is the sum of the units (documents, or chunks for a
+chunk-unit field). A word with alternatives takes the weight of its most common
 alternative. Synonyms do not change a weight. Tombstoned units count.
 
 **The measures.** Each measure is from 0 to 1. A measure that does not apply is left out:
@@ -1117,10 +1182,10 @@ alternative. Synonyms do not change a weight. Tombstoned units count.
 | Measure | Value | Left out when |
 | --- | --- | --- |
 | `coverage` | The summed weights of the words that the field holds, divided by the summed weights of all the words | Never |
-| `strength` | The BM25 score of the field divided by its largest value: Σ weight × tf × (k1 + 1) / (tf + k1 × L) over Σ weight × (k1 + 1), where L = 1 − b + b × length / average length, and tf counts the positions of the word's best form (see below) | No best child |
+| `strength` | The BM25 score of the field divided by its largest value: Σ weight × tf × (k1 + 1) / (tf + k1 × L) over Σ weight × (k1 + 1), where L = 1 − b + b × length / average length, and tf counts the positions of the word's best form (see below) | Never |
 | `proximity` | For each pair of words, 1 / (1 + cost), 0 when the cost is `phrase.maxGap` or more, averaged with the summed weights of its two words. The cost is that of [proximity mode](ranking.md#proximity-mode), and a pair with a word that the field does not hold counts as 0. With more than 8 words, only words at most 3 apart pair | Fewer than two words, or a variant without `positions` |
 | `inOrder` | The neighbor pairs of the request (words with at most `phrase.maxEmptyBetween` empty positions, and nothing else, between them) that are neighbors in the field in the same order, divided by all the neighbor pairs | No neighbor pair, or a variant without `positions` |
-| `similarity` | 2 × shared words / (request words + field words), as [field matching](ranking.md#field-matching) calculates it, except that a word held through a one-word synonym is shared here, where field matching counts only the request's own forms. With a `valueGap`, the similarity of each value, and the best one; `value` gives its index | A variant without `wordCounts`, or a child-unit field |
+| `similarity` | 2 × shared words / (request words + field words), as [field matching](ranking.md#field-matching) calculates it, except that a word held through a one-word synonym is shared here, where field matching counts only the request's own forms. With a `valueGap`, the similarity of each value, and the best one; `value` gives its index | A variant without `wordCounts`, or a chunk-unit field |
 | `vectors` | For each entry of the request's `vectors`, by field: (s − floor) / (1 − floor), at least 0, where s is the similarity that the entry's list gave the hit | The entry's list did not find the hit |
 
 **Strength from the impacts.** The index does not store the length of each field. Thus
@@ -1162,145 +1227,232 @@ documents, six words, ten hits, one searched field), a page took 22 requests wit
 details, 23 with the searched field measured, and 61 with two more fields that retrieval
 did not read.
 
-### Passages
+### Chunks
 
-A results page often shows one passage of each result: a child of the document, such as a
-paragraph. `bestChild` names one child, with no score. With `passages`, each returned hit
-contains `passages`: its best children, with their scores, and how many of its children
-matched:
+A results page often shows a piece of each result: a chunk of the document, such as a few
+paragraphs. With `chunks`, the engine scores every chunk of each returned hit, and each
+hit gives its top chunks. For a request with
 
 ```json
-"passages": {
-   "children": 40,
-   "matched": 7,
-   "median": 0.41,
-   "best": [
-      {
-         "index": 3,
-         "child": { "key": "p4", "anchor": "#p4" },
-         "wholePhrase": true,
-         "score": 0.83,
-         "wordScore": 4.81,
-         "phraseShare": 1,
-         "preferred": 1,
-         "highlights": [
-            { "field": "body", "variant": "exact", "positions": [ 12, 13 ], "words": [ 0, 1 ], "forms": [ "ferryboat", "harbor" ] }
-         ]
-      }
-   ]
-}
+"highlight": { "fields": [ "body" ] },
+"chunks": { "return": 2, "weight": 0.5, "meaningScale": "search", "matchInfo": true }
 ```
 
-   * **`wordScore`** is the child score that retrieval gives the child, c(*x*) of
-     [Document and child scores](ranking.md#document-and-child-scores), with no breadth
-     bonus. It uses the terms of the request's `tokens` in the searched child-unit fields:
-     weights, boosts, synonyms, pair terms, and alternatives that add only their best. The
-     extra word lists, the exact list, field matching, and recency do not count.
-   * **The words of the order.** The order uses the positions of the words in each
-     searched child-unit field variant that keeps positions: the first 64 positions of the
-     variant's `tokens` that hold a word, as [match details](#match-details) limit words.
-     Words after those 64 positions do not count, so a child that holds the first 64 as a
-     phrase holds the whole query. A word holds its alternatives and its one-word
-     [synonyms](synonyms.md), so a child that holds the phrase through a synonym holds it
-     as much as a child with the typed words. The IDF of a word is that of its most common
-     form in the hit's segment, as the [phrase rescore](ranking.md#proximity-mode) weighs
-     words.
-   * **A phrase** is a run of consecutive words of the query that the child holds in the
-     query's order, each word at most `phrase.maxEmptyBetween` + 1 positions after the one
-     before. Two words of the query are consecutive when at most `phrase.maxEmptyBetween`
-     empty positions, and nothing else, are between them. **`wholePhrase`** is `true` when
-     the child holds the whole query as a phrase, in some field variant with two or more
-     distinct words. A query word that no child holds is never in a phrase, so with such a
-     word no child holds the whole query.
-   * **The share of a field variant.** In each field variant, a child earns two parts. The
-     first part is, over the words that the child holds, IDF × (1 + 0.5 × sat), where sat
-     = (tf − 1) / (tf − 1 + k1) for the tf of the word in the child and the BM25 k1 of the
-     field variant. Repeats of a word thus add at most half of its IDF, and the length of
-     the child does not count. The second part is the IDF of the query positions of the
-     heaviest phrase that the child holds. The share is the sum of the two parts divided
-     by the most that the variant's query can earn: 1.5 times the IDF of its words, plus
-     the IDF of its positions.
-   * **`score`** is the best share of the child among the field variants, from 0 to 1.
-   * **`phraseShare`** is, in the field variant where it is highest, the IDF of the
-     heaviest phrase divided by the IDF of every query position of the variant. It is from
-     0 to 1, and the whole query as a phrase, in any variant, gives 1.
-   * **A query with no pair**, with fewer than two distinct words in every field variant,
-     has no phrase. Its `score` is `wordScore`, its `phraseShare` is 0, and the engine
-     reads no positions to order its passages.
-   * **Order.** The `best` children come in order of `preferred`, the most first, then
-     `wholePhrase`, `true` first, then `score`, the highest first, then, for a query with
-     a pair, the sum of the shares over the field variants, the highest first, then
-     `index`, the lowest first. Thus of two children with the same best share in a stemmed
-     variant, the child that also holds the typed forms in the exact variant comes first.
-     `index` is the place of the child in the document, as highlight `child` gives it, and
-     `child` is the child's reference in the document store, as `bestChild` gives it.
-     Tests check these rules, with the default BM25, queries of 2 to 6 words, children
-     much shorter and much longer than the average child, and a query word that no child
-     holds. Rules 1 and 4 hold whatever the field variants. Rules 2 and 3 hold in one
-     field variant. Between two variants or two fields, the weight of the words can decide
-     instead: a share counts the IDF of the words in its own variant, so a short phrase of
-     words that are rare in one variant can be a larger share than a longer phrase of
-     words that are common in another.
-      1. A child that holds the whole query as a phrase comes before every child that does
-         not, however often the others repeat the words.
-      2. Of children that hold the same words once each, a child that holds a longer part
-         of the query as a phrase comes before a child that holds a shorter part, when the
-         shorter part is inside the longer one. Both come before a child that holds the
-         words apart.
-      3. A child that holds only common words, as a phrase or repeated, comes after a
-         child that holds the rare words of the query once each, apart, when the rare
-         words weigh more than 2.5 times the common ones, by IDF: the common words earn at
-         most 1.5 times their IDF for repeats and once more for a phrase.
-      4. With one word, the order is that of `wordScore`.
-   * **`matched`** counts every child of the hit with a `wordScore` above 0, not only the
-     `k` returned. **`children`** counts every child of the document, matched or not.
-     **`median`** is the median `score` of the matched children, absent when none matched.
-     With these, a caller can tell whether the best child scores well above the others.
-   * **`prefer`** names words that put the children that hold them first. `preferred`
-     counts the distinct words of `prefer` that the child holds. Entries with the same
-     alternatives are one word, so a repeated word counts once. A child holds a word when
-     it holds one of the word's alternatives itself in a term of `wordScore`. Thus these
-     do not count: a synonym, a word that [repair](#wildcards-and-repair) replaced, and a
-     common word that the plan leaves to its pairs
-     ([Ranking](ranking.md#leaving-common-words-to-their-pairs)). `prefer` only orders
-     matched children, and it adds no score. Each of its tokens must be one that `tokens`
-     sends for the same variant, and not a [wildcard](#wildcards-and-repair) word. Thus a
-     request can send a narrow and a broad form of a word as alternatives, and prefer the
-     narrow form. Each document then shows a child with the narrow form when the document
-     has one, and else the best child with the broad form, in one request.
-   * **Highlights.** When the request asks for [highlights](#highlights), each passage has
-     the highlights of its child in the child-unit fields among the highlight fields. A
-     passage highlight has no `child`, and it has `forms`, parallel to `positions`: the
-     token found at each position, as searched. `forms` tells which alternative matched. A
-     match through a synonym or a repair gives the form that the index holds. When several
-     forms of the word are at one position, `forms` gives the first in the order of the
-     request's alternatives.
-   * **No matched child.** A hit that no child matched, such as a hit that a vector found,
-     or a hit that matched only in document-unit fields, has `matched` 0 and an empty
-     `best`. The vector similarity of children does not count.
-   * **`bestChild` and the first passage.** They can be different children. `bestChild`
-     comes from the retrieval list that ranks the document best, which can be the vector
-     list. The first passage comes from the order above. `bestChild` and the first passage
-     are the same child, with `wordScore` equal to the lexical child score, when the
-     lexical list gives `bestChild`, the request has no `prefer`, and its query has one
-     word.
-   * **No change to the results.** Passages change no score and no order of documents.
-     Without `passages`, a response has no passage, and a search reads nothing more.
-   * **Limits.** A request with `passages` returns at most 200 hits (`k`). The engine
-     scores the hits one at a time, and lets other work run between two hits and after
-     each 65,536 positions that it measures.
+each returned hit contains:
 
-**Cost.** Passages read only for the returned page, in round 4, beside the document store
-rows. They add no round, except one read of a list head when the head of a blocked list is
-not in the cache. For each hit and each child-unit term of `wordScore`, they read every
-posting block that the child range of the hit overlaps. For the words of the order and of
-the highlights, they read the position groups of those blocks in parallel. With spans,
-they read every span group that the child range overlaps, in one ranged read. The engine
-knows the best `k` only after these reads, so the reads cover every child. Thus the cost
-grows with the number of children of a hit: a term that is in many of the children of a
-long document costs one block for each 128 children of the document. The processor time
-grows with the positions of the query's words in the children of the page. Spans of long
-documents cost the most bytes: about 1 MB a page for ten hits of 3,000 children each.
+```json
+"meaning": { "titleVector": 0.21, "textVector": 0.08 },
+"chunkCount": 14,
+"matchedChunks": 5,
+"chunks": [
+   {
+      "key": "p8",
+      "anchor": "#p8",
+      "score": 0.71,
+      "words": 0.88,
+      "meaning": 0.54,
+      "wholePhrase": true,
+      "highlights": [
+         { "field": "body", "variant": "exact", "positions": [ 12, 14 ], "words": [ 0, 2 ], "forms": [ "honesty", "work" ] }
+      ],
+      "matchInfo": [ { "field": "body", "variant": "exact", "coverage": 1, "strength": 0.61, "proximity": 1, "inOrder": 1 } ]
+   },
+   {
+      "key": "p2",
+      "anchor": "#p2",
+      "score": 0.22,
+      "words": 0.3,
+      "meaning": 0.14,
+      "wholePhrase": false,
+      "highlights": [ { "field": "body", "variant": "exact", "positions": [ 3 ], "words": [ 2 ], "forms": [ "work" ] } ],
+      "matchInfo": [ { "field": "body", "variant": "exact", "coverage": 0.42, "strength": 0.2, "proximity": 0, "inOrder": 0 } ]
+   }
+]
+```
+
+   * **`chunkCount`** counts every chunk of the document. **`matchedChunks`** counts the
+     chunks that hold a word of the search in a chunk-unit term of retrieval: the chunks
+     with a chunk-level score c(*x*) above 0
+     ([Document and chunk scores](ranking.md#document-and-chunk-scores)).
+   * **`chunks`** are the first `return` chunks of the hit, in the order of
+     [chunk scores](#chunk-scores). Each has the `key` of the chunk and its `anchor`, when
+     the producer sent one, from the document store, and its scores. A hit of a document
+     with no chunks has an empty list. A chunk that holds no word of the search has a
+     `words` of 0, so the top chunk of a hit that a vector found can be its first chunk.
+   * **`meaning`** of the hit gives, for each entry of the request's `vectors` whose field
+     is a document-unit field and whose list found the hit, by field: (s − floor) / (1 −
+     floor), at least 0, where s is the similarity that the list gave the hit. This value
+     is the measure that match details give in `vectors`. A list that did not find the hit
+     gives no entry. The meaning of a hit never scales, so with `meaningScale` `none` a
+     caller can compare the meaning of a chunk with the meaning of its document, and tell
+     when the meaning of one chunk is much higher than the meaning of its document.
+   * **Highlights.** When the request asks for [highlights](#highlights), each returned
+     chunk has the highlights of its chunk-unit fields among the highlight fields. A chunk
+     highlight has `forms`, parallel to `positions`: the token found at each position, as
+     searched. `forms` tells which alternative matched. A match through a synonym or a
+     repair gives the form that the index holds. When several forms of the word are at one
+     position, `forms` gives the first in the order of the request's alternatives.
+   * **Match info.** With `matchInfo`, each returned chunk measures, as
+     [match details](#match-details) measure a field, each chunk-unit field variant that
+     match details measure: those of `matchDetails.fields` when the request sends it, else
+     those of the default fields. Each returned chunk has one entry for each such field
+     variant, so a request whose `matchDetails.fields` names no chunk-unit field gives
+     each chunk an empty `matchInfo`.
+   * **No change to the results.** Chunk scores choose the chunks that a hit shows. They
+     change no score and no order of hits. Retrieval and fusion still rank a document by
+     its best chunk by words and its closest chunk by meaning, and the phrase bonus reads
+     the chunk of the list that ranks the document best ([Fusion](ranking.md#fusion)).
+     Without `chunks`, a hit has none of these keys, and a search reads nothing more.
+   * **Pages.** A page scores only its own hits. With `meaningScale` `search`, the meaning
+     scores of a page share one divisor, so the top chunk of a hit can depend on the other
+     hits of its page. The order of the hits does not.
+   * **A request that only sorts**, with no tokens and no vector, gives no chunks, as it
+     gives no highlights ([Sort](#sort)). [Exact matching](ranking.md#exact-matching)
+     ignores the request's vectors, so no chunk has a meaning.
+   * **Limits.** A request with `chunks` returns at most 200 hits (`k`). At most 200
+     chunks of each hit, and at most 2,000 chunks of the page, get a meaning score
+     ([Cost](#chunk-scores)). The engine scores the hits one at a time, and lets other
+     work run between two hits and after each 65,536 positions that it measures.
+
+#### Chunk scores
+
+Each chunk of a returned hit gets a word score, a meaning score, and one chunk score, each
+from 0 to 1.
+
+**The words of the search.** The word score uses the positions of the words in each
+searched chunk-unit field variant that keeps positions: the first 64 positions of the
+variant's `tokens` that hold a word, as [match details](#match-details) limit words. Words
+after those 64 positions do not count, so a chunk that holds the first 64 as a phrase
+holds the whole search. A word includes its alternatives and its one-word
+[synonyms](synonyms.md), so a chunk that holds the phrase through a synonym holds it as
+much as a chunk with the typed words. The IDF of a word is that of its most common form in
+the hit's segment, as the [phrase rescore](ranking.md#proximity-mode) weighs words.
+
+**A phrase** is a run of consecutive words of the search that the chunk holds in the
+search's order, each word at most `phrase.maxEmptyBetween` + 1 positions after the one
+before. Two words of the search are consecutive when at most `phrase.maxEmptyBetween`
+empty positions, and nothing else, are between them. **`wholePhrase`** is `true` when the
+chunk holds the whole search as a phrase, in some field variant with two or more distinct
+words. A word of the search that no chunk holds is never in a phrase, so with such a word
+no chunk holds the whole search.
+
+**The word score (`words`).** In each field variant, a chunk earns two parts. The first
+part is, over the words that the chunk holds, IDF × (1 + 0.5 × sat), where sat = (tf − 1)
+/ (tf − 1 + k1) for the tf of the word in the chunk and the BM25 k1 of the field variant.
+Repeats of a word thus add at most half of its IDF, and the length of the chunk does not
+count. The second part is the IDF of the positions of the heaviest phrase that the chunk
+holds. The **share** of the field variant is the sum of the two parts divided by the most
+that the variant's search can earn: 1.5 times the IDF of its words, plus the IDF of its
+positions. Then:
+
+   * **A search with a phrase**, with two or more distinct words in some field variant:
+     the word score of a chunk without the whole phrase is its highest share among those
+     field variants. A chunk without the whole phrase earns at most *c* = 1 − m / most in
+     a field variant, where m is the lower IDF of the first and the last position, because
+     its phrase leaves out at least one of them. The word score of a chunk with the whole
+     phrase is *c* + (1 − *c*) × its share in the field variant where it holds the phrase,
+     with the highest *c* of the field variants. Thus a whole phrase gives the highest
+     word score, and repeats still order the chunks with the whole phrase, and the chunks
+     without it.
+   * **A search with no phrase**, with fewer than two distinct words in every field
+     variant: the word score is the highest first part of the field variants, divided by
+     1.5 times the IDF of the variant's words.
+   * A chunk with no chunk-unit term of retrieval, c(*x*) = 0, has a word score of 0. A
+     field variant without positions gives no word score.
+
+**The meaning score (`meaning`).** The chunk vector is the request's first chunk-unit
+vector: the first entry of `vectors` whose field is a chunk-unit field, or else `vector`
+when its field is one. s is the similarity of the chunk's int8 vector and the query, as
+[rescoring](formats/vectors.md#int8-rescore-matrix-bsvq) calculates it. The meaning score
+is (s − floor) / (1 − floor), at least 0, with the floor of the `vectors` entry, or 0 for
+`vector`. With `meaningScale` `search`, each meaning score is divided by the highest
+meaning score of the chunks that the search scores, when that highest score is above 0, so
+the closest chunk of the page has 1. Without `meaningScale` `search`, the meaning scores
+of a search can all stay far below 1, for example when no chunk is close to the search,
+while word scores use their whole range. The meaning score is `null`:
+
+   * when the request has no chunk vector;
+   * when the chunk has no vector;
+   * when the chunk is past the limits of the page (see Cost);
+   * when the segment of the hit has no [chunk rows](formats/vectors.md#chunk-rows-bscr).
+     A segment built before version 0.9 has none, until a merge or a rebuild writes it
+     again; every delta, merge, and rebuild of 0.9 writes them. Until that merge, an epoch
+     can hold an old base, whose chunks have no meaning, and new deltas, whose chunks have
+     one. With `meaningScale` `search`, the divisor of a page then comes only from the
+     chunks that have a meaning score.
+
+**The chunk score (`score`)** is `weight` × `meaning` + (1 − `weight`) × `words`, or
+`words` when `meaning` is `null`. Thus a chunk that is much closer in meaning can come
+before a chunk with the whole phrase, according to `weight`.
+
+**Order.** With `prefer`, the chunks that hold the most distinct words of `prefer` come
+first. Then the chunks come in order of `score`, the highest first, and then of their
+place in the document, the earlier first. The first chunk is the **top chunk**.
+
+**`prefer`** names words that put the chunks that hold them first, such as the cited
+sections of a search of only citations. Entries with the same alternatives are one word,
+so a repeated word counts once. A chunk holds a word when the chunk holds one of the
+word's alternatives itself in a chunk-unit term of retrieval. Thus these do not count: a
+synonym, a word that [repair](#wildcards-and-repair) replaced, and a common word that the
+plan leaves to its pairs ([Ranking](ranking.md#leaving-common-words-to-their-pairs)).
+`prefer` adds no score. Each of its tokens must be one that `tokens` sends for the same
+variant, and not a [wildcard](#wildcards-and-repair) word. Thus a request can send a
+narrow and a broad form of a word as alternatives, and prefer the narrow form. Each
+document then shows a chunk with the narrow form when the document has one, and else the
+top chunk with the broad form, in one request.
+
+Tests check these rules of the word score, with the default BM25, searches of 2 to 6
+words, chunks much shorter and much longer than the average chunk, and a word of the
+search that no chunk holds. Rules 1 and 4 hold whatever the field variants. Rules 2 and 3
+hold in one field variant. Between two variants or two fields, the weight of the words can
+decide instead: a share counts the IDF of the words in its own variant, so a short phrase
+of words that are rare in one variant can be a larger share than a longer phrase of words
+that are common in another.
+
+   1. A chunk that holds the whole search as a phrase comes before every chunk that does
+      not, however often the others repeat the words.
+   2. Of chunks that hold the same words once each, a chunk that holds a longer part of
+      the search as a phrase comes before a chunk that holds a shorter part, when the
+      shorter part is inside the longer one. Both come before a chunk that holds the words
+      apart.
+   3. A chunk that holds only common words, as a phrase or repeated, comes after a chunk
+      that holds the rare words of the search once each, apart, when the rare words weigh
+      more than 2.5 times the common ones, by IDF: the common words earn at most 1.5 times
+      their IDF for repeats and once more for a phrase.
+   4. With one word, the chunk with more repeats comes first, whatever its length.
+
+**Cost.** Chunk scores read only for the returned page, in round 4, beside the document
+store rows. For each hit and each chunk-unit term of retrieval, they read every posting
+block that the chunk range of the hit overlaps. For the words of the word score and of the
+highlights, they read the position groups of those blocks in parallel. With spans, they
+read every span group that the chunk range overlaps, in one ranged read. The words add no
+round, except one read of a list head when the head of a blocked list is not in the cache.
+The engine knows the top chunks only after these reads, so the reads cover every chunk.
+Thus the cost grows with the number of chunks of a hit: a term that is in many of the
+chunks of a long document costs one block for each 128 chunks of the document. The
+processor time grows with the positions of the search's words in the chunks of the page.
+Spans of long documents cost the most bytes of the words: about 1 MB a page for ten hits
+of 3,000 chunks each.
+
+The meaning scores load, beside the words, the
+[chunk rows](formats/vectors.md#chunk-rows-bscr) of the chunk vector of each segment of
+the page into the memory cache: 4 bytes for each chunk of the segment, one time. After the
+words, the meaning scores read the int8 row of each chosen chunk, one round more, with the
+merged ranged reads of rescoring: `rescoreDims` bytes a row, so 1 KB at 1,024 dimensions.
+The rows of one document are spread over the matrix, so each row can be a ranged read of
+its own. Thus two limits bound the reads:
+
+   * at most 200 chunks of each hit get a meaning score, and
+   * at most 2,000 chunks of the page.
+
+The matched chunks of each hit come first: those that a chunk-unit term of retrieval
+holds, and the chunk that retrieval named for the hit. The matched chunks of every hit, in
+page order, come before the other chunks of any hit, and the other chunks come in text
+order. A chunk past the limits has a `meaning` of `null`, and its chunk score is its word
+score. Thus it competes with the scored chunks of its hit by its word score alone: it
+comes before a scored chunk with the same word score whose meaning is lower than that word
+score. The worst page reads 2,000 int8 rows: 2 MB at 1,024 dimensions, in at most 2,000
+ranged reads, fewer when rows are within 32 KB of each other.
 
 ### Depth
 
@@ -1343,7 +1495,6 @@ the caller sets a `vectorDepth`, it also sends one explicit `vectorDepth` on eve
          "score": 0.0325,
          "lexical": { "rank": 1, "score": 6.84 },
          "vector": { "rank": 2, "score": 0.812 },
-         "bestChild": { "key": "p12", "anchor": "#p12" },
          "stored": { "title": "Solar Panels on Every Roof", "url": "https://example.org/doc-48112" }
       }
    ],
@@ -1364,16 +1515,16 @@ The values above are examples.
 | `hits[].score` | The final score: fused, plus any phrase bonus, times any recency factor |
 | `hits[].lexical`, `hits[].vector` | The document's rank and score in each retrieval list; omitted for a list the document is not in |
 | `hits[].wordLists` | Present when the request has `wordLists`: the document's rank and score in each extra word list, in request order, with `null` for a list that does not hold it |
-| `hits[].bestChild` | The child that best matched (`key` and `anchor` from the document store), for deep-linking; omitted when the match was on the document itself. [Passages](#passages) give more children, with scores |
 | `hits[].stored` | The schema's `stored` fields from the document store |
 | `hits[].collapsed` | Present when the request [collapses](#collapse): how many other candidates share the hit's value |
 | `hits[].matchedEntries` | Present when the index has [access entries](formats/permissions.md#access-entries): the entries through which the caller reaches the hit, each by its place in the document's `entries` list, from 0. An entry is listed when the claims can see it and it passes each entry filter. A document that was written with no entries reports `[ 0 ]` |
-| `hits[].highlights` | Present when the request asks for [highlights](#highlights): each field variant's `field`, `variant`, `positions`, `words`, `spans` when the variant keeps them, and for a child-unit field `child` |
+| `hits[].highlights` | Present when the request asks for [highlights](#highlights): each document-unit field variant's `field`, `variant`, `positions`, `words`, and `spans` when the variant keeps them |
 | `hits[].sort` | Present when the request sorts: the hit's sort values, exact tier, score, and tie-break values, then its ID, which a [`searchAfter`](#sort) takes to continue after it |
 | `candidates` | Distinct eligible documents across the retrieval lists before paging |
 | `belowFloor` | Present and `true` when `fusion.belowFloor` is `nearest` and the hits came from below the similarity floors |
 | `hits[].matchDetails` | Present when the request asks for [match details](#match-details): `fields`, each field variant's measures, and `vectors`, each similarity vector's measure |
-| `hits[].passages` | Present when the request asks for [passages](#passages): `children`, `matched`, `median`, and `best`, the best children of the hit, each with `index`, `child`, `wholePhrase`, `score`, `wordScore`, `phraseShare`, `preferred`, and `highlights` |
+| `hits[].meaning`, `hits[].chunkCount`, `hits[].matchedChunks`, `hits[].chunks` | Present when the request asks for [chunks](#chunks): the measure of each document-unit vector whose list found the hit, the chunks of the document and those that matched, and the top chunks, each with `key`, `anchor`, `score`, `words`, `meaning`, `wholePhrase`, and, when asked, `highlights` and `matchInfo` |
+| `highlightWords` | Present when the request sends `highlight.commonShare`: by `{field}.{variant}`, each word position's `position`, `idf`, and `common` ([common words](#highlights)) |
 | `matchDetails` | Present when the request asks for [match details](#match-details): the `words`, `omitted` words, field `fields` constants, and `settings` that the measures used |
 | `rewrites` | Present when wildcards or repair changed a word or would have: one entry per word with `variant`, `position` (its index in that variant's tokens), `typed`, `replacement`, `reason`, and `applied` ([wildcards and repair](#wildcards-and-repair)) |
 | `facets` | Present when the request names facets: one entry per facet, in request order, with its `field`, `values` (`value` and `count`) for a keyword or `ranges` (`key` and `count`), `min`, and `max` for a date or number, and `missing` ([Facets](#facets)) |
@@ -1481,14 +1632,14 @@ nothing to read costs nothing.
 | --- | --- | --- |
 | C1 | Commit log listing (durable tier) | The cached epoch was confirmed longer ago than the refresh interval |
 | C2 | Manifest (durable tier) | The epoch's manifest is not cached |
-| C3 | Each segment's metadata (`meta.bin`: partition directories, child map, permission index and string table, row group and span group offsets, and a delta's dictionary index), the shared dictionary index, and the synonym set | Not cached |
-| C4 | The dictionary blocks for the query's term keys: one shared block per key, plus one block per key in each delta segment; with match details, also the keys of each measured field variant | Not cached |
+| C3 | Each segment's metadata (`meta.bin`: partition directories, chunk map, permission index and string table, row group and span group offsets, and a delta's dictionary index), the shared dictionary index, and the synonym set | Not cached |
+| C4 | The dictionary blocks for the query's term keys: one shared block per key, plus one block per key in each delta segment; with match details, also the keys of each measured field variant; with `highlight.commonShare`, also the keys of each highlighted field variant | Not cached |
 | 1 | Posting lists of up to 32 KiB in full, and heads of longer lists (every list in full in a segment scored exhaustively); visibility data (the permission groups the claims name, filter columns, and tombstones); document ID map entries for pins; probed partition ranges of the binary signature matrix and their row map entries | Not cached |
 | 2 | Blocks of blocked lists that can still matter (none in a segment scored exhaustively); int8 rows of vector candidates | Not cached |
-| 2B | Child-unit blocks still unread for candidates that can reach θ | The breadth-bonus cap is greater than 0 and round 2 pruned such blocks |
+| 2B | Chunk-unit blocks still unread for candidates that can reach θ | The breadth-bonus cap is greater than 0 and round 2 pruned such blocks |
 | E | Posting blocks of each exact token that can hold a candidate's units, when not already fetched | `match` is `exactFirst`, `exactWordsFirst`, or `exact` |
-| 3 | Position groups (and their posting blocks, when not already fetched) for candidates in the phrase window; for a child-unit field, the group holding the best child, or every group whose block intersects the child range of a document with no best child | Phrase rescore is on and some positions-enabled variant has two or more query tokens (two or more distinct ones in `proximity` mode) |
-| 4 | Document store row groups for the returned page, one ranged read of `doc/rows.bin` each; with highlights, the span group of each hit's document or best child, one ranged read of `doc/spans.bin` or `doc/child-spans.bin` each, in parallel with its positions; with match details, the posting blocks and position groups of each measured word in each segment of the page, once for all its hits, and the word count and value span columns; with passages, the posting blocks, position groups, and span groups of the child range of each hit | Not cached |
+| 3 | Position groups (and their posting blocks, when not already fetched) for candidates in the phrase window; for a chunk-unit field, the group holding the best chunk ([Fusion](ranking.md#fusion)), or every group whose block intersects the chunk range of a document with no best chunk | Phrase rescore is on and some positions-enabled variant has two or more query tokens (two or more distinct ones in `proximity` mode) |
+| 4 | Document store row groups for the returned page, one ranged read of `doc/rows.bin` each; with highlights, the span group of each hit's document, one ranged read of `doc/spans.bin` each, in parallel with its positions; with chunks, the posting blocks, position groups, and span groups of the chunk range of each hit, the chunk rows of the chunk vector, and then the int8 rows of the hit's chunks; with match details, the posting blocks and position groups of each measured word in each segment of the page, once for all its hits, and the word count and value span columns; with `chunks.matchInfo`, the same reads after the chunks, also for the returned chunks | Not cached |
 
 The depth of the request sets how much rounds 1 and 2 read:
 

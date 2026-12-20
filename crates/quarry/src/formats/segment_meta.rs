@@ -14,7 +14,7 @@ use crate::formats::lexical::pairs::compare_utf16;
 use crate::manifest::segment_entry::SegmentKind;
 
 /// Whether a segment object belongs in the segment's metadata bundle: a delta segment's
-/// dictionary index, the child map, the audience strings and permission index, the row
+/// dictionary index, the chunk map, the audience strings and permission index, the row
 /// group and span group offsets, and vector partition directories. A base segment's
 /// dictionary index stays its own object, because queries use the epoch's shared
 /// dictionary instead and only the builder reads it.
@@ -25,13 +25,13 @@ pub fn is_meta_section(relative_key: &str, kind: SegmentKind) -> bool {
       .is_some_and(|field| !field.is_empty() && !field.contains('/'));
 
    (relative_key == "dict/index.bin" && kind == SegmentKind::Delta)
-      || relative_key == "children.bin"
+      || relative_key == "chunks.bin"
       || relative_key == "aud/strings.json"
       || relative_key == "aud/entries.bin"
       || relative_key == "aud/index.bin"
       || relative_key == "doc/offsets.bin"
       || relative_key == "doc/span-offsets.bin"
-      || relative_key == "doc/child-span-offsets.bin"
+      || relative_key == "doc/chunk-span-offsets.bin"
       || is_partition_directory
 }
 
@@ -115,7 +115,7 @@ mod tests {
    #[test]
    fn splits_sections() {
       let mut bytes = b"BSMB".to_vec();
-      let names = ["a.bin", "children.bin"];
+      let names = ["a.bin", "chunks.bin"];
       let bodies: [&[u8]; 2] = [b"xy", b"z"];
       let table: usize = names.iter().map(|name| 2 + name.len() + 8).sum();
       let mut offset = HEADER_SIZE + table;
@@ -137,9 +137,9 @@ mod tests {
       let sections = parse_segment_meta(&Bytes::from(bytes.clone())).unwrap();
 
       assert_eq!(&sections["a.bin"][..], b"xy");
-      assert_eq!(&sections["children.bin"][..], b"z");
+      assert_eq!(&sections["chunks.bin"][..], b"z");
 
-      assert_eq!(encode_segment_meta([("children.bin", &b"z"[..]), ("a.bin", &b"xy"[..])]), bytes);
+      assert_eq!(encode_segment_meta([("chunks.bin", &b"z"[..]), ("a.bin", &b"xy"[..])]), bytes);
 
       bytes.truncate(bytes.len() - 1);
       assert!(parse_segment_meta(&Bytes::from(bytes)).is_err());

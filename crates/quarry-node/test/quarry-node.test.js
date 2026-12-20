@@ -132,34 +132,35 @@ test('takes null as an empty position in documents and requests', async () => {
    assert.deepEqual(response.hits[0].highlights, [ { field: 'title', variant: 'exact', positions: [ 0, 2 ], words: [ 0, 2 ] } ]);
 });
 
-test('gives the best children of each hit as passages', async () => {
-   const schema = { fields: { body: { kind: 'text', unit: 'child', variants: { exact: { weight: 1.0, positions: true } } } } },
-         transaction = await quarry.beginReplace('passages', { schema });
+test('scores the chunks of each hit and gives the top ones', async () => {
+   const schema = { fields: { body: { kind: 'text', unit: 'chunk', variants: { exact: { weight: 1.0, positions: true } } } } },
+         transaction = await quarry.beginReplace('chunks', { schema });
 
    await transaction.upsert({
       id: 'guide',
-      children: [
+      chunks: [
          { key: 'p0', fields: { body: { exact: [ 'quiet', 'water' ] } } },
          { key: 'p1', fields: { body: { exact: [ 'ferry', 'to', 'the', 'harbor' ] } } },
          { key: 'p2', fields: { body: { exact: [ 'one', 'ferry' ] } } },
       ],
    });
    await transaction.commit();
-   await quarry.build('passages');
+   await quarry.build('chunks');
 
    const response = await quarry.search({
-      index: 'passages',
+      index: 'chunks',
       tokens: { exact: [ 'ferry', 'harbor' ] },
       highlight: {},
-      passages: { k: 1, prefer: { exact: [ 'harbor' ] } },
+      chunks: { return: 1, prefer: { exact: [ 'harbor' ] } },
    });
 
-   const passages = response.hits[0].passages;
+   const hit = response.hits[0];
 
-   assert.deepEqual([ passages.children, passages.matched, passages.best.length ], [ 3, 2, 1 ]);
-   assert.deepEqual(passages.best[0].child, { key: 'p1' });
-   assert.equal(passages.best[0].preferred, 1);
-   assert.deepEqual(passages.best[0].highlights, [
+   assert.deepEqual([ hit.chunkCount, hit.matchedChunks, hit.chunks.length ], [ 3, 2, 1 ]);
+   assert.equal(hit.chunks[0].key, 'p1');
+   assert.equal(hit.chunks[0].meaning, null);
+   assert.equal(hit.chunks[0].score, hit.chunks[0].words);
+   assert.deepEqual(hit.chunks[0].highlights, [
       { field: 'body', variant: 'exact', positions: [ 0, 3 ], words: [ 0, 1 ], forms: [ 'ferry', 'harbor' ] },
    ]);
 });

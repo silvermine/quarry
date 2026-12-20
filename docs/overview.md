@@ -65,7 +65,7 @@ Quarry does three things. These three things are the whole engine:
      retrieval over 1-bit signatures in IVF partitions, rescored with int8 vectors.
    * **Ranking.** It scores candidates, merges the lexical and vector lists with
      reciprocal rank fusion, boosts phrase matches, enforces per-document permissions,
-     collapses child entries such as passages into their parent documents, and returns a
+     collapses chunk entries such as passages into their parent documents, and returns a
      page of results in a stable order ([ranking](ranking.md)).
 
 Quarry is general-purpose. Every choice that is specific to a corpus (fields, ranking
@@ -164,7 +164,7 @@ collection, and scoring.
    3. **Round one.** The worker does all the reads of this round in parallel. It reads
       every short posting list in full, and only the head of each long posting list. It
       reads the visibility data of the segment: the permission index and the permission
-      groups that the claims of the caller name, filter columns, tombstones, and the child
+      groups that the claims of the caller name, filter columns, tombstones, and the chunk
       map. It reads the binary signatures and row map entries of the nearest vector
       partitions. The worker accumulates impacts into document scores and computes the
       floor θ: the score that a new document must beat to be in the results. It scans the
@@ -177,7 +177,7 @@ collection, and scoring.
       list of that segment whole instead.)
    5. **Collect.** The collector checks each candidate one time: the candidate must not be
       tombstoned, must pass every filter, and must be visible under the exact permission
-      predicate. The collector collapses child entries into their parent documents, so the
+      predicate. The collector collapses chunk entries into their parent documents, so the
       results are always distinct documents. The lexical list and the vector list are each
       cut to the depth of the request, and then merged with reciprocal rank fusion. By
       default, the depth is the larger of 100 and the end of the requested page; the
@@ -191,9 +191,9 @@ collection, and scoring.
       results at their fixed ranks.
    8. **Round four.** The worker reads the document-store rows for only the one page that
       it returns. It responds with ranked hits, plus counts of the storage reads that it
-      made. Each hit has its absolute rank, its best child for deep links, and its stored
-      fields. **Planned, not built:** a [query record](observability.md#query-records)
-      that describes the work done.
+      made. Each hit has its absolute rank, its stored fields, and, when the request asks,
+      its top chunks for deep links. **Planned, not built:** a
+      [query record](observability.md#query-records) that describes the work done.
 
 Every read inside a round is issued in parallel, and a round that has nothing to fetch
 costs nothing. A query runs a small, fixed number of dependent rounds against storage (the

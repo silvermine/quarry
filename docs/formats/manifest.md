@@ -47,7 +47,7 @@ for a hypothetical index of news articles.
    "synonyms": "sha256:4f0a…",                      // the synonym set queries use
    "stats": {
       "docCount": 999776,                            // live documents, tombstones excluded
-      "childCount": 4998510,                         // children of live documents
+      "chunkCount": 4998510,                         // chunks of live documents
       "fieldAvgLen": { "title.exact": 7.9, "content.exact": 88.3 }
    },
    "deletes": "deletes/2Ib1Zq0aB4cD8e2XzLr5hY7uNaF.bin",   // recent ID-delete and filter-delete versions
@@ -57,12 +57,12 @@ for a hypothetical index of news articles.
          "kind": "base",                             // "base" or "delta"
          "ordBase": 0,
          "docCount": 999700,                         // documents in the segment, tombstoned or not
-         "childCount": 4998100,
+         "chunkCount": 4998100,
          "impactScale": 41.7,                        // this segment: u8 impact = round(score × scale)
          "fieldStats": { "title.exact": { "tokens": 7897630, "units": 999700 } },
          "pairWords": { "content.pairs": [ "a", "and", "of", "the", "to" ] },   // common words per pair variant
          "meta": "meta.bin",                         // bundles the small objects marked below
-         "children": "children.bin",                 // bundled
+         "chunks": "chunks.bin",                     // bundled
          "idmap": "idmap.bin",
          "dict": { "index": "dict/index.bin", "blocks": "dict/blocks.bin", "terms": 3000000 },   // index its own object
          "postings": [ "post/0000.bin", "post/0001.bin" ],   // the dictionary's postFile indexes this list
@@ -72,7 +72,8 @@ for a hypothetical index of news articles.
             "chunkVector": {
                "rows": 4998100, "dims": 1024, "i8Dims": 256, "partitions": 768,
                "binary": "vec/chunkVector/binary.bin", "i8": "vec/chunkVector/i8.bin",
-               "rowmap": "vec/chunkVector/rowmap.bin", "partitionDir": "vec/chunkVector/partitions.bin"
+               "rowmap": "vec/chunkVector/rowmap.bin", "partitionDir": "vec/chunkVector/partitions.bin",
+               "chunkRows": "vec/chunkVector/chunk-rows.bin"
             }                                         // partitionDir bundled
          },
          "docstore": {
@@ -93,7 +94,7 @@ for a hypothetical index of news articles.
          "kind": "delta",
          "ordBase": 999700,
          "docCount": 120,
-         "childCount": 610,
+         "chunkCount": 610,
          "impactScale": 40.2,
          "idmap": "idmap.bin",
          "objects": { "idmap.bin": { "bytes": 2896, "crc64nvme": "q0Hk2mZ4yQ8=" } }
@@ -103,7 +104,7 @@ for a hypothetical index of news articles.
       "2Ia7Lk3oK0yJ6m1VnQx8pT5sRbE": {
          "key": "tombstones/2Ib1Zq0aB4cD8e2XzLr5hY7uNaF/2Ia7Lk3oK0yJ6m1VnQx8pT5sRbE.roar",
          "count": 44,                                // tombstoned documents in the segment
-         "childCount": 210                           // children of those documents
+         "chunkCount": 210                           // chunks of those documents
       }
    },
    "objects": {                                      // every object outside segments
@@ -161,7 +162,7 @@ of the example is complete: it has one entry for each of the epoch's
 | Key | Meaning |
 | --- | --- |
 | `docCount` | Live documents in the epoch, tombstoned documents excluded |
-| `childCount` | Children of live documents |
+| `chunkCount` | Chunks of live documents |
 | `fieldAvgLen` | Average token count per unit, keyed by field variant |
 
 ### Segment entries
@@ -172,21 +173,21 @@ of the example is complete: it has one entry for each of the epoch's
 | `kind` | `base` or `delta` |
 | `ordBase` | Added to a segment-local ordinal to get the index-wide ordinal ([ordinals](README.md#ordinals)) |
 | `docCount` | Documents in the segment, tombstoned or not |
-| `childCount` | Children in the segment, tombstoned or not |
+| `chunkCount` | Chunks in the segment, tombstoned or not |
 | `impactScale` | The segment's impact quantization scale ([impacts](lexical.md#impacts)) |
 | `fieldStats` | Per field variant: `tokens` (total tokens across the segment's units) and `units` (units in which the variant is non-empty) |
 | `pairWords` | The common words each [pair variant](../ranking.md#pair-terms) was built with, keyed by field variant, each list sorted. A base segment derives its own list. A delta records the list of its base. Queries form a segment's pair tokens from its own list |
 | `words` | The segment's [word list](word-list.md), present only when the schema has `wordList` |
 | `meta` | The [segment metadata](README.md#segment-metadata) bundle, which holds the objects that the builder bundles. The keys below still name those objects by their own keys, and a reader resolves them from the bundle |
-| `children` | The [child map](README.md#the-child-map-bscm) |
+| `chunks` | The [chunk map](README.md#the-chunk-map-bscm) |
 | `idmap` | The [document ID map](document-store.md#document-id-map-bsim) |
 | `dict` | The [dictionary](lexical.md#dictionary-index-bsdx): `index` (the dictionary index object, bundled in a delta segment and its own object in a base segment), `blocks` (the object holding every block), and `terms` (the number of entries across all blocks) |
 | `postings` | Posting files. A dictionary entry's posting file index is an index into this list |
 | `positions` | Position files. A dictionary entry's position file index is an index into this list |
 | `fast` | [Fast-value columns](fast-values.md), keyed by field |
-| `vectors` | Per vector field: `rows`, `dims`, `i8Dims`, `partitions`, and the `binary`, `i8`, `rowmap`, and `partitionDir` objects ([vectors](vectors.md)) |
+| `vectors` | Per vector field: `rows`, `dims`, `i8Dims`, `partitions`, and the `binary`, `i8`, `rowmap`, and `partitionDir` objects, and for a chunk-unit field the `chunkRows` object ([vectors](vectors.md)) |
 | `docstore` | The [document store](document-store.md#row-groups): `rowsPerGroup`; `groups`, the number of row groups; `rows`, the object holding every group; and `offsets`, the [row group offsets](document-store.md#row-group-offsets-bsro) giving each group's byte range in `rows`. Each group's ordinal range follows from its number |
-| `spans`, `childSpans` | The [character spans](document-store.md#spans-bssn) of document-unit and of child-unit text fields, when the schema keeps spans for any: `unitsPerGroup`; `groups`, the number of span groups; `fields`, the `{field}.{variant}` names in the order that each unit lists them; `data`, the object holding every group; and `offsets`, giving each group's byte range in `data` |
+| `spans`, `chunkSpans` | The [character spans](document-store.md#spans-bssn) of document-unit and of chunk-unit text fields, when the schema keeps spans for any: `unitsPerGroup`; `groups`, the number of span groups; `fields`, the `{field}.{variant}` names in the order that each unit lists them; `data`, the object holding every group; and `offsets`, giving each group's byte range in `data` |
 | `audiences` | The [permission](permissions.md) `index`, `groups`, and `strings` objects, and `entries`, the [entry map](permissions.md#access-entries), when the index has access entries |
 | `source` | The [source rows](document-store.md#source-rows) in ordinal order: `rowGroups`, each with `key`, `fromOrd`, and `toOrd`. They are on the durable tier only |
 | `objects` | Length (`bytes`) and checksum (`crc64nvme`) of every object in the segment, keyed by its path. Bundled keys are sections of `meta.bin`, not objects, so the table lists `meta.bin` in their place |
@@ -197,7 +198,7 @@ The key of each entry in `tombstones` is a segment identifier. Each entry holds:
 
    * `key`: the [tombstone file](tombstones.md).
    * `count`: the number of tombstoned documents in that segment.
-   * `childCount`: the number of children that those documents have.
+   * `chunkCount`: the number of chunks that those documents have.
 
 A segment without an entry has no tombstones.
 
@@ -235,10 +236,10 @@ objects:
 
    * Every top-level key in the example is required except `settings`, `analysis`,
      `synonyms`, `deletes`, `tombstones`, and `sharedDictionary`.
-   * A segment entry requires `id`, `kind`, `ordBase`, `docCount`, `childCount`,
+   * A segment entry requires `id`, `kind`, `ordBase`, `docCount`, `chunkCount`,
      `impactScale`, `idmap`, and `objects`. Every other segment key names a structure, and
      a segment entry that omits a key has none of that structure. For example, a segment
-     with no child-unit fields omits `children`, a segment with no vector fields omits
+     with no chunk-unit fields omits `chunks`, a segment with no vector fields omits
      `vectors`, and a segment with no text postings omits `postings` and `positions`. The
      builder writes `meta`, `dict`, and `docstore` for every segment. A segment with no
      terms has a `dict` of 0 `terms`. If a segment entry has no `meta`, a reader reads
@@ -269,8 +270,8 @@ objects:
 
    * `docCount` is the sum of the segments' `docCount` minus the sum of the tombstone
      entries' `count`.
-   * `childCount` is the sum of the segments' `childCount` minus the sum of the tombstone
-     entries' `childCount`.
+   * `chunkCount` is the sum of the segments' `chunkCount` minus the sum of the tombstone
+     entries' `chunkCount`.
    * Each `fieldAvgLen` value is the sum of the segments' `fieldStats` `tokens` for that
      field variant divided by the sum of their `units`. A field variant with no units has
      an average length of 1.

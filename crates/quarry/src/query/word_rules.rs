@@ -32,7 +32,7 @@ async fn plan_rule(
          let documents = list
             .ordinals()
             .iter()
-            .map(|&ordinal| if term.unit == Unit::Child { segment.get_document_of_child(ordinal) } else { ordinal })
+            .map(|&ordinal| if term.unit == Unit::Chunk { segment.get_document_of_chunk(ordinal) } else { ordinal })
             .collect();
 
          (term, documents)
@@ -121,7 +121,7 @@ pub(crate) fn list_word_forms(tokens: &Tokens) -> Vec<Tokens> {
 }
 
 /// List, per segment, the documents that hold a word in any of its forms, in any searched
-/// field or its children, as the index stores them.
+/// field or its chunks, as the index stores them.
 async fn list_holders(
    segments: &[Arc<SegmentState>],
    schema: &IndexSchema,
