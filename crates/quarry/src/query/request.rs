@@ -952,6 +952,7 @@ fn resolve_match_details(
    fields: &[String],
    word_lists: &[WordList],
    tokens: &Tokens,
+   searched_tokens: &Tokens,
 ) -> Result<Option<MatchDetails>> {
    let is_on_hits = request.match_details.is_some();
    let is_on_chunks = request.chunks.as_ref().is_some_and(|chunks| chunks.match_info);
@@ -985,7 +986,7 @@ fn resolve_match_details(
       (Some(max_words), Some(rank_by)) => {
          let spans = resolve_token_spans(input.spans.as_ref(), tokens)?;
 
-         Some(resolve_word_limit(max_words, rank_by, spans, schema, tokens)?)
+         Some(resolve_word_limit(max_words, rank_by, spans, schema, searched_tokens)?)
       }
       _ => return Err(invalid("matchDetails needs maxWords and rankBy together")),
    };
@@ -1042,7 +1043,7 @@ fn resolve_word_limit(
    rank_by: &str,
    spans: IndexMap<String, SpanList>,
    schema: &IndexSchema,
-   tokens: &Tokens,
+   searched_tokens: &Tokens,
 ) -> Result<WordLimit> {
    let is_known = |field: &str, variant: &str| schema.as_text(field).is_some_and(|text| text.variants.contains_key(variant));
    let Some((field, variant)) = rank_by.rsplit_once('.').filter(|(field, variant)| is_known(field, variant)) else {
@@ -1053,8 +1054,8 @@ fn resolve_word_limit(
       return Err(invalid(format!("matchDetails.maxWords must be an integer from 1 to {MAX_MATCH_DETAIL_WORDS}")));
    }
 
-   if !tokens.contains_key(variant) {
-      return Err(invalid(format!("matchDetails.rankBy names a variant the request sends no tokens for: {variant}")));
+   if searched_tokens.get(variant).is_none_or(Vec::is_empty) {
+      return Err(invalid(format!("matchDetails.rankBy names a variant the request searches no tokens for: {variant}")));
    }
 
    Ok(WordLimit { max_words: max_words as usize, field: field.to_string(), variant: variant.to_string(), spans })
@@ -2018,7 +2019,8 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       check_recency_rule(schema, rule).map_err(invalid)?;
    }
 
-   let match_details = resolve_match_details(request, schema, &fields, &word_lists, &tokens)?;
+   let searched_tokens = if match_mode == MatchMode::Exact { &exact_tokens } else { &tokens };
+   let match_details = resolve_match_details(request, schema, &fields, &word_lists, &tokens, searched_tokens)?;
    let chunks = resolve_chunks(request, &tokens, k)?;
    let rule = request.recency.as_ref().or(defaults.recency.as_ref());
    let recency = rule.map(RecencyOptions::from_rule).or_else(|| schema.adjustments.recency.as_ref().map(RecencyOptions::from_adjustment));

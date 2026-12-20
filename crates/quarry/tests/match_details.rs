@@ -228,6 +228,20 @@ async fn match_details_need_text_fields_and_a_whole_word_limit() {
 
       assert!(engine.search(serde_json::from_value(request).unwrap()).await.is_err(), "{details}");
    }
+
+   let variant_engine = build_two_segments().await;
+   let no_exact = json!({ "exact": [ null ], "stem": [ "ferry" ] });
+   let both = json!({ "exact": [ "running", "fast" ], "stem": [ "run", "fast" ] });
+
+   for mut request in [
+      json!({ "tokens": no_exact, "matchDetails": { "maxWords": 1, "rankBy": "title.exact" } }),
+      json!({ "tokens": no_exact, "matchDetails": { "maxWords": 1, "rankBy": "title.exact", "spans": { "stem": [ [ 0, 5 ] ] } } }),
+      json!({ "match": "exact", "tokens": both, "fields": [ "title" ], "matchDetails": { "maxWords": 1, "rankBy": "title.stem" } }),
+   ] {
+      request["index"] = json!("test");
+
+      assert!(variant_engine.search(serde_json::from_value(request.clone()).unwrap()).await.is_err(), "{request}");
+   }
 }
 
 #[tokio::test]
@@ -253,11 +267,11 @@ fn get_variant_schema() -> Value {
          "title": {
             "kind": "text",
             "variants": {
-               "exact": { "weight": 1.0, "positions": true, "wordCounts": true },
+               "exact": { "weight": 1.0, "positions": true, "wordCounts": true, "exact": true },
                "stem": { "weight": 1.0, "positions": true },
             },
          },
-         "body": { "kind": "text", "unit": "chunk", "variants": { "exact": { "weight": 1.0, "positions": true } } },
+         "body": { "kind": "text", "unit": "chunk", "variants": { "exact": { "weight": 1.0, "positions": true, "exact": true } } },
       },
    })
 }
