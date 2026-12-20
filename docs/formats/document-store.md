@@ -177,6 +177,15 @@ A zigzag varint holds the signed delta *d* as the unsigned varint
 (*d* << 1) ^ (*d* >> 63). Spans can overlap or go back, so a delta can be negative. A
 reader rejects a span outside 0 to 2,147,483,647.
 
+A group has no index of its units, so a reader finds the list of a unit only by reading
+every list before it. A chunk-unit group can hold tens of thousands of spans, and a page
+reads several units of each group. Thus a query reader reads a group one time when the
+reader loads the group, and keeps the offset of each list with the group in the memory
+cache. The reader then decodes only the lists that a highlight needs. The reader checks
+the spans of a list when it decodes the list. A group with more units than
+`unitsPerGroup`, with more lists than its bytes can hold (each list takes at least one
+byte), or with bytes after its last list, is corrupt data.
+
 ## Document ID map (BSIM)
 
 After the [file header](README.md#file-header) (record count = documents in the segment),

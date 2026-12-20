@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use bytes::Bytes;
 use futures::future::try_join_all;
 use indexmap::IndexMap;
 use serde::Serialize;
@@ -12,6 +11,7 @@ use serde::Serialize;
 use crate::errors::Result;
 use crate::formats::document_store::Tokens;
 use crate::formats::lexical::term_key::get_term_key;
+use crate::formats::spans::SpanGroup;
 use crate::formats::token_position::{list_distinct_word_indexes, list_distinct_words, TokenPosition};
 use crate::query::highlight::{build_highlight, list_highlight_fields, Highlight, HighlightField};
 use crate::query::idf::get_idf;
@@ -206,7 +206,7 @@ pub struct PassageReads<'a> {
 
    /// Each read's document frequency and postings, `None` when the segment lacks the term.
    postings: Vec<Option<(u32, SelectedPostings)>>,
-   groups: HashMap<u32, Arc<Bytes>>,
+   groups: HashMap<u32, Arc<SpanGroup>>,
 }
 
 /// List the terms to read for a hit: the chunk-unit terms of the plan, then the terms of

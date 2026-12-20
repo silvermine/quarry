@@ -30,6 +30,7 @@ use crate::formats::lexical::postings::{
 use crate::formats::permissions::{AttributeSpec, BitmapRange, PermissionIndex};
 use crate::formats::roaring::{decode_roaring, TombstoneSet};
 use crate::formats::segment_meta::parse_segment_meta;
+use crate::formats::spans::SpanGroup;
 use crate::formats::vectors::{parse_partition_directory, parse_row_map, PartitionDirectory, RowOwner};
 use crate::manifest::segment_entry::{SegmentEntry, SpansRef, VectorFieldRecord};
 use crate::metrics::read_context::record_read;
@@ -66,6 +67,11 @@ fn downcast<T: Any + Send + Sync>(object: CachedObject) -> Result<Arc<T>> {
 /// Get a cached object of a known type, if it is cached.
 fn get_cached<T: Any + Send + Sync>(cache: &LruCache<CachedObject>, key: &str) -> Option<Arc<T>> {
    cache.get(key).and_then(|object| object.downcast::<T>().ok())
+}
+
+/// The cache key of a parsed span group.
+fn get_span_group_key(object_key: &str, index: u32) -> String {
+   format!("{object_key}#{index}:spans")
 }
 
 /// Load and cache an object once, however many callers ask concurrently.
@@ -611,17 +617,22 @@ impl SegmentReader {
       }
    }
 
-   /// The span group that holds a unit, as stored: a document's for `spans`, or a chunk's,
-   /// by chunk ordinal, for `chunkSpans`. Readers keep only the unit they need.
-   pub async fn get_span_group(&self, store: &SpansRef, unit: u32) -> Result<Arc<Bytes>> {
+   /// The span group that holds a unit: a document's for `spans`, or a chunk's, by chunk
+   /// ordinal, for `chunkSpans`, parsed with the offset of each list, as the memory cache
+   /// keeps it.
+   pub async fn get_span_group(&self, store: &SpansRef, unit: u32) -> Result<Arc<SpanGroup>> {
       let index = (unit / store.units_per_group) as usize;
       let (key, start, end) = self.get_group_range(&store.data, &store.offsets, index).await?;
 
-      get_or_load(&self.cache, &format!("{key}#{index}"), || async {
-         let bytes = self.store.get(&key, to_range(start, end - start)).await?;
-         let size = bytes.len() as u64;
+      get_or_load(&self.cache, &get_span_group_key(&key, index as u32), || async {
+         let group = SpanGroup::parse(
+            self.store.get(&key, to_range(start, end - start)).await?,
+            store.fields.len(),
+            store.units_per_group as usize,
+         )?;
+         let size = group.byte_length() as u64;
 
-         Ok((bytes, size))
+         Ok((group, size))
       })
       .await
    }
@@ -629,7 +640,7 @@ impl SegmentReader {
    /// The span groups that hold the units from `start` to before `end`, by group index.
    /// The groups are adjacent in their object, so each run of groups not yet cached is
    /// one ranged read, and each group is cached as `get_span_group` caches it.
-   pub async fn get_span_groups(&self, store: &SpansRef, start: u32, end: u32) -> Result<Vec<(u32, Arc<Bytes>)>> {
+   pub async fn get_span_groups(&self, store: &SpansRef, start: u32, end: u32) -> Result<Vec<(u32, Arc<SpanGroup>)>> {
       if start >= end {
          return Ok(Vec::new());
       }
@@ -646,7 +657,7 @@ impl SegmentReader {
       let mut runs: Vec<Vec<u32>> = Vec::new();
 
       for index in first..=last {
-         match get_cached::<Bytes>(&self.cache, &format!("{key}#{index}")) {
+         match get_cached::<SpanGroup>(&self.cache, &get_span_group_key(&key, index)) {
             Some(cached) => found.push((index, cached)),
             None => match runs.last_mut() {
                Some(run) if run.last() == Some(&(index - 1)) => run.push(index),
@@ -668,9 +679,10 @@ impl SegmentReader {
                let (group_start, group_end) = get_range(index)?;
                // A copy: a slice would keep the buffer of the whole read alive while the
                // cache counts only the group's bytes.
-               let group = Arc::new(Bytes::copy_from_slice(&bytes[(group_start - run_start) as usize..(group_end - run_start) as usize]));
+               let copy = Bytes::copy_from_slice(&bytes[(group_start - run_start) as usize..(group_end - run_start) as usize]);
+               let group = Arc::new(SpanGroup::parse(copy, store.fields.len(), store.units_per_group as usize)?);
 
-               self.cache.set(&format!("{key}#{index}"), group.clone() as CachedObject, group.len() as u64);
+               self.cache.set(&get_span_group_key(key, index), group.clone() as CachedObject, group.byte_length() as u64);
                groups.push((index, group));
             }
 
@@ -1035,14 +1047,14 @@ mod tests {
       let middle = reader.get_span_group(&store, store.units_per_group).await.unwrap();
       let before = cache.get_stats().bytes;
       let groups = reader.get_span_groups(&store, 0, entry.chunk_count).await.unwrap();
-      let read: Vec<&Arc<Bytes>> = groups.iter().filter(|(index, _)| *index != 1).map(|(_, group)| group).collect();
+      let read: Vec<&Arc<SpanGroup>> = groups.iter().filter(|(index, _)| *index != 1).map(|(_, group)| group).collect();
 
       assert!(groups.len() >= 4);
       assert!(groups.iter().any(|(index, group)| *index == 1 && Arc::ptr_eq(group, &middle)));
 
       // Each group read owns a buffer of its own length, so the cache counts what it holds.
-      assert!(read.iter().all(|group| group.is_unique()));
-      assert_eq!(cache.get_stats().bytes - before, read.iter().map(|group| group.len() as u64).sum::<u64>());
+      assert!(read.iter().all(|group| group.is_buffer_unique()));
+      assert_eq!(cache.get_stats().bytes - before, read.iter().map(|group| group.byte_length() as u64).sum::<u64>());
    }
 
    #[tokio::test]

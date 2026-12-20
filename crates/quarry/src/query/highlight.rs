@@ -9,14 +9,13 @@ use serde::Serialize;
 
 use crate::errors::Result;
 use crate::formats::document_store::Tokens;
-use crate::formats::spans::pick_spans;
+use crate::formats::spans::SpanGroup;
 use crate::formats::token_position::list_distinct_word_indexes;
 use crate::formats::token_position::TokenPosition;
 use crate::manifest::segment_entry::SpansRef;
 use crate::query::phrase::{get_candidate_range, get_positioned_field, list_word_positions, OrdinalRange, PhraseCandidate};
 use crate::query::segment_state::SegmentState;
 use crate::schema::index_schema::{IndexSchema, Unit};
-use bytes::Bytes;
 
 /// The positions of the query's words in one field variant of a hit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -102,7 +101,7 @@ pub(crate) fn build_highlight(
    mut matches: Vec<(u32, u32, usize)>,
    request: &[TokenPosition],
    with_forms: bool,
-   group: Option<(&Bytes, u32)>,
+   group: Option<(&SpanGroup, u32)>,
 ) -> Result<Option<Highlight>> {
    if matches.is_empty() {
       return Ok(None);
@@ -115,9 +114,7 @@ pub(crate) fn build_highlight(
    let words: Vec<u32> = matches.iter().map(|(_, word, _)| *word).collect();
    let forms = with_forms.then(|| matches.iter().map(|&(_, word, form)| request[word as usize].tokens()[form].clone()).collect());
    let spans = match (field.spans, group) {
-      (Some((store, index)), Some((group, unit))) => {
-         pick_spans(group, store.fields.len(), (unit % store.units_per_group) as usize, index, &positions)?
-      }
+      (Some((store, index)), Some((group, unit))) => group.pick_spans((unit % store.units_per_group) as usize, index, &positions)?,
       _ => None,
    };
 

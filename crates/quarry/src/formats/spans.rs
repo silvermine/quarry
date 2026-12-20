@@ -4,6 +4,7 @@
 
 use std::fmt::Write;
 
+use bytes::Bytes;
 use indexmap::IndexMap;
 
 use crate::errors::{QuarryError, Result};
@@ -85,27 +86,80 @@ pub fn encode_span_group(units: &[Vec<Option<&SpanList>>]) -> Vec<u8> {
    writer.into_bytes()
 }
 
-/// Read the `field`th list of unit `unit` in a group, calling `visit` with each span in
-/// position order; the lists before it are read and dropped. Returns the list's length,
-/// 0 when the unit has no spans for the field variant.
-fn visit_list(bytes: &[u8], field_count: usize, unit: usize, field: usize, mut visit: impl FnMut(Span)) -> Result<usize> {
-   let header = read_header(bytes, Magic::Spans)?;
-   let mut reader = ByteReader::at(bytes, HEADER_SIZE);
-   let corrupt = |message: String| QuarryError::CorruptData(format!("span group: {message}"));
-   let wanted = unit * field_count + field;
+/// A span group, with the byte offset of each list, found once when the group is loaded,
+/// so that a highlight reads only the list it needs and not every list before that list.
+#[derive(Debug, Clone)]
+pub struct SpanGroup {
+   bytes: Bytes,
+   field_count: usize,
 
-   if unit >= header.record_count as usize || field >= field_count {
-      return Err(corrupt(format!("no list {field} of unit {unit}")));
+   /// The offset of list `unit` × `field_count` + `field`, for each list of the group.
+   list_starts: Vec<u32>,
+}
+
+impl SpanGroup {
+   /// Find where each list of a group starts. A group holds at most `units_per_group`
+   /// units, each list takes at least one byte, and the last list ends at the end of the
+   /// group, so any other group is corrupt data. The spans of a list are checked when a
+   /// highlight reads them.
+   pub fn parse(bytes: Bytes, field_count: usize, units_per_group: usize) -> Result<SpanGroup> {
+      let corrupt = |message: &str| QuarryError::CorruptData(format!("span group: {message}"));
+      let header = read_header(&bytes, Magic::Spans)?;
+      let units = header.record_count as usize;
+      let lists = units.saturating_mul(field_count);
+
+      if units > units_per_group {
+         return Err(corrupt(&format!("{units} units, more than the {units_per_group} of a group")));
+      }
+
+      if lists > bytes.len().saturating_sub(HEADER_SIZE) {
+         return Err(corrupt("more lists than its bytes can hold"));
+      }
+
+      let mut list_starts = Vec::with_capacity(lists);
+      let mut reader = ByteReader::at(&bytes, HEADER_SIZE);
+
+      for _ in 0..lists {
+         list_starts.push(reader.position() as u32);
+
+         let count = read_count(&mut reader)?;
+
+         for _ in 0..count {
+            if reader.read_varint()? != 0 {
+               reader.read_varint()?;
+            }
+         }
+      }
+
+      if reader.remaining() != 0 {
+         return Err(corrupt("bytes after the last list"));
+      }
+
+      Ok(SpanGroup { bytes, field_count, list_starts })
    }
 
-   for list in 0..=wanted {
-      let count = reader.read_varint()? as usize;
-      let mut previous = 0_i64;
+   /// Whether the group holds the only handle to its bytes, so that no larger buffer stays
+   /// alive behind it.
+   #[cfg(test)]
+   pub(crate) fn is_buffer_unique(&self) -> bool {
+      self.bytes.is_unique()
+   }
 
-      // Each span takes at least one byte.
-      if count > reader.remaining() {
-         return Err(corrupt("a count runs past the end".to_string()));
-      }
+   /// What the group takes in memory.
+   pub fn byte_length(&self) -> usize {
+      self.bytes.len() + (4 * self.list_starts.len())
+   }
+
+   /// Read the `field`th list of unit `unit`, calling `visit` with each span in position
+   /// order. Returns the list's length, 0 when the unit has no spans for the field variant.
+   fn visit_list(&self, unit: usize, field: usize, mut visit: impl FnMut(Span)) -> Result<usize> {
+      let corrupt = |message: String| QuarryError::CorruptData(format!("span group: {message}"));
+      let Some(&start) = self.list_starts.get(unit * self.field_count + field).filter(|_| field < self.field_count) else {
+         return Err(corrupt(format!("no list {field} of unit {unit}")));
+      };
+      let mut reader = ByteReader::at(&self.bytes, start as usize);
+      let count = read_count(&mut reader)?;
+      let mut previous = 0_i64;
 
       for _ in 0..count {
          let length = reader.read_varint()?;
@@ -124,54 +178,60 @@ fn visit_list(bytes: &[u8], field_count: usize, unit: usize, field: usize, mut v
             }
          };
 
-         if list == wanted {
-            visit(span);
-         }
+         visit(span);
       }
 
-      if list == wanted {
-         return Ok(count);
-      }
+      Ok(count)
    }
 
-   unreachable!("the loop returns at the wanted list")
+   /// One unit's spans for the `field`th field variant of the group, empty when it has none.
+   #[cfg(test)]
+   fn list_spans(&self, unit: usize, field: usize) -> Result<SpanList> {
+      let mut spans = SpanList::new();
+
+      self.visit_list(unit, field, |span| spans.push(span))?;
+      Ok(spans)
+   }
+
+   /// The spans at ascending `positions` of one unit's list, or `None` when the unit has
+   /// no spans for the field variant. Only the wanted spans are kept.
+   pub fn pick_spans(&self, unit: usize, field: usize, positions: &[u32]) -> Result<Option<Vec<[u32; 2]>>> {
+      let mut picked = Vec::with_capacity(positions.len());
+      let mut wanted = positions.iter().copied().peekable();
+      let mut index = 0_u32;
+      let mut is_missing = false;
+      let count = self.visit_list(unit, field, |span| {
+         if wanted.next_if_eq(&index).is_some() {
+            match span {
+               Some(span) => picked.push(span),
+               None => is_missing = true,
+            }
+         }
+         index += 1;
+      })?;
+
+      if count == 0 {
+         return Ok(None);
+      }
+
+      if is_missing || picked.len() != positions.len() {
+         return Err(QuarryError::CorruptData("a highlighted position has no span".to_string()));
+      }
+
+      Ok(Some(picked))
+   }
 }
 
-/// One unit's spans for the `field`th field variant of a group, empty when it has none.
-#[cfg(test)]
-fn list_spans(bytes: &[u8], field_count: usize, unit: usize, field: usize) -> Result<SpanList> {
-   let mut spans = SpanList::new();
+/// Read the count of a list, which cannot be more than the bytes left, as each span takes
+/// at least one byte.
+fn read_count(reader: &mut ByteReader<'_>) -> Result<usize> {
+   let count = reader.read_varint()? as usize;
 
-   visit_list(bytes, field_count, unit, field, |span| spans.push(span))?;
-   Ok(spans)
-}
-
-/// The spans at ascending `positions` of one unit's list, or `None` when the unit has no
-/// spans for the field variant. Only the wanted spans are kept.
-pub fn pick_spans(bytes: &[u8], field_count: usize, unit: usize, field: usize, positions: &[u32]) -> Result<Option<Vec<[u32; 2]>>> {
-   let mut picked = Vec::with_capacity(positions.len());
-   let mut wanted = positions.iter().copied().peekable();
-   let mut index = 0_u32;
-   let mut is_missing = false;
-   let count = visit_list(bytes, field_count, unit, field, |span| {
-      if wanted.next_if_eq(&index).is_some() {
-         match span {
-            Some(span) => picked.push(span),
-            None => is_missing = true,
-         }
-      }
-      index += 1;
-   })?;
-
-   if count == 0 {
-      return Ok(None);
+   if count > reader.remaining() {
+      return Err(QuarryError::CorruptData("span group: a count runs past the end".to_string()));
    }
 
-   if is_missing || picked.len() != positions.len() {
-      return Err(QuarryError::CorruptData("a highlighted position has no span".to_string()));
-   }
-
-   Ok(Some(picked))
+   Ok(count)
 }
 
 impl JsJson for Span {
@@ -195,20 +255,51 @@ mod tests {
       let body: SpanList = vec![Some([MAX_SPAN_OFFSET - 2, MAX_SPAN_OFFSET]), Some([0, 0])];
       let units = vec![vec![Some(&title), None], vec![None, Some(&body)]];
       let bytes = encode_span_group(&units);
+      let group = SpanGroup::parse(Bytes::from(bytes.clone()), 2, UNITS_PER_GROUP).unwrap();
 
       assert_eq!(&bytes[..4], b"BSSN");
-      assert_eq!(list_spans(&bytes, 2, 0, 0).unwrap(), title);
-      assert_eq!(list_spans(&bytes, 2, 0, 1).unwrap(), SpanList::new());
-      assert_eq!(list_spans(&bytes, 2, 1, 1).unwrap(), body);
-      assert_eq!(pick_spans(&bytes, 2, 0, 0, &[2, 4]).unwrap(), Some(vec![[9, 12], [4, 6]]));
-      assert_eq!(pick_spans(&bytes, 2, 0, 1, &[0]).unwrap(), None);
-      assert!(pick_spans(&bytes, 2, 0, 0, &[1]).is_err());
-      assert!(list_spans(&bytes, 2, 2, 0).is_err());
-      assert!(list_spans(&bytes[..bytes.len() - 1], 2, 1, 1).is_err());
+      assert_eq!(group.list_spans(0, 0).unwrap(), title);
+      assert_eq!(group.list_spans(0, 1).unwrap(), SpanList::new());
+      assert_eq!(group.list_spans(1, 1).unwrap(), body);
+      assert_eq!(group.pick_spans(0, 0, &[2, 4]).unwrap(), Some(vec![[9, 12], [4, 6]]));
+      assert_eq!(group.pick_spans(0, 1, &[0]).unwrap(), None);
+      assert!(group.pick_spans(0, 0, &[1]).is_err());
+      assert!(group.list_spans(2, 0).is_err());
+      assert!(group.list_spans(0, 2).is_err());
+      assert!(SpanGroup::parse(Bytes::from(bytes[..bytes.len() - 1].to_vec()), 2, UNITS_PER_GROUP).is_err());
+      assert_eq!(group.byte_length(), bytes.len() + 16);
 
       let mut json = String::new();
 
       title.write_js_json(&mut json);
       assert_eq!(json, serde_json::to_string(&title).unwrap());
+   }
+
+   fn get_corrupt_reason(bytes: Vec<u8>, units_per_group: usize) -> String {
+      match SpanGroup::parse(Bytes::from(bytes), 1, units_per_group) {
+         Err(QuarryError::CorruptData(reason)) => reason,
+         other => panic!("expected corrupt data, got {other:?}"),
+      }
+   }
+
+   #[test]
+   fn refuses_a_group_whose_header_or_length_is_damaged() {
+      let title: SpanList = vec![Some([0, 8])];
+      let bytes = encode_span_group(&[vec![Some(&title)], vec![None]]);
+      let with_count = |count: u32| {
+         let mut damaged = bytes.clone();
+
+         damaged[8..12].copy_from_slice(&count.to_le_bytes());
+         damaged
+      };
+      let mut longer = bytes.clone();
+
+      longer.push(0);
+
+      // A record count the bytes cannot hold is refused before anything is allocated.
+      assert!(get_corrupt_reason(with_count(u32::MAX), usize::MAX).contains("more lists than its bytes can hold"));
+      assert!(get_corrupt_reason(with_count(129), UNITS_PER_GROUP).contains("129 units, more than the 128 of a group"));
+      assert!(get_corrupt_reason(longer, UNITS_PER_GROUP).contains("bytes after the last list"));
+      assert!(SpanGroup::parse(Bytes::from(bytes), 1, UNITS_PER_GROUP).is_ok());
    }
 }
