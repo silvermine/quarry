@@ -1,6 +1,6 @@
 //! The gc host: runs garbage collection, with the serving-tier sweep, for the index its
-//! event names, or for every index, and returns the collection records
-//! (docs/garbage-collection.md).
+//! event names, or for every index. It returns the collection record of one index, or a
+//! summary of a run over every index (docs/run-modes.md#the-gc-host).
 //!
 //! The event is `{index}`, or anything else, such as a scheduled event, which collects
 //! every index with a folder under `indexes/`. A run deletes nothing for an index that
@@ -86,18 +86,22 @@ impl GcHost {
       };
       let remaining = || deadline.duration_since(SystemTime::now()).unwrap_or(Duration::ZERO);
       let (records, outcome) = self.collect_every(cursor, remaining).await.map_err(log_and_fail("gc", None))?;
-      let records = Value::Array(records);
 
-      println!("{records}");
+      println!("{}", serde_json::to_string(&records).unwrap_or_default());
 
-      finish(records, outcome, "garbage collection")
+      finish(&records, outcome, "garbage collection", "bytesFreed")
    }
 }
 
 #[cfg(test)]
 mod tests {
+   use std::time::UNIX_EPOCH;
+
    use lambda_runtime::Context;
+   use quarry::producer::producer::Producer;
+   use quarry::schema::index_schema::parse_index_schema;
    use quarry::storage::create_with_confirmation::create_with_confirmation;
+   use quarry::testing::fixed_clock::FixedClock;
    use quarry::testing::memory_blob_store::MemoryBlobStore;
    use serde_json::json;
 
@@ -105,6 +109,7 @@ mod tests {
    use crate::testing::{take_lines, BrokenStore};
 
    const AMPLE: Duration = Duration::from_secs(900);
+   const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
 
    /// A host over in-memory tiers that hold a claim for each of `indexes`, and for each
    /// of `broken` a log entry that is not a manifest, which fails that index's run.
@@ -118,6 +123,27 @@ mod tests {
       }
 
       GcHost::over(durable, Arc::new(MemoryBlobStore::new()), false)
+   }
+
+   /// What the host returns for a scheduled event, with ample time.
+   async fn collect_with_ample_time(host: &GcHost) -> Value {
+      let mut context = Context::default();
+
+      context.deadline = (SystemTime::now() + AMPLE).duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+      host.handle(LambdaEvent::new(Value::Null, context)).await.unwrap()
+   }
+
+   /// The bytes that the tiers hold.
+   async fn count_stored_bytes(tiers: &[&MemoryBlobStore]) -> usize {
+      let mut total = 0;
+
+      for tier in tiers {
+         for key in tier.list_keys() {
+            total += tier.get(&key, None).await.unwrap().len();
+         }
+      }
+
+      total
    }
 
    fn list_collected(records: &[Value]) -> Vec<&str> {
@@ -163,6 +189,48 @@ mod tests {
       assert!(records[1]["error"].is_string());
       assert_eq!(failed, ["books"]);
       assert_eq!(take_lines(), [json!({ "failed": "gc", "indexId": "books", "error": records[1]["error"] })]);
+   }
+
+   #[tokio::test]
+   async fn a_run_over_every_index_returns_a_result_that_does_not_grow_with_the_indexes() {
+      let run = |count: usize| async move {
+         let names: Vec<String> = (0..count).map(|at| format!("index-{at:03}")).collect();
+
+         collect_with_ample_time(&make_host(&names.iter().map(String::as_str).collect::<Vec<_>>(), &[]).await).await
+      };
+
+      assert_eq!(run(2).await, json!({ "indexes": 2, "bytesFreed": 0 }));
+      assert_eq!(run(40).await, json!({ "indexes": 40, "bytesFreed": 0 }));
+   }
+
+   #[tokio::test]
+   async fn a_summary_adds_up_the_bytes_that_the_runs_freed() {
+      let clock = Arc::new(FixedClock::new(1_800_000_000_000));
+      let durable = Arc::new(MemoryBlobStore::with_storage_time(clock.clone()));
+      let serving = Arc::new(MemoryBlobStore::with_storage_time(clock.clone()));
+      let options = EngineOptions { clock: Some(clock.clone()), ..EngineOptions::new(durable.clone(), serving.clone()) };
+      let engine = Engine::new(options);
+      let schema = parse_index_schema(json!({ "fields": { "tag": { "kind": "keyword" } } })).unwrap();
+
+      for index in ["articles", "notes"] {
+         let mut transaction = Producer::new(durable.clone()).begin_replace(index, Some(schema.clone()), Some(1)).await.unwrap();
+         let claim = format!("indexes/{index}/claims/000000000001-a.json");
+
+         transaction.upsert_value(&json!({ "id": "a", "fields": { "tag": [ "x" ] } }), Some(1)).unwrap();
+         transaction.commit().await.unwrap();
+         engine.build(index).await.unwrap();
+         create_with_confirmation(&*durable, &claim, b"a claim".to_vec().into()).await.unwrap();
+      }
+
+      // A claim older than a day is deleted.
+      clock.advance(2 * DAY_MILLIS);
+
+      let before = count_stored_bytes(&[&durable, &serving]).await;
+      let summary = collect_with_ample_time(&GcHost { durable: durable.clone(), engine }).await;
+      let freed = before - count_stored_bytes(&[&durable, &serving]).await;
+
+      assert!(freed >= 2 * "a claim".len(), "{summary}");
+      assert_eq!(summary, json!({ "indexes": 2, "bytesFreed": freed }));
    }
 
    #[tokio::test]

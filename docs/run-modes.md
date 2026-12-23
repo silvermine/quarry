@@ -141,7 +141,8 @@ The core has seven entry points, and a host is a thin wrapper that calls them:
 
 **Planned, not built:** each host gives the records to a
 [`MetricsSink`](observability.md#sinks). Today, the `quarry` command prints each record as
-JSON, and the Lambda build and gc hosts log and return their records.
+JSON, and the Lambda build and gc hosts log their records. The
+[build host](#the-build-host) and the [gc host](#the-gc-host) tell what each one returns.
 
 Producers are outside all of this. They commit transactions through the producer API of
 the library, which writes parts and commit records through the same `BlobStore` interface
@@ -494,13 +495,19 @@ the host which indexes to collect:
 | Event | What the host does | Returns |
 | --- | --- | --- |
 | `{ "index": "articles" }` | Collects that index | One [collection record](observability.md#collection-records) |
-| `{ "after": "articles", "failed": [ "books" ] }`, with either key optional | Continues an earlier invocation's run of every index: collects each index whose name sorts after `after`, and keeps `failed` for the failure below | An array, as in the next row |
-| Anything else, such as a scheduled event | Collects every index with a folder under `indexes/`, in name order | An array with one entry per index, in that order: its collection record, or `{ indexId, error }` when its run failed |
+| `{ "after": "articles", "failed": [ "books" ] }`, with either key optional | Continues an earlier invocation's run of every index: collects each index whose name sorts after `after`, and keeps `failed` for the failure below | A summary, as in the next row |
+| Anything else, such as a scheduled event | Collects every index with a folder under `indexes/`, in name order | A summary of this invocation, `{ "indexes": 3, "bytesFreed": 1048576 }`: the indexes that it collected, and the sum of their `bytesFreed` |
 
 The host lists `indexes/` and not `changes/`, for two reasons. A run deletes nothing for
 an index without a log entry. And an index can have a folder under `indexes/` after the
-collector deleted everything under its `changes/` folder. The host also writes what it
-returns to its log, and it writes each failed entry when the run of that entry fails.
+collector deleted everything under its `changes/` folder.
+
+**The log.** A run over every index writes one array to the log of the host. The array has
+one entry per index, in name order: the collection record of the index, or
+`{ indexId, error }` when the run of that index failed. The host also writes each failed
+entry when the run of that entry fails. A workflow service, such as AWS Step Functions,
+limits the size of the result of a task. The array of many indexes can be larger than that
+limit, so the host returns a summary and not this array.
 
 **A failed index** does not stop the other indexes. When no index is left, the host fails
 the invocation with `QuarryError`. The message names every failed index, including those
