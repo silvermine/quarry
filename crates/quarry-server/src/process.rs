@@ -32,6 +32,10 @@ pub struct ProcessStats {
    pub open_files: Option<u64>,
    pub major_faults: u64,
 
+   /// The processor time of the process since its start, on all its threads: user time plus
+   /// system time.
+   pub cpu_ms: u64,
+
    /// Bytes that the process made the disk read, which page-cache hits are not.
    #[serde(skip_serializing_if = "Option::is_none")]
    pub disk_read_bytes: Option<u64>,
@@ -49,17 +53,26 @@ fn get_usage() -> libc::rusage {
    usage
 }
 
+// The fields' types differ between systems, so a cast that one needs is none on another.
+#[allow(clippy::unnecessary_cast)]
+fn to_millis(time: libc::timeval) -> u64 {
+   (time.tv_sec as u64 * 1000) + (time.tv_usec as u64 / 1000)
+}
+
 pub fn read_process_stats() -> ProcessStats {
    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
    let cgroup = std::fs::read_to_string(CGROUP_MEMORY).unwrap_or_default();
    let io = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+
+   let usage = get_usage();
 
    ProcessStats {
       resident_bytes: find_number(&status, "VmRSS:").map(|kibibytes| kibibytes * 1024),
       anonymous_bytes: find_number(&cgroup, "anon "),
       page_cache_bytes: find_number(&cgroup, "file "),
       open_files: std::fs::read_dir("/proc/self/fd").ok().map(|files| files.count() as u64),
-      major_faults: get_usage().ru_majflt as u64,
+      major_faults: usage.ru_majflt as u64,
+      cpu_ms: to_millis(usage.ru_utime) + to_millis(usage.ru_stime),
       disk_read_bytes: find_number(&io, "read_bytes:"),
    }
 }
