@@ -1578,6 +1578,21 @@ impl<'a> RebuildJob<'a> {
       }
    }
 
+   /// Return `stale` in place of a failure when the job is stale. The builder that
+   /// commits epoch N + 1 removes the job's folder, so a read of an output can fail after
+   /// the last check found the job not stale. The outputs of a job in progress are never
+   /// removed, so its failure stays an error.
+   async fn settle_failure<T>(&self, result: Result<T>, stale: T) -> Result<T> {
+      let Err(err) = result else {
+         return result;
+      };
+
+      match self.is_stale().await {
+         Ok(true) => Ok(stale),
+         _ => Err(err),
+      }
+   }
+
    /// Whether epoch N + 1 is committed, so the job, which builds it, can never commit.
    async fn is_stale(&self) -> Result<bool> {
       let key = format!("{}{}", get_index_prefix(self.ctx.index_id), get_log_key(self.get_parent_epoch() + 1));
@@ -1675,6 +1690,14 @@ fn add_phase(phases: &mut IndexMap<String, f64>, stage: RebuildStage, started: i
 
 async fn run_job(ctx: &JobContext<'_>, transaction: Option<&PendingTransaction>, mode: RebuildMode) -> Result<JobResult> {
    let job = RebuildJob::open(ctx, transaction, mode != RebuildMode::Single)?;
+
+   // Boxed, so that a host's future stays within the compiler's limit on layout depth.
+   let built = Box::pin(build_job(ctx, &job, mode)).await;
+
+   job.settle_failure(built, JobResult::Stale).await
+}
+
+async fn build_job(ctx: &JobContext<'_>, job: &RebuildJob<'_>, mode: RebuildMode) -> Result<JobResult> {
    let mut phases = IndexMap::new();
 
    match job.advance(mode, &mut phases).await? {
@@ -1723,12 +1746,20 @@ pub async fn run_merge(ctx: &JobContext<'_>, mode: RebuildMode) -> Result<JobRes
 /// Run one stored task of a transaction's job: the entry point for the workers a host's
 /// `run_rebuild_task` gives a task to.
 pub async fn run_task(ctx: &JobContext<'_>, transaction: &PendingTransaction, task: &RebuildTask) -> Result<()> {
-   RebuildJob::open(ctx, Some(transaction), true)?.run_task(task).await
+   run_stored_task(RebuildJob::open(ctx, Some(transaction), true)?, task).await
 }
 
 /// Run one stored task of the merge job on epoch N.
 pub async fn run_merge_task(ctx: &JobContext<'_>, task: &RebuildTask) -> Result<()> {
-   RebuildJob::open(ctx, None, true)?.run_task(task).await
+   run_stored_task(RebuildJob::open(ctx, None, true)?, task).await
+}
+
+/// A task whose job goes stale while the task runs has nothing left to do, as one given
+/// out after the commit does.
+async fn run_stored_task(job: RebuildJob<'_>, task: &RebuildTask) -> Result<()> {
+   let run = job.run_task(task).await;
+
+   job.settle_failure(run, ()).await
 }
 
 #[cfg(test)]
@@ -1769,7 +1800,7 @@ mod tests {
    }
 
    mod merges {
-      use std::sync::atomic::AtomicUsize;
+      use std::sync::atomic::{AtomicBool, AtomicUsize};
 
       use async_trait::async_trait;
       use serde_json::json;
@@ -2217,6 +2248,209 @@ mod tests {
          let stored: Value = serde_json::from_slice(&copy.durable.get(&output, None).await.unwrap()).unwrap();
 
          assert_eq!(stored["attempt"], json!(1));
+      }
+
+      /// A different builder that commits epoch N + 1 and then removes the merge's folder,
+      /// as its commit does, just before this builder's `nth` read of `key`: after this
+      /// builder found the job not stale, and before this builder read the output. With
+      /// `is_log_broken`, every `head` of the log entry of N + 1 after the removal fails.
+      struct RaceStore {
+         inner: Arc<dyn BlobStore>,
+         epoch: u64,
+         is_committed: bool,
+         trap: Mutex<Option<(String, usize)>>,
+         has_raced: AtomicBool,
+         is_log_broken: AtomicBool,
+      }
+
+      impl RaceStore {
+         fn arm(&self, key: String, nth: usize) {
+            *self.trap.lock().unwrap() = Some((key, nth));
+         }
+
+         fn is_due(&self, key: &str) -> bool {
+            let mut trap = self.trap.lock().unwrap();
+            let is_due = match trap.as_mut() {
+               Some((trapped, nth)) if trapped == key => {
+                  *nth -= 1;
+                  *nth == 0
+               }
+               _ => false,
+            };
+
+            if is_due {
+               *trap = None;
+            }
+
+            is_due
+         }
+
+         async fn race(&self) {
+            let prefix = get_index_prefix("news");
+
+            self.has_raced.store(true, Ordering::SeqCst);
+
+            if self.is_committed {
+               let parent = self.inner.get(&format!("{prefix}{}", get_log_key(self.epoch)), None).await.unwrap();
+
+               create_with_confirmation(self.inner.as_ref(), &format!("{prefix}{}", get_log_key(self.epoch + 1)), parent).await.unwrap();
+            }
+
+            for entry in list_all(self.inner.as_ref(), &get_job_folder("news", MERGE_JOB), None, None).await.unwrap().entries {
+               self.inner.delete(&entry.key).await.unwrap();
+            }
+         }
+      }
+
+      #[async_trait]
+      impl BlobStore for RaceStore {
+         async fn get(&self, key: &str, range: Option<crate::storage::blob_store::ByteRange>) -> Result<Bytes> {
+            if self.is_due(key) {
+               self.race().await;
+            }
+
+            self.inner.get(key, range).await
+         }
+
+         async fn head(&self, key: &str) -> Result<Option<crate::storage::blob_store::BlobMetadata>> {
+            let is_broken = self.is_log_broken.load(Ordering::SeqCst)
+               && self.has_raced.load(Ordering::SeqCst)
+               && key.ends_with(&get_log_key(self.epoch + 1));
+
+            if is_broken {
+               return Err(QuarryError::Other("the store failed".to_string()));
+            }
+
+            self.inner.head(key).await
+         }
+
+         async fn list(
+            &self,
+            prefix: &str,
+            options: crate::storage::blob_store::ListOptions,
+         ) -> Result<crate::storage::blob_store::ListResult> {
+            self.inner.list(prefix, options).await
+         }
+
+         async fn put_if_absent(&self, key: &str, body: Bytes, crc64nvme: &str) -> Result<PutResult> {
+            self.inner.put_if_absent(key, body, crc64nvme).await
+         }
+
+         async fn delete(&self, key: &str) -> Result<()> {
+            self.inner.delete(key).await
+         }
+      }
+
+      /// A copy of the index whose durable tier races a different builder; with
+      /// `is_committed` false, the folder goes missing with no epoch N + 1.
+      async fn copy_racing(index: &Index, is_committed: bool) -> (Copy, Arc<RaceStore>) {
+         let copy = Copy::of(index, Arc::new(SystemRandom)).await;
+         let race = Arc::new(RaceStore {
+            inner: copy.durable.clone(),
+            epoch: copy.snapshot.epoch,
+            is_committed,
+            trap: Mutex::new(None),
+            has_raced: AtomicBool::new(false),
+            is_log_broken: AtomicBool::new(false),
+         });
+
+         (Copy { durable: race.clone(), ..copy }, race)
+      }
+
+      async fn run_invocations(context: &JobContext<'_>, invocations: usize) {
+         for _ in 0..invocations {
+            assert!(matches!(run_merge(context, RebuildMode::Serial).await.unwrap(), JobResult::InProgress { .. }));
+         }
+      }
+
+      #[tokio::test]
+      async fn a_merge_whose_counts_another_builder_removes_before_its_plan_is_stale() {
+         let index = build_index().await;
+         let (copy, race) = copy_racing(&index, true).await;
+         let folder = get_merge_folder("news", copy.snapshot.epoch);
+         let context = copy.context(RebuildMode::Serial, 0, &UnlimitedHost);
+
+         run_invocations(&context, 2 * copy.parent.readers.len()).await;
+         race.arm(format!("{folder}plan.json"), 1);
+
+         let result = run_merge(&context, RebuildMode::Serial).await;
+
+         assert!(matches!(result, Ok(JobResult::Stale)), "{result:?}");
+      }
+
+      #[tokio::test]
+      async fn a_merge_whose_segments_another_builder_removes_before_its_commit_is_stale() {
+         let index = build_index().await;
+         let (copy, race) = copy_racing(&index, true).await;
+         let folder = get_merge_folder("news", copy.snapshot.epoch);
+         let context = copy.context(RebuildMode::Serial, i64::MAX, &UnlimitedHost);
+
+         assert!(matches!(run_merge(&context, RebuildMode::Serial).await.unwrap(), JobResult::Built(_)));
+
+         // The coordinator reads each slice's output when it lists the writes left, and
+         // again when it collects the outputs.
+         race.arm(format!("{folder}write/{}/000001.json", copy.parent.manifest.term_key_salt), 2);
+
+         let result = run_merge(&context, RebuildMode::Serial).await;
+
+         assert!(matches!(result, Ok(JobResult::Stale)), "{result:?}");
+      }
+
+      #[tokio::test]
+      async fn a_missing_output_of_a_job_that_is_not_stale_is_an_error() {
+         let index = build_index().await;
+         let (copy, race) = copy_racing(&index, false).await;
+         let folder = get_merge_folder("news", copy.snapshot.epoch);
+         let context = copy.context(RebuildMode::Serial, i64::MAX, &UnlimitedHost);
+
+         assert!(matches!(run_merge(&context, RebuildMode::Serial).await.unwrap(), JobResult::Built(_)));
+         race.arm(format!("{folder}write/{}/000001.json", copy.parent.manifest.term_key_salt), 2);
+
+         let error = run_merge(&context, RebuildMode::Serial).await.unwrap_err();
+
+         assert_eq!(error.to_string(), QuarryError::Other("slice 1 has no stored segment".to_string()).to_string());
+      }
+
+      #[tokio::test]
+      async fn a_failed_check_for_a_stale_job_returns_the_original_error() {
+         let index = build_index().await;
+         let (copy, race) = copy_racing(&index, true).await;
+         let folder = get_merge_folder("news", copy.snapshot.epoch);
+         let context = copy.context(RebuildMode::Serial, i64::MAX, &UnlimitedHost);
+
+         assert!(matches!(run_merge(&context, RebuildMode::Serial).await.unwrap(), JobResult::Built(_)));
+         race.arm(format!("{folder}write/{}/000001.json", copy.parent.manifest.term_key_salt), 2);
+         race.is_log_broken.store(true, Ordering::SeqCst);
+
+         let error = run_merge(&context, RebuildMode::Serial).await.unwrap_err();
+
+         assert_eq!(error.to_string(), QuarryError::Other("slice 1 has no stored segment".to_string()).to_string());
+      }
+
+      #[tokio::test]
+      async fn a_merge_task_whose_job_another_builder_commits_while_it_runs_does_not_fail() {
+         let index = build_index().await;
+         let (copy, race) = copy_racing(&index, true).await;
+         let folder = get_merge_folder("news", copy.snapshot.epoch);
+         let context = copy.context(RebuildMode::Serial, 0, &UnlimitedHost);
+         let task = RebuildTask {
+            index_id: "news".to_string(),
+            commit: MERGE_JOB.to_string(),
+            parent_epoch: copy.snapshot.epoch,
+            stage: RebuildStage::Write,
+            index: 1,
+            salt: Some(copy.parent.manifest.term_key_salt),
+            runner: None,
+         };
+
+         // Every count, then the first write, which stores the plan.
+         run_invocations(&context, 2 * copy.parent.readers.len() + 1).await;
+         race.arm(format!("{folder}plan.json"), 1);
+
+         let result = run_merge_task(&context, &task).await;
+
+         assert!(result.is_ok(), "{result:?}");
+         assert!(race.has_raced.load(Ordering::SeqCst), "the task never read the plan");
       }
 
       #[test]

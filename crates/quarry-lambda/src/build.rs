@@ -205,17 +205,21 @@ impl BuildHost {
             Ok(()) => plan_next(&request, &built).map_err(log_and_fail("build", index))?,
             Err(err) if invocation.has_yielded() => {
                println!("{}", json!({ "yielded": request.index, "round": request.round, "reason": err.to_string() }));
-
-               let next = plan_yield(&request, invocation.has_progress()).map_err(log_and_fail("build", index))?;
-               let rest = requests.map(|request| Message { request, delay_seconds: 0 });
-
-               return queue.send(std::iter::once(next).chain(rest).collect()).await.map_err(log_and_fail("build", index));
+               Some(plan_yield(&request, invocation.has_progress()).map_err(log_and_fail("build", index))?)
             }
             Err(err) => {
                log_failure("build", index, &err);
                return Err(failure(format!("build of {} failed: {err}", request.index)));
             }
          };
+
+         // A yield ends the invocation, also when the build ended by itself because its job
+         // went stale as the host yielded.
+         if invocation.has_yielded() {
+            let rest = requests.map(|request| Message { request, delay_seconds: 0 });
+
+            return queue.send(next.into_iter().chain(rest).collect()).await.map_err(log_and_fail("build", index));
+         }
 
          if let Some(next) = next {
             queue.send(vec![next]).await.map_err(log_and_fail("build", index))?;
@@ -263,6 +267,10 @@ impl BuildHost {
          records.extend(built.iter().map(|record| serde_json::to_value(record).unwrap_or_default()));
 
          match ended {
+            Ok(()) if invocation.has_yielded() => {
+               println!("{}", Value::Array(records));
+               return Err(diagnostic(YIELD_ERROR, format!("the host yielded during the build of {index}")));
+            }
             Ok(()) => {}
             Err(err) if invocation.has_yielded() => {
                println!("{}", Value::Array(records));
@@ -344,10 +352,13 @@ mod tests {
          }
       }
 
-      /// Runs each task as the task function does, or has no free worker.
+      /// Runs each task as the task function does, or has no free worker. A task of the
+      /// `racing` index finds a different builder's commit of the epoch of the task's job,
+      /// and then no free worker.
       struct FakeWorkers {
          store: Arc<MemoryBlobStore>,
          is_busy: std::sync::atomic::AtomicBool,
+         racing: Mutex<Option<String>>,
       }
 
       #[async_trait]
@@ -358,6 +369,14 @@ mod tests {
             }
 
             let task: RebuildTask = serde_json::from_slice(&payload).unwrap();
+
+            if self.racing.lock().unwrap().as_deref() == Some(task.index_id.as_str()) {
+               let key = format!("indexes/{}/log/{:012}.json", task.index_id, task.parent_epoch + 1);
+
+               create_with_confirmation(&*self.store, &key, b"{}".to_vec().into()).await.unwrap();
+               return Invoked::Throttled;
+            }
+
             let options = EngineOptions { max_segment_units: Some(5), ..EngineOptions::with_one_tier(self.store.clone()) };
             let run = tokio::task::spawn_blocking(move || {
                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -380,7 +399,7 @@ mod tests {
       impl Harness {
          fn new() -> Harness {
             let store = Arc::new(MemoryBlobStore::new());
-            let workers = Arc::new(FakeWorkers { store: store.clone(), is_busy: Default::default() });
+            let workers = Arc::new(FakeWorkers { store: store.clone(), is_busy: Default::default(), racing: Default::default() });
             let queue = Arc::new(FakeQueue::default());
             let host = BuildHost {
                durable: store.clone(),
@@ -498,6 +517,39 @@ mod tests {
          let sent = harness.handle(json!({ "index": "news", "round": 7 }), 15 * MINUTE).await;
 
          assert_eq!(sent, [Message { request: BuildRequest { index: "news".to_string(), round: 7 }, delay_seconds: 60 }]);
+      }
+
+      /// A job that goes stale as the host yields: the yield still ends the invocation.
+      #[tokio::test(start_paused = true)]
+      async fn a_yield_whose_job_went_stale_sends_the_batch_again_and_builds_no_more() {
+         let harness = Harness::new();
+         let message = |index: &str| Message { request: BuildRequest { index: index.to_string(), round: 0 }, delay_seconds: 0 };
+         let bodies = [json!({ "index": "news" }), json!({ "index": "other" })];
+         let event = json!({ "Records": bodies.map(|body| json!({ "eventSource": "aws:sqs", "body": body.to_string() })) });
+
+         harness.load("news", 22).await;
+         harness.load("other", 1).await;
+         *harness.workers.racing.lock().unwrap() = Some("news".to_string());
+
+         let records = harness.host.handle_for(event, 15 * MINUTE).await.unwrap();
+
+         assert_eq!(records.as_array().unwrap().iter().map(|record| &record["outcome"]).collect::<Vec<_>>(), [&json!("commitLost")]);
+         assert_eq!(harness.queue.take(), [message("news"), message("other")]);
+      }
+
+      #[tokio::test(start_paused = true)]
+      async fn a_sweep_ends_as_a_yield_when_the_job_of_the_yield_went_stale() {
+         let harness = Harness::new();
+
+         harness.load("news", 22).await;
+         harness.load("other", 1).await;
+         *harness.workers.racing.lock().unwrap() = Some("news".to_string());
+
+         let without = BuildHost { queue: None, ..harness.host };
+         let error = without.handle_for(json!({}), 15 * MINUTE).await.unwrap_err();
+
+         assert_eq!(error.error_type, YIELD_ERROR);
+         assert!(harness.store.head("indexes/other/log/000000000001.json").await.unwrap().is_none());
       }
 
       #[tokio::test]

@@ -954,7 +954,7 @@ pairs       only with a pair variant: once the summed statistics choose the comm
 write       once every count is stored and summed: one task per slice writes its
                segment with the summed counts and the current salt, to both tiers
 commit      once every slice is written: claim the epoch and commit it, adopting the
-               slices' segments as they are; garbage collection deletes the job's folder
+               slices' segments as they are, then delete the job's folder
 ```
 
    * **Tasks are idempotent.** The output of a task is a function of the transaction, of
@@ -1141,8 +1141,8 @@ the budget passes with tasks left, or when a different runner holds every remain
 The next invocation resumes from the folder. The host can start the next invocation
 immediately, and the scheduled sweep always starts one eventually. When the write output
 of every slice is stored at one salt, the coordinator claims epoch N + 1 and commits it.
-The commit adopts the segments of the slices as they are. The folder stays until garbage
-collection deletes it.
+The commit adopts the segments of the slices as they are. Then the coordinator deletes the
+folder of the job.
 
 A job is **stale** when a different builder commits epoch N + 1 while the job runs. For
 example, a different coordinator of the same job commits it, or a delta that started
@@ -1152,6 +1152,13 @@ exists, the coordinator stops the job and returns the build record outcome `comm
 runner that gets a task of a stale job finds that the newest epoch is later than the epoch
 of the task. The runner does not run the task, and it does not fail. The next invocation
 starts a new job on the newest epoch.
+
+A different coordinator or runner of the same job can find that the job is not stale.
+That coordinator or runner can then read an output that the commit already deleted. When
+the work of a job fails, the coordinator or runner does a `head` of the log entry of
+epoch N + 1 again. When the entry exists, the coordinator returns `commitLost`, and the
+runner does not fail. When the entry does not exist, the failure stays an error, because
+outputs are never removed while the job is in progress.
 
 #### Options
 
