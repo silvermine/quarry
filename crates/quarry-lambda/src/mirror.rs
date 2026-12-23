@@ -156,7 +156,7 @@ impl MirrorHost {
       let (records, outcome): (Vec<Value>, Outcome) =
          run_every("mirror", &*self.source, cursor, is_short, work).await.map_err(log_and_fail("mirror", None))?;
 
-      finish(Value::Array(records), outcome, "the mirror")
+      finish(&records, outcome, "the mirror", "bytesCopied")
    }
 
    pub async fn handle(&self, event: LambdaEvent<Value>) -> std::result::Result<Value, Diagnostic> {
@@ -221,12 +221,12 @@ mod tests {
    async fn mirrors_every_index_and_then_finds_nothing_to_do() {
       let host = make_host(&["articles", "notes"]).await;
 
-      for outcome in ["copied", "upToDate"] {
-         let records = host.mirror_every(Request::Every(Cursor::default()), in_seconds(900)).await.unwrap();
-         let outcomes: Vec<&Value> = records.as_array().unwrap().iter().map(|record| &record["outcome"]).collect();
+      let copied = host.mirror_every(Request::Every(Cursor::default()), in_seconds(900)).await.unwrap();
+      let again = host.mirror_every(Request::Every(Cursor::default()), in_seconds(900)).await.unwrap();
 
-         assert_eq!(outcomes, [outcome, outcome]);
-      }
+      assert_eq!(copied["indexes"], 2);
+      assert!(copied["bytesCopied"].as_u64().unwrap() > 0, "{copied}");
+      assert_eq!(again, json!({ "indexes": 2, "bytesCopied": 0 }));
    }
 
    #[tokio::test]

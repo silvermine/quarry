@@ -119,12 +119,16 @@ retries. Start it in two ways:
 | `{ "after": "articles", "failed": [ "books" ] }` | Continues a run over every index, as the [gc host](run-modes.md#the-gc-host) does |
 | Anything else, such as a scheduled event | Mirrors every index |
 
-It returns the record of each index. When an index fails, the others still run, and then
-the invocation fails with `QuarryError`. When the time is too short, the invocation fails
-with `QuarryYield`, and the message is the next event. A notification, or an event with
-one index, also fails with `QuarryYield` when the outcome is `retry`. A run over every
-index goes on, and leaves that index to the next scheduled run. Lambda itself repeats a
-notification or a scheduled event that failed, and the next scheduled run does the rest.
+It logs the record of each index. An event with one index, or a notification, returns the
+records of its indexes. A run over every index returns a summary, as the gc host does:
+`{ "indexes": 3, "bytesCopied": 412000000 }`. `indexes` counts every index that the
+invocation took, including one with the outcome `retry`. When an index fails, the others
+still run, and then the invocation fails with `QuarryError`. When the time is too short,
+the invocation fails with `QuarryYield`, and the message is the next event. A
+notification, or an event with one index, also fails with `QuarryYield` when the outcome
+is `retry`. A run over every index goes on, and leaves that index to the next scheduled
+run. Lambda itself repeats a notification or a scheduled event that failed, and the next
+scheduled run does the rest.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

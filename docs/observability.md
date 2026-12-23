@@ -2,8 +2,8 @@
 
 Every build and every garbage collection returns one structured record of what it did. The
 engine core produces these records but does not decide where they go. The `quarry` command
-prints each record as JSON, and the Lambda build and gc hosts log and return their own
-records.
+prints each record as JSON, and the Lambda build and gc hosts log their own records
+([Lambda hosts](run-modes.md#lambda-hosts) tells what each host returns).
 
 **Planned, not built:** the rest of the contract in this document. That contract has two
 parts:
@@ -184,7 +184,7 @@ text of a storage or network error to its log, because it keeps that text from t
 
 **Planned, not built:** every sink in this section. Today, the `quarry` command prints
 each build and collection record to standard output as JSON. The Lambda build and gc
-hosts write their records to their logs and return them.
+hosts write their records to their logs.
 
 | Mode | Sink | What it does |
 | --- | --- | --- |

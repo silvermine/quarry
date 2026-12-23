@@ -9,6 +9,11 @@
 //!
 //! An index that fails does not stop the others. The run that finishes the list fails
 //! with `QuarryError`, naming every failed index.
+//!
+//! The run that finishes the list with no failure returns a summary, and not the records
+//! of its indexes. The host logs those records. A workflow service limits the size of a
+//! task's result. The records of many indexes are larger than that limit, and the task
+//! would fail after the work is done.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -121,10 +126,16 @@ where
    Ok((records, outcome))
 }
 
-/// What the invocation of a run over every index returns.
-pub fn finish(records: Value, outcome: Outcome, work: &str) -> std::result::Result<Value, Diagnostic> {
+/// What the invocation of a run over every index returns: when the run is done, the
+/// number of indexes that this invocation took and the sum of the field `total` of their
+/// records.
+pub fn finish(records: &[Value], outcome: Outcome, work: &str, total: &str) -> std::result::Result<Value, Diagnostic> {
    match outcome {
-      Outcome::Done => Ok(records),
+      Outcome::Done => {
+         let sum: u64 = records.iter().filter_map(|record| record.get(total)?.as_u64()).sum();
+
+         Ok(json!({ "indexes": records.len(), total: sum }))
+      }
       Outcome::Yielded(cursor) => Err(diagnostic(YIELD_ERROR, serde_json::to_string(&cursor).unwrap_or_default())),
       Outcome::Failed(failed) => Err(failure(format!("{work} failed for: {}", failed.join(", ")))),
    }
