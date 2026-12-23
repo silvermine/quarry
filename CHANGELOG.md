@@ -3,6 +3,21 @@
 All notable changes to this project will be documented in this file.
 See [our coding standards][commit-messages] for commit guidelines.
 
+## [0.11.0](https://github.com/silvermine/quarry/compare/v0.10.0...v0.11.0) (2026-12-23)
+
+
+### ⚠ BREAKING CHANGES
+
+* a gc or mirror Lambda run over every index returns
+  `{ indexes, bytesFreed }` or `{ indexes, bytesCopied }`, and not an array
+  of the records of its indexes. The records are still in the log.
+
+### Bug Fixes
+
+* report stale, not an error, when a builder removes a job's folder ([444becc](https://github.com/silvermine/quarry/commit/444becce48e198ef800f1df979044482263c45a8))
+* return a summary from a run over every index ([7926234](https://github.com/silvermine/quarry/commit/7926234cd5da2c01680517bf07d132d3bca0b09c))
+
+
 ## [0.10.0](https://github.com/silvermine/quarry/compare/v0.9.0...v0.10.0) (2026-12-20)
 
 
