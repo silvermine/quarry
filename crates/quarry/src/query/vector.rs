@@ -2,15 +2,19 @@
 //! segment, folded into one list (docs/ranking.md).
 
 use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::Arc;
 
 use bytes::Bytes;
+use futures::future::try_join_all;
 
 use crate::errors::Result;
 use crate::formats::vectors::{
-   get_int8_dot, get_int8_similarity, get_signature, hamming, quantize_int8, Centroids, PartitionDirectory, NO_CHUNK,
+   get_int8_dot, get_int8_similarity, get_query_planes, get_signature, get_weighted_hamming, hamming, quantize_int8, Centroids,
+   PartitionDirectory, NO_CHUNK, QUERY_BITS,
 };
 use crate::manifest::segment_entry::VectorFieldRecord;
-use crate::query::request::{NormalizedRequest, QueryVector};
+use crate::query::request::{NormalizedRequest, QueryVector, VectorScreening};
 use crate::query::segment_reader::RowRange;
 use crate::query::segment_state::SegmentState;
 
@@ -25,6 +29,11 @@ const ROW_MAP_GAP_BYTES: usize = 8192;
 /// A read of a local copy has no request to save, but it copies the bytes between the
 /// rows, so a narrower gap costs less.
 const LOCAL_RESCORE_GAP_BYTES: usize = 16384;
+
+/// Weighted screening calculates the full distance for this share of the probed rows, and
+/// for at least this many times its budget of rows.
+const FIRST_PASS_SHARE: f64 = 0.2;
+const FIRST_PASS_FACTOR: usize = 2;
 
 const ROW_OWNER_BYTES: usize = 8;
 const INELIGIBLE: u16 = u16::MAX;
@@ -110,13 +119,8 @@ fn select_nearest_rows(selection: &RowSelection<'_>, mut is_eligible: impl FnMut
 
       u32_at(owners[index], at)
    };
-   let mut positions = list_nearest_positions(&distances, &histogram, limit);
 
-   if is_over_limit(&positions, rows_per_document, document_at) {
-      positions = list_nearest_positions_per_document(&distances, &histogram, limit, rows_per_document, document_at);
-   }
-
-   positions
+   pick_positions(&distances, &histogram, limit, rows_per_document, document_at)
       .into_iter()
       .map(|position| {
          let (index, at) = owner_at(position);
@@ -128,6 +132,146 @@ fn select_nearest_rows(selection: &RowSelection<'_>, mut is_eligible: impl FnMut
          }
       })
       .collect()
+}
+
+/// The positions of the `limit` nearest eligible rows, at most `rows_per_document` of any
+/// one document, in ascending order.
+fn pick_positions<D: Hash + Eq>(
+   distances: &[u16],
+   histogram: &[usize],
+   limit: usize,
+   rows_per_document: usize,
+   document_at: impl Fn(usize) -> D,
+) -> Vec<usize> {
+   let positions = list_nearest_positions(distances, histogram, limit);
+
+   if is_over_limit(&positions, rows_per_document, &document_at) {
+      return list_nearest_positions_per_document(distances, histogram, limit, rows_per_document, document_at);
+   }
+
+   positions
+}
+
+/// The probed rows of one segment.
+struct ScannedRows {
+   ranges: Vec<ProbeRange>,
+   signatures: Vec<Bytes>,
+   owners: Vec<Bytes>,
+}
+
+/// Pick the `limit` rows of all segments together that are nearest to the query's planes,
+/// among the eligible ones, ties to the lower segment and row, with at most
+/// `rows_per_document` rows of any one document (docs/ranking.md#weighted-screening).
+///
+/// Returns each segment's selected rows, ascending.
+fn select_weighted_rows(
+   scans: &[ScannedRows],
+   planes: &[Vec<u8>; QUERY_BITS],
+   limit: usize,
+   rows_per_document: usize,
+   is_eligible: impl Fn(usize, u32) -> bool,
+) -> Vec<Vec<SelectedRow>> {
+   let width = planes[0].len();
+   let farthest = ((1usize << QUERY_BITS) - 1) * width * 8;
+
+   // Each distance has 16 bits. Only vectors of more than 4,368 dimensions need the
+   // shift, which drops the lowest bits of their distances.
+   let shift = (0..).find(|shift| farthest >> shift < INELIGIBLE as usize).unwrap_or(0);
+   let mut first_histogram = vec![0usize; (width * 8) + 1];
+   let mut first_distances: Vec<u16> = Vec::new();
+
+   // Where each probed range starts among the distances, with its segment and its place there.
+   let mut starts: Vec<(usize, usize, usize)> = Vec::new();
+
+   for (segment, scan) in scans.iter().enumerate() {
+      for (index, range) in scan.ranges.iter().enumerate() {
+         starts.push((first_distances.len(), segment, index));
+
+         let rows = scan.signatures[index][..range.count * width].chunks_exact(width);
+
+         first_distances.extend(rows.zip(scan.owners[index].chunks_exact(ROW_OWNER_BYTES)).map(|(row, owner)| {
+            if !is_eligible(segment, u32_at(owner, 0)) {
+               return INELIGIBLE;
+            }
+
+            let distance = hamming(row, &planes[QUERY_BITS - 1]);
+
+            first_histogram[distance as usize] += 1;
+            distance as u16
+         }));
+      }
+   }
+
+   let locate = |position: usize| -> (usize, SelectedRow) {
+      let (start, segment, index) = starts[starts.partition_point(|&(start, _, _)| start <= position) - 1];
+      let offset = position - start;
+      let owners = &scans[segment].owners[index];
+      let row = SelectedRow {
+         row: scans[segment].ranges[index].start + offset,
+         document: u32_at(owners, offset * ROW_OWNER_BYTES),
+         chunk: u32_at(owners, (offset * ROW_OWNER_BYTES) + 4),
+      };
+
+      (segment, row)
+   };
+   let document_at = |position: usize| {
+      let (segment, row) = locate(position);
+
+      (segment, row.document)
+   };
+   let limit = limit.min(first_distances.len());
+   let pick_within = |farthest_kept: usize| -> Vec<usize> {
+      let mut histogram = vec![0usize; (farthest >> shift) + 1];
+      let signatures = scans.iter().flat_map(|scan| {
+         scan.ranges.iter().zip(&scan.signatures).flat_map(|(range, bytes)| bytes[..range.count * width].chunks_exact(width))
+      });
+      let distances: Vec<u16> = signatures
+         .zip(&first_distances)
+         .map(|(row, &first)| {
+            if first as usize > farthest_kept {
+               return INELIGIBLE;
+            }
+
+            let distance = get_weighted_hamming(row, planes) as usize >> shift;
+
+            histogram[distance] += 1;
+            distance as u16
+         })
+         .collect();
+
+      pick_positions(&distances, &histogram, limit, rows_per_document, document_at)
+   };
+   let wanted = (FIRST_PASS_FACTOR * limit).max((FIRST_PASS_SHARE * first_distances.len() as f64) as usize);
+   let farthest_kept = get_cutoff(&first_histogram, wanted);
+   let mut positions = pick_within(farthest_kept);
+
+   // The rows that the first pass kept can be of too few documents for the limit.
+   if positions.len() < limit && first_histogram[farthest_kept + 1..].iter().any(|&count| count > 0) {
+      positions = pick_within(width * 8);
+   }
+
+   let mut selected: Vec<Vec<SelectedRow>> = scans.iter().map(|_| Vec::new()).collect();
+
+   for position in positions {
+      let (segment, row) = locate(position);
+
+      selected[segment].push(row);
+   }
+
+   selected
+}
+
+/// The lowest distance within which a histogram has `wanted` rows, or its last distance.
+fn get_cutoff(histogram: &[usize], wanted: usize) -> usize {
+   let mut within = 0;
+
+   histogram
+      .iter()
+      .position(|count| {
+         within += count;
+         within >= wanted
+      })
+      .unwrap_or(histogram.len() - 1)
 }
 
 /// The positions of the `limit` nearest eligible rows, ties to the lower position, in
@@ -161,12 +305,12 @@ fn list_nearest_positions(distances: &[u16], histogram: &[usize], limit: usize) 
    positions
 }
 
-fn is_over_limit(positions: &[usize], rows_per_document: usize, document_at: impl Fn(usize) -> u32) -> bool {
+fn is_over_limit<D: Hash + Eq>(positions: &[usize], rows_per_document: usize, document_at: impl Fn(usize) -> D) -> bool {
    if positions.len() <= rows_per_document {
       return false;
    }
 
-   let mut counts: HashMap<u32, usize> = HashMap::with_capacity(positions.len());
+   let mut counts: HashMap<D, usize> = HashMap::with_capacity(positions.len());
 
    positions.iter().any(|&position| {
       let count = counts.entry(document_at(position)).or_insert(0);
@@ -179,12 +323,12 @@ fn is_over_limit(positions: &[usize], rows_per_document: usize, document_at: imp
 /// As `list_nearest_positions`, but skipping each row past its document's first
 /// `rows_per_document`. Rows are visited by distance, then position, through a counting
 /// sort, so this runs only when the limit changes the result.
-fn list_nearest_positions_per_document(
+fn list_nearest_positions_per_document<D: Hash + Eq>(
    distances: &[u16],
    histogram: &[usize],
    limit: usize,
    rows_per_document: usize,
-   document_at: impl Fn(usize) -> u32,
+   document_at: impl Fn(usize) -> D,
 ) -> Vec<usize> {
    let mut starts: Vec<usize> = histogram.iter().scan(0, |start, &count| Some(std::mem::replace(start, *start + count))).collect();
    let mut by_distance = vec![0usize; histogram.iter().sum()];
@@ -196,7 +340,7 @@ fn list_nearest_positions_per_document(
       }
    }
 
-   let mut counts: HashMap<u32, usize> = HashMap::with_capacity(limit);
+   let mut counts: HashMap<D, usize> = HashMap::with_capacity(limit);
    let mut positions: Vec<usize> = Vec::with_capacity(limit);
 
    for position in by_distance {
@@ -381,27 +525,117 @@ fn fold_rows(
    scores
 }
 
-/// Retrieve vector candidates from one segment (docs/ranking.md#vector-retrieval): probe
-/// partitions, keep the oversample of nearest eligible signatures, rescore them by int8
-/// dot product, and fold rows into documents by maximum similarity.
+/// Read the signatures and owners of the rows that a query probes in one segment. They
+/// come in the same round, and nearby partitions share reads.
+async fn read_probed_rows(
+   segment: &SegmentState,
+   record: &VectorFieldRecord,
+   query: &ProbeQuery<'_>,
+   target: usize,
+) -> Result<ScannedRows> {
+   let ranges = choose_probe_ranges(segment, record, query, target).await?;
+   let width = record.dims as usize / 8;
+   let (signatures, owners) = futures::try_join!(
+      segment.reader.read_matrix_ranges(&record.binary, width, &ranges, PROBE_GAP_BYTES / width),
+      segment.reader.read_matrix_ranges(&record.rowmap, ROW_OWNER_BYTES, &ranges, ROW_MAP_GAP_BYTES / ROW_OWNER_BYTES),
+   )?;
+
+   Ok(ScannedRows { ranges, signatures, owners })
+}
+
+/// Rescore one segment's selected rows by int8 dot product, and fold them into documents.
+async fn rescore_rows(
+   segment: &SegmentState,
+   segment_index: usize,
+   record: &VectorFieldRecord,
+   values: &[f32],
+   selected: Vec<SelectedRow>,
+   breadth: Breadth,
+) -> Result<Vec<VectorScore>> {
+   let int8_query = quantize_int8(values, record.i8_dims as usize);
+   let wanted: Vec<usize> = selected.iter().map(|row| row.row).collect();
+   let rows = read_rescore_rows(segment, record, &wanted).await?;
+
+   Ok(fold_rows(selected, segment_index, &int8_query, breadth, &rows))
+}
+
+/// Retrieve vector candidates from every segment (docs/ranking.md#vector-retrieval): each
+/// matched eligible document's best similarity, segment by segment.
+pub async fn search_vectors(
+   segments: &[Arc<SegmentState>],
+   request: &NormalizedRequest,
+   query: &QueryVector,
+   breadth: Breadth,
+) -> Result<Vec<VectorScore>> {
+   let searched: Vec<(usize, &SegmentState, &VectorFieldRecord)> = segments
+      .iter()
+      .enumerate()
+      .filter_map(|(index, segment)| segment.reader.entry.vectors.get(&query.field).map(|record| (index, &**segment, record)))
+      .collect();
+   let epoch_rows: u64 = searched.iter().map(|(_, _, record)| u64::from(record.rows)).sum();
+   let per_segment = match request.vector_screening {
+      VectorScreening::Hamming => {
+         try_join_all(
+            searched
+               .iter()
+               .map(|&(index, segment, record)| search_segment_vectors(segment, index, record, request, query, epoch_rows, breadth)),
+         )
+         .await?
+      }
+      VectorScreening::Weighted => search_weighted_vectors(&searched, request, query, epoch_rows, breadth).await?,
+   };
+
+   Ok(per_segment.into_iter().flatten().collect())
+}
+
+/// Search the segments with one budget: scan all of them, keep the nearest rows of the
+/// epoch, then rescore those rows in each segment.
+async fn search_weighted_vectors(
+   searched: &[(usize, &SegmentState, &VectorFieldRecord)],
+   request: &NormalizedRequest,
+   query: &QueryVector,
+   epoch_rows: u64,
+   breadth: Breadth,
+) -> Result<Vec<Vec<VectorScore>>> {
+   let signature = get_signature(&query.values);
+   let probe = ProbeQuery { values: &query.values, signature: &signature };
+   let limit = (request.vector_oversample * request.vector_depth as f64).ceil();
+   let target = (PROBE_FACTOR * limit).max(request.vector_scan_target as f64);
+   let scans = try_join_all(searched.iter().map(|&(_, segment, record)| {
+      let share = f64::from(record.rows) / epoch_rows.max(1) as f64;
+
+      read_probed_rows(segment, record, &probe, (target * share).ceil() as usize)
+   }))
+   .await?;
+   let selected =
+      select_weighted_rows(&scans, &get_query_planes(&query.values), limit as usize, request.vector_rows_per_document, |at, ordinal| {
+         searched[at].1.is_eligible(ordinal)
+      });
+
+   try_join_all(
+      searched
+         .iter()
+         .zip(selected)
+         .map(|(&(index, segment, record), rows)| rescore_rows(segment, index, record, &query.values, rows, breadth)),
+   )
+   .await
+}
+
+/// Retrieve vector candidates from one segment: probe partitions, keep the oversample of
+/// nearest eligible signatures, rescore them by int8 dot product, and fold rows into
+/// documents by maximum similarity.
 ///
 /// Returns each matched eligible document's best similarity, in the order each document
 /// was first met.
-pub async fn search_segment_vectors(
+async fn search_segment_vectors(
    segment: &SegmentState,
    segment_index: usize,
+   record: &VectorFieldRecord,
    request: &NormalizedRequest,
    query: &QueryVector,
    epoch_rows: u64,
    breadth: Breadth,
 ) -> Result<Vec<VectorScore>> {
-   let record = match segment.reader.entry.vectors.get(&query.field) {
-      Some(record) => record,
-      None => return Ok(Vec::new()),
-   };
-
-   let width = record.dims as usize / 8;
-   let i8_dims = record.i8_dims as usize;
    let signature = get_signature(&query.values);
    let (oversample, target) = get_budgets(
       record.rows as f64,
@@ -412,33 +646,21 @@ pub async fn search_segment_vectors(
    );
 
    let probe = ProbeQuery { values: &query.values, signature: &signature };
-   let ranges = choose_probe_ranges(segment, record, &probe, target).await?;
-
-   // The probed rows' owners come with their signatures, in the same round, and nearby
-   // partitions share reads.
-   let (scanned, owner_bytes) = futures::try_join!(
-      segment.reader.read_matrix_ranges(&record.binary, width, &ranges, PROBE_GAP_BYTES / width),
-      segment.reader.read_matrix_ranges(&record.rowmap, ROW_OWNER_BYTES, &ranges, ROW_MAP_GAP_BYTES / ROW_OWNER_BYTES),
-   )?;
-
-   let scanned: Vec<&[u8]> = scanned.iter().map(|bytes| &bytes[..]).collect();
-   let owners: Vec<&[u8]> = owner_bytes.iter().map(|bytes| &bytes[..]).collect();
+   let ScannedRows { ranges, signatures, owners } = read_probed_rows(segment, record, &probe, target).await?;
+   let scanned: Vec<&[u8]> = signatures.iter().map(|bytes| &bytes[..]).collect();
+   let owners: Vec<&[u8]> = owners.iter().map(|bytes| &bytes[..]).collect();
    let selection = RowSelection {
       ranges: &ranges,
       scanned: &scanned,
       owners: &owners,
       signature: &signature,
-      width,
+      width: record.dims as usize / 8,
       limit: oversample,
       rows_per_document: request.vector_rows_per_document,
    };
    let selected = select_nearest_rows(&selection, |ordinal| segment.is_eligible(ordinal));
 
-   let int8_query = quantize_int8(&query.values, i8_dims);
-   let wanted: Vec<usize> = selected.iter().map(|row| row.row).collect();
-   let rows = read_rescore_rows(segment, record, &wanted).await?;
-
-   Ok(fold_rows(selected, segment_index, &int8_query, breadth, &rows))
+   rescore_rows(segment, segment_index, record, &query.values, selected, breadth).await
 }
 
 /// Read rows of a field's int8 matrix, in the order of `rows`, which are ascending.
@@ -554,6 +776,168 @@ mod tests {
             list_nearest_positions_per_document(&distances, &histogram, limit, usize::MAX, |position| position as u32),
          );
       }
+   }
+
+   /// A segment of one range whose rows have the given owners. Each signature is one given
+   /// byte, then three bytes that are the same in every row.
+   fn scan(start: usize, signatures: &[u8], owners: &[u32]) -> ScannedRows {
+      ScannedRows {
+         ranges: vec![ProbeRange { start, count: owners.len() }],
+         signatures: vec![Bytes::from(signatures.iter().flat_map(|&byte| [byte, 0xff, 0xff, 0xff]).collect::<Vec<u8>>())],
+         owners: vec![Bytes::from(list_owners(owners))],
+      }
+   }
+
+   #[test]
+   fn weighted_screening_shares_one_budget_among_the_segments() {
+      // The first component of the query weighs most, so a row that has only its sign wrong
+      // is farther than a row that has the signs of three small components wrong.
+      let planes = get_query_planes(&[&[1.0, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1][..], &[0.0; 24]].concat());
+      let scans = [scan(10, &[0b1111_1110, 0b1111_0001], &[0, 1]), scan(0, &[0xff, 0xff, 0xff, 0b1111_1101], &[0, 0, 5, 1])];
+      let select = |limit: usize, rows_per_document: usize| -> Vec<Vec<usize>> {
+         select_weighted_rows(&scans, &planes, limit, rows_per_document, |segment, ordinal| (segment, ordinal) != (1, 5))
+            .into_iter()
+            .map(|rows| rows.into_iter().map(|row| row.row).collect())
+            .collect()
+      };
+
+      // Row 2 of the second segment is not eligible, and the first segment gets no row until
+      // the budget reaches it.
+      assert_eq!(select(1, 9), [vec![], vec![0]]);
+      assert_eq!(select(3, 9), [vec![], vec![0, 1, 3]]);
+      assert_eq!(select(4, 9), [vec![11], vec![0, 1, 3]]);
+      assert_eq!(select(9, 9), [vec![10, 11], vec![0, 1, 3]]);
+
+      // Document 0 of each segment is another document.
+      assert_eq!(select(9, 1), [vec![10, 11], vec![0, 3]]);
+   }
+
+   #[test]
+   fn the_first_pass_of_weighted_screening_leaves_out_rows_with_many_wrong_signs() {
+      // By weight, row 0 is nearest: its four wrong signs are of small components. By signs
+      // alone, it is the farthest.
+      let planes = get_query_planes(&[&[1.0, 1.0, 1.0, 1.0, 0.1, 0.1, 0.1, 0.1][..], &[0.0; 24]].concat());
+      let select = |signatures: &[u8], owners: &[u32], rows_per_document: usize| -> Vec<usize> {
+         select_weighted_rows(&[scan(0, signatures, owners)], &planes, 1, rows_per_document, |_, _| true)[0]
+            .iter()
+            .map(|row| row.row)
+            .collect()
+      };
+
+      assert_eq!(select(&[0b0000_1111, 0b1111_1110], &[0, 1], 1), [0]);
+      assert_eq!(select(&[0b0000_1111, 0b1111_1110, 0b1111_1101], &[0, 1, 2], 1), [1]);
+   }
+
+   #[test]
+   fn weighted_screening_looks_past_its_first_pass_for_other_documents() {
+      // The first pass keeps the four rows of document 0, and the limit is two rows.
+      let planes = get_query_planes(&[&[1.0; 8][..], &[0.0; 24]].concat());
+      let scans = [scan(0, &[0xff, 0xff, 0xff, 0xff, 0x0f, 0x00], &[0, 0, 0, 0, 1, 2])];
+      let selected = select_weighted_rows(&scans, &planes, 2, 1, |_, _| true);
+
+      assert_eq!(selected[0].iter().map(|row| row.row).collect::<Vec<_>>(), [0, 4]);
+   }
+
+   #[test]
+   fn weighted_screening_gives_ties_to_the_lower_segment_and_then_the_lower_row() {
+      let planes = get_query_planes(&[&[1.0; 8][..], &[0.0; 24]].concat());
+      let scans = [scan(4, &[0x0f, 0xff, 0xff], &[0, 1, 2]), scan(0, &[0xff, 0xff], &[0, 1])];
+      let select = |limit: usize| -> Vec<Vec<usize>> {
+         select_weighted_rows(&scans, &planes, limit, 1, |_, _| true)
+            .into_iter()
+            .map(|rows| rows.into_iter().map(|row| row.row).collect())
+            .collect()
+      };
+
+      assert_eq!(select(1), [vec![5], vec![]]);
+      assert_eq!(select(3), [vec![5, 6], vec![0]]);
+      assert_eq!(select(4), [vec![5, 6], vec![0, 1]]);
+      assert_eq!(select(5), [vec![4, 5, 6], vec![0, 1]]);
+   }
+
+   #[test]
+   fn weighted_screening_selects_what_a_plain_sort_of_the_rows_selects() {
+      let mut seed = 13u64;
+      let mut next = |below: usize| {
+         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+         (seed >> 33) as usize % below
+      };
+
+      for _ in 0..300 {
+         let query: Vec<f32> = (0..32).map(|_| next(2001) as f32 / 1000.0 - 1.0).collect();
+         let planes = get_query_planes(&query);
+         let limit = 1 + next(40);
+         let rows_per_document = 1 + next(4);
+
+         // Few documents and few signatures, so that the limits bind and distances tie.
+         let segments: Vec<(Vec<u8>, Vec<u32>)> = (0..1 + next(4))
+            .map(|_| {
+               let count = next(80);
+
+               ((0..count).map(|_| next(24) as u8 * 11).collect(), (0..count).map(|_| next(12) as u32).collect())
+            })
+            .collect();
+         let scans: Vec<ScannedRows> = segments.iter().map(|(signatures, owners)| scan(0, signatures, owners)).collect();
+         let is_eligible = |segment: usize, ordinal: u32| (segment + ordinal as usize) % 5 != 0;
+         let total: usize = segments.iter().map(|(_, owners)| owners.len()).sum();
+         let mut rows: Vec<(u32, usize, usize, u32, u32)> = Vec::new();
+
+         for (segment, (signatures, owners)) in segments.iter().enumerate() {
+            for (row, (&byte, &owner)) in signatures.iter().zip(owners).enumerate().filter(|(_, (_, &owner))| is_eligible(segment, owner)) {
+               let signature = [byte, 0xff, 0xff, 0xff];
+
+               rows.push((get_weighted_hamming(&signature, &planes), segment, row, owner, hamming(&signature, &planes[QUERY_BITS - 1])));
+            }
+         }
+
+         let mut first: Vec<u32> = rows.iter().map(|&(.., first)| first).collect();
+
+         first.sort_unstable();
+         rows.sort_unstable();
+
+         let wanted = (2 * limit.min(total)).max(total / 5);
+         let farthest = wanted.checked_sub(1).and_then(|last| first.get(last).copied()).unwrap_or(u32::MAX);
+         let take = |farthest: u32| -> Vec<(usize, usize)> {
+            let mut counts: HashMap<(usize, u32), usize> = HashMap::new();
+            let mut taken: Vec<(usize, usize)> = rows
+               .iter()
+               .filter(|&&(.., first)| first <= farthest)
+               .filter(|&&(_, segment, _, owner, _)| {
+                  let count = counts.entry((segment, owner)).or_default();
+
+                  *count += 1;
+                  *count <= rows_per_document
+               })
+               .take(limit)
+               .map(|&(_, segment, row, _, _)| (segment, row))
+               .collect();
+
+            taken.sort_unstable();
+            taken
+         };
+         let kept = take(farthest);
+         let expected = if kept.len() < limit { take(u32::MAX) } else { kept };
+         let selected: Vec<(usize, usize)> = select_weighted_rows(&scans, &planes, limit, rows_per_document, is_eligible)
+            .into_iter()
+            .enumerate()
+            .flat_map(|(segment, rows)| rows.into_iter().map(move |row| (segment, row.row)))
+            .collect();
+
+         assert_eq!(selected, expected);
+      }
+   }
+
+   #[test]
+   fn weighted_screening_takes_vectors_whose_distances_pass_16_bits() {
+      let query = vec![1.0f32; 8192];
+      let scans = [ScannedRows {
+         ranges: vec![ProbeRange { start: 0, count: 2 }],
+         signatures: vec![Bytes::from([vec![0u8; 1024], vec![0xff; 1024]].concat())],
+         owners: vec![Bytes::from(list_owners(&[0, 1]))],
+      }];
+      let selected = select_weighted_rows(&scans, &get_query_planes(&query), 1, 4, |_, _| true);
+
+      assert_eq!(selected[0].iter().map(|row| row.row).collect::<Vec<_>>(), [1]);
    }
 
    #[test]

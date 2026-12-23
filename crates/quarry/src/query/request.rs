@@ -26,6 +26,19 @@ pub use crate::schema::index_schema::{
 
 const DEFAULT_MIN_DEPTH: usize = 100;
 
+/// How the binary stage chooses the vector rows to rescore
+/// (docs/ranking.md#weighted-screening).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum VectorScreening {
+   /// The nearest rows of each segment by Hamming distance.
+   #[default]
+   Hamming,
+
+   /// The nearest rows of the epoch by the query's own component weights.
+   Weighted,
+}
+
 /// A filter bound: a number, or for date fields an ISO 8601 date or time.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
@@ -413,6 +426,8 @@ pub struct SearchRequest {
    pub vector_scan_target: Option<f64>,
    #[serde(default)]
    pub vector_oversample: Option<f64>,
+   #[serde(default)]
+   pub vector_screening: Option<VectorScreening>,
    #[serde(default)]
    pub vector_rows_per_document: Option<f64>,
    #[serde(default)]
@@ -805,6 +820,7 @@ pub struct NormalizedRequest {
    pub fusion: FusionOptions,
    pub vector_scan_target: usize,
    pub vector_oversample: f64,
+   pub vector_screening: VectorScreening,
    pub vector_rows_per_document: usize,
    pub vector_breadth_decay: f64,
    pub field_match: Vec<FieldMatch>,
@@ -2053,6 +2069,7 @@ pub fn normalize_request(request: &SearchRequest, schema: &IndexSchema) -> Resul
       fusion,
       vector_scan_target: request.vector_scan_target.map_or(defaults.vector_scan_target, |value| value as usize),
       vector_oversample: request.vector_oversample.unwrap_or(defaults.vector_oversample),
+      vector_screening: request.vector_screening.unwrap_or_default(),
       vector_rows_per_document: request.vector_rows_per_document.map_or(defaults.vector_rows_per_document, |value| value as usize),
       vector_breadth_decay: request.vector_breadth_decay.unwrap_or(defaults.vector_breadth_decay),
       field_match,

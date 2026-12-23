@@ -689,6 +689,7 @@ into a vector.
 | `fusion.belowFloor` | `drop` returns nothing when no word matched and no document reaches a similarity floor; `nearest` returns the nearest documents despite their floors ([Ranking](ranking.md#similarity-scoring)) | `queryDefaults.belowFloor`, `drop` by default |
 | `vectorScanTarget` | The minimum number of vector rows to scan, the recall and latency dial | `queryDefaults.vectorScanTarget` |
 | `vectorOversample` | How many vector rows the binary stage keeps for rescoring, as a multiple of the vector list's depth ([Ranking](ranking.md#vector-retrieval)) | `queryDefaults.vectorOversample`, 8 by default |
+| `vectorScreening` | How the binary stage chooses the rows to rescore. `hamming` uses the Hamming distance in each segment. `weighted` uses the query's component weights in all segments together ([Ranking](ranking.md#weighted-screening)) | `hamming` |
 | `vectorRowsPerDocument` | The most rows of one document that the binary stage keeps for rescoring ([Ranking](ranking.md#vector-retrieval)) | `queryDefaults.vectorRowsPerDocument`, 4 by default |
 | `vectorBreadthDecay` | How much a document's other close rows add to its vector score, from 0 to 1 ([Ranking](ranking.md#vector-retrieval)) | `queryDefaults.vectorBreadthDecay`, 0 (off) by default |
 | `fieldMatch` | Bonuses for documents whose whole field closely matches the query, each with `field`, `variant`, `weight`, and `minSimilarity` ([Ranking](ranking.md#field-matching)) | `queryDefaults.fieldMatch`, or none |

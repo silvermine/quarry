@@ -44,7 +44,7 @@ use crate::query::segment_reader::{load_tombstones, CachedObject, SegmentReader,
 use crate::query::segment_state::SegmentState;
 use crate::query::shared_dictionary::SharedDictionary;
 use crate::query::sort::{compare_sort_values, list_sort_values, SortScalar};
-use crate::query::vector::{get_floored, search_segment_vectors, Breadth, VectorScore};
+use crate::query::vector::{get_floored, search_vectors, Breadth, VectorScore};
 use crate::query::word_rules::{apply_word_rules, list_documents_holding_all, list_word_forms};
 use crate::schema::index_schema::{FieldDefinition, FusionMethod, IndexSchema, SortOrder, Unit};
 use crate::synonyms::expand::{SynonymIndex, SynonymTerm};
@@ -443,15 +443,7 @@ async fn get_vector_list(
    vector: &QueryVector,
    breadth: Breadth,
 ) -> Result<Vec<VectorScore>> {
-   let epoch_rows: u64 =
-      segments.iter().map(|segment| segment.reader.entry.vectors.get(&vector.field).map(|record| record.rows as u64).unwrap_or(0)).sum();
-
-   let per_segment = try_join_all(
-      segments.iter().enumerate().map(|(index, segment)| search_segment_vectors(segment, index, request, vector, epoch_rows, breadth)),
-   )
-   .await?;
-
-   let mut scores: Vec<VectorScore> = per_segment.into_iter().flatten().collect();
+   let mut scores = search_vectors(segments, request, vector, breadth).await?;
 
    scores.sort_by(|a, b| by_score_then_ordinal(&view.segments, a, b));
    scores.truncate(request.vector_depth);

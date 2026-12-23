@@ -101,6 +101,85 @@ pub fn hamming(a: &[u8], b: &[u8]) -> u32 {
    distance
 }
 
+/// How many bits a weighted query keeps of each component.
+pub const QUERY_BITS: usize = 4;
+
+/// Quantize a query to `QUERY_BITS` unsigned bits a component, on an even grid from minus
+/// its largest magnitude to plus that magnitude, and transpose it: plane k holds bit k of
+/// every component, with the bit order of a signature.
+pub fn get_query_planes(vector: &[f32]) -> [Vec<u8>; QUERY_BITS] {
+   let half = ((1 << QUERY_BITS) - 1) as f64 / 2.0;
+   let largest = vector.iter().fold(0f64, |largest, value| largest.max((*value as f64).abs()));
+   let mut planes = std::array::from_fn(|_| vec![0u8; vector.len() / 8]);
+
+   if largest == 0.0 {
+      return planes;
+   }
+
+   for (i, value) in vector.iter().enumerate() {
+      let level = (half * ((*value as f64 / largest) + 1.0)).round() as usize;
+
+      for (k, plane) in planes.iter_mut().enumerate() {
+         plane[i >> 3] |= (((level >> k) & 1) as u8) << (i & 7);
+      }
+   }
+
+   planes
+}
+
+/// The distance of a signature from a query's planes: the Hamming distance to plane k,
+/// times 2^k, summed. With the query as odd integers of `QUERY_BITS` bits and the signature
+/// as components of 1 and -1, their dot product is (2^QUERY_BITS - 1) x dims less twice this
+/// distance, so the lowest distance is exactly the highest dot product.
+#[inline]
+pub fn get_weighted_hamming(signature: &[u8], planes: &[Vec<u8>; QUERY_BITS]) -> u32 {
+   #[cfg(target_arch = "aarch64")]
+   if is_neon_width(signature.len()) && planes.iter().all(|plane| plane.len() == signature.len()) {
+      // SAFETY: NEON is part of aarch64, and the check above gives the lengths that the
+      // function needs.
+      return unsafe { get_weighted_hamming_neon(signature, planes) };
+   }
+
+   get_weighted_hamming_portable(signature, planes)
+}
+
+fn get_weighted_hamming_portable(signature: &[u8], planes: &[Vec<u8>; QUERY_BITS]) -> u32 {
+   planes.iter().enumerate().map(|(k, plane)| hamming(signature, plane) << k).sum()
+}
+
+/// Whole blocks of 16 bytes, few enough that the 16-bit sums of the blocks cannot overflow.
+#[cfg(target_arch = "aarch64")]
+fn is_neon_width(bytes: usize) -> bool {
+   bytes % 16 == 0 && bytes < 65536
+}
+
+/// As `get_weighted_hamming_portable`, but it loads each block of the row once for all of
+/// the planes, and the bit counts stay in vector registers until the end.
+///
+/// # Safety
+///
+/// The signature and each plane must have one length, which `is_neon_width` accepts.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn get_weighted_hamming_neon(signature: &[u8], planes: &[Vec<u8>; QUERY_BITS]) -> u32 {
+   use std::arch::aarch64::{vaddlvq_u16, vcntq_u8, vdupq_n_u16, veorq_u8, vld1q_u8, vpadalq_u8};
+
+   // SAFETY: each load is of 16 bytes at a multiple of 16 below the length of its slice.
+   unsafe {
+      let mut sums = [vdupq_n_u16(0); QUERY_BITS];
+
+      for at in (0..signature.len()).step_by(16) {
+         let row = vld1q_u8(signature.as_ptr().add(at));
+
+         for (sum, plane) in sums.iter_mut().zip(planes) {
+            *sum = vpadalq_u8(*sum, vcntq_u8(veorq_u8(row, vld1q_u8(plane.as_ptr().add(at)))));
+         }
+      }
+
+      sums.iter().enumerate().map(|(k, sum)| vaddlvq_u16(*sum) << k).sum()
+   }
+}
+
 /// Get the similarity of two int8 vectors: the dot product divided by 127 squared. The
 /// sum is an exact integer, so only the division is floating point.
 #[inline]
@@ -596,6 +675,49 @@ mod tests {
 
       assert_eq!(get_int8_similarity(&rows, 1, &[127, 127]), 0.0);
       assert_eq!(get_int8_similarity(&rows, 1, &[1, 0]), 127.0 / 16129.0);
+   }
+
+   #[test]
+   fn a_weighted_distance_ranks_as_the_dot_product_with_the_quantized_query() {
+      let mut seed = 11u64;
+      let mut next = || {
+         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+         ((seed >> 33) % 2001) as f32 / 1000.0 - 1.0
+      };
+      let query: Vec<f32> = (0..64).map(|_| next()).collect();
+      let largest = query.iter().fold(0f64, |largest, value| largest.max(f64::from(value.abs())));
+      let levels: Vec<i32> = query.iter().map(|value| 2 * (7.5 * ((f64::from(*value) / largest) + 1.0)).round() as i32 - 15).collect();
+      let planes = get_query_planes(&query);
+
+      for _ in 0..50 {
+         let row: Vec<f32> = (0..64).map(|_| next()).collect();
+         let dot: i32 = row.iter().zip(&levels).map(|(value, level)| if *value >= 0.0 { *level } else { -level }).sum();
+
+         assert_eq!((15 * 64) - (2 * get_weighted_hamming(&get_signature(&row), &planes) as i32), dot);
+      }
+
+      assert_eq!(get_query_planes(&[0.0; 8]), [vec![0], vec![0], vec![0], vec![0]]);
+   }
+
+   #[test]
+   fn a_weighted_distance_is_the_same_for_every_width_and_processor() {
+      let mut seed = 5u64;
+      let mut next = || {
+         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+         (seed >> 40) as u8
+      };
+
+      for width in [1, 8, 16, 24, 48, 128, 384, 512] {
+         let planes: [Vec<u8>; QUERY_BITS] = std::array::from_fn(|_| (0..width).map(|_| next()).collect());
+         let row: Vec<u8> = (0..width).map(|_| next()).collect();
+
+         assert_eq!(get_weighted_hamming(&row, &planes), get_weighted_hamming_portable(&row, &planes), "width {}", width);
+      }
+
+      // The farthest possible row has the largest sums.
+      let planes: [Vec<u8>; QUERY_BITS] = std::array::from_fn(|_| vec![0xff; 65520]);
+
+      assert_eq!(get_weighted_hamming(&vec![0; 65520], &planes), 15 * 65520 * 8);
    }
 
    #[test]
