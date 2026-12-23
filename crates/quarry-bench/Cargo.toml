@@ -3,11 +3,16 @@ name = "quarry-bench"
 version = "0.0.0"
 edition = "2021"
 publish = false
-description = "Checks the Rust query path against TypeScript golden results and times both locally"
+description = "Checks and times the query path: against golden results, and one build against another"
+default-run = "quarry-bench"
 
 [dependencies]
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = [ "client", "http1" ] }
+hyper-util = { version = "0.1", default-features = false, features = [ "client-legacy", "http1", "tokio" ] }
 libc = "0.2"
 quarry = { path = "../quarry", package = "silvermine-quarry" }
 serde = { version = "1", features = [ "derive" ] }
-serde_json = { version = "1", features = [ "float_roundtrip" ] }
-tokio = { version = "1", features = [ "macros", "rt", "rt-multi-thread" ] }
+serde_json = { version = "1", features = [ "float_roundtrip", "preserve_order" ] }
+tokio = { version = "1", features = [ "macros", "rt", "rt-multi-thread", "time" ] }

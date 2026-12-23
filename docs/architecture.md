@@ -308,7 +308,7 @@ workspace. A Cargo feature keeps the cloud SDK out of every build that does not 
 | `quarry-after-response` | Not published. The extension that keeps a Lambda invocation open after its response, for background work ([warming a new worker](query.md#warming-a-new-worker)). `quarry-lambda` and `quarry-node` use it |
 | `quarry-node` | The [Node.js binding](run-modes.md#the-nodejs-binding), not published as a crate: the npm package `@silvermine/quarry`, which also contains the Lambda hosts' `bootstrap` and the search server |
 | `quarry-server` | Not published as a crate. The [search server](server.md): a thin HTTP host over the engine, with the copies of whole indexes on local disk |
-| `quarry-bench` | A development tool, not published. It runs the requests in golden files over a local index, checks that each request returns exactly the golden hits, and compares wall time and processor time with the times that the golden run recorded ([testing](testing.md#golden-tests)) |
+| `quarry-bench` | A development tool, not published. It runs the requests in golden files over a local index, checks that each request returns exactly the golden hits, and compares wall time and processor time with the times that the golden run recorded ([testing](testing.md#golden-tests)). Its `quarry-replay` binary [compares two builds](testing.md#comparing-two-builds) of the server |
 
 The command-line tool is `quarry`. It has these commands:
 
