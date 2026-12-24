@@ -118,21 +118,24 @@ fn get_claims_key(claims: &[Claim]) -> String {
 /// Get one segment's visibility bitset for a set of claims: the union of the stored
 /// bitmaps of every audience the claims satisfy (docs/formats/permissions.md). A worker
 /// that happens to serve the same claims again on the same segment reuses the bitset,
-/// since it depends on nothing else; nothing relies on that reuse.
+/// since it depends on nothing else; nothing relies on that reuse. `compile` compiles the
+/// claims, and runs only without such a bitset, because it hashes every string of the
+/// segment's table.
 async fn load_visibility(
    reader: &SegmentReader,
    index: &Arc<PermissionIndex>,
-   claims: &CompiledClaims,
-   claim_list: &[Claim],
+   claims: &[Claim],
+   compile: impl FnOnce() -> CompiledClaims,
    default_visibility: DefaultVisibility,
    entry_map: Option<&[u32]>,
 ) -> Result<Arc<Visibility>> {
-   let key = get_claims_key(claim_list);
+   let key = get_claims_key(claims);
 
    if let Some(cached) = get_memoized_visibility(index, &key) {
       return Ok(cached);
    }
 
+   let claims = &compile();
    let listed = index.list_groups(claims, default_visibility);
 
    // Each range, in file order, flagged when it is the unlabeled bitmap rather than a
@@ -283,12 +286,11 @@ impl SegmentState {
          return Err(QuarryError::CorruptData(format!("segment {} has no permission objects", reader.entry.id)));
       }
 
-      let compiled = compile_claims(claims, &attributes, &strings);
-
+      let compile = || compile_claims(claims, &attributes, &strings);
       let visibility = match &index {
-         Some(index) => Some(
-            load_visibility(&reader, index, &compiled, claims, default_visibility, entry_map.as_ref().map(|map| map.as_slice())).await?,
-         ),
+         Some(index) => {
+            Some(load_visibility(&reader, index, claims, compile, default_visibility, entry_map.as_ref().map(|map| map.as_slice())).await?)
+         }
          None => None,
       };
 
@@ -571,6 +573,58 @@ mod tests {
       assert_eq!(gallop(&first_chunk, 0, 5), (2, 3));
       assert_eq!(gallop(&first_chunk, 0, 8), (4, 4));
       assert_eq!(gallop(&first_chunk, 3, 5), (3, 3));
+   }
+
+   #[tokio::test]
+   async fn compiles_claims_only_without_a_memoized_visibility() {
+      use serde_json::json;
+
+      use crate::cache::lru_cache::LruCache;
+      use crate::engine::{Engine, EngineOptions};
+      use crate::manifest::manifest::{get_log_key, parse_manifest};
+      use crate::producer::producer::Producer;
+      use crate::query::segment_reader::{CachedObject, TieredStore};
+      use crate::schema::index_schema::parse_index_schema;
+      use crate::storage::blob_store::BlobStore;
+      use crate::testing::memory_blob_store::MemoryBlobStore;
+
+      let store: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+      let schema = parse_index_schema(json!({ "fields": { "access": { "kind": "permission", "defaultVisibility": "none" } } })).unwrap();
+      let mut transaction = Producer::new(store.clone()).begin_replace("test", Some(schema.clone()), Some(1)).await.unwrap();
+
+      for (id, role) in [("a", "member"), ("b", "editor")] {
+         transaction.upsert_value(&json!({ "id": id, "audiences": [ { "type": "role", "value": role } ] }), Some(1)).unwrap();
+      }
+      transaction.commit().await.unwrap();
+      Engine::new(EngineOptions::new(store.clone(), store.clone())).build("test").await.unwrap();
+
+      let manifest = parse_manifest(&store.get(&format!("indexes/test/{}", get_log_key(1)), None).await.unwrap()).unwrap();
+      let entry = Arc::new(manifest.segments.into_iter().next().unwrap());
+      let cache = Arc::new(LruCache::<CachedObject>::new(1 << 30));
+      let reader = SegmentReader::new(Arc::new(TieredStore::with_one_tier(store)), "test", entry, cache, None);
+      let attributes = SegmentState::list_attributes(&schema);
+      let index = reader.get_permission_index(&attributes).await.unwrap().unwrap();
+      let strings = reader.get_audience_strings().await.unwrap();
+      let make_claims = |roles: &[&str]| -> Vec<Claim> {
+         roles.iter().map(|role| serde_json::from_value(json!({ "type": "role", "value": role })).unwrap()).collect()
+      };
+      let load = async |roles: &[&str], is_memoized: bool| {
+         let claims = make_claims(roles);
+         let compile = || {
+            assert!(!is_memoized, "compiled {:?} again", roles);
+            compile_claims(&claims, &attributes, &strings)
+         };
+
+         load_visibility(&reader, &index, &claims, compile, DefaultVisibility::None, None).await.unwrap().documents.clone()
+      };
+
+      assert_eq!(load(&["member"], false).await, [0b01]);
+      assert_eq!(load(&["member"], true).await, [0b01]);
+
+      // Other claims do not get the bitset of the first ones, and the order does not matter.
+      assert_eq!(load(&["member", "editor"], false).await, [0b11]);
+      assert_eq!(load(&["editor", "member"], true).await, [0b11]);
+      assert_eq!(load(&["guest"], false).await, [0]);
    }
 
    /// Compares verdicts and chunk lookups with a golden dump of the same requests over a

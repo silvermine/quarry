@@ -464,6 +464,38 @@ async fn one_document_cannot_fill_the_vector_oversample() {
 }
 
 #[tokio::test]
+async fn weighted_screening_keeps_the_row_that_agrees_where_the_query_is_large() {
+   // The query is large in component 0 and small in the others. "large" has the query's
+   // sign there and the opposite sign in three others; "small" is the reverse.
+   let get_vector = |first: f32, next: f32| -> Vec<f32> {
+      (0..DIMS)
+         .map(|i| match i {
+            0 => first,
+            1..=3 => next,
+            _ => 0.01,
+         })
+         .collect()
+   };
+   let documents = [("large", 1.0, -0.01), ("small", -0.01, 0.01)]
+      .map(|(id, first, next)| json!({ "id": id, "chunks": [ { "key": "p0", "vectors": { "chunkVector": encode(&get_vector(first, next)) } } ] }));
+   let engine = build_engine_with(get_chunk_schema(), &documents).await;
+   let search = |screening: Option<&str>| {
+      let vector = json!({ "field": "chunkVector", "f32": encode(&get_vector(1.0, 0.01)) });
+      let mut body = json!({ "vector": vector, "k": 1, "depth": 1, "vectorOversample": 1 });
+
+      if let Some(screening) = screening {
+         body["vectorScreening"] = json!(screening);
+      }
+
+      list_ids(&engine, body)
+   };
+
+   assert_eq!(search(None).await, vec!["small"]);
+   assert_eq!(search(Some("hamming")).await, vec!["small"]);
+   assert_eq!(search(Some("weighted")).await, vec!["large"]);
+}
+
+#[tokio::test]
 async fn a_breadth_decay_lets_many_close_chunks_outrank_one_closer_chunk() {
    let documents = [
       json!({ "id": "one", "chunks": [ make_chunk("p0", &[0]) ] }),

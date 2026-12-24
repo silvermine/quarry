@@ -613,9 +613,9 @@ fold each row into the document collector by row map (max per document; best chu
    then, with vectorBreadthDecay > 0, add the breadth bonus
 reads: read the probed rows' row map entries with their signatures, in the same round, never
        the whole row map; merge probed binary ranges at most 64 KiB apart, probed row map
-       ranges at most 8 KiB apart, and int8 rows at most 32 KiB apart into one read; never
-       load a whole matrix or row map into memory (a local replica may answer these reads
-       from whole copies on disk)
+       ranges at most 8 KiB apart, and int8 rows at most 32 KiB apart (16 KiB in a local
+       copy) into one read; never load a whole matrix or row map into memory (a local
+       replica may answer these reads from whole copies on disk)
 ```
 
    * **Ineligible rows never take a place.** The engine skips a row before the Hamming
@@ -649,6 +649,8 @@ reads: read the probed rows' row map entries with their signatures, in the same 
      signatures of a 1,024-dimension field reads 48,000 × 128 = 6,144,000 bytes. A rescore
      of 800 rows of 256 int8 dimensions reads 204,800 bytes. A larger oversample factor
      rescores more rows and, through the probe target, can scan more rows.
+   * **Weighted screening** is another way to choose the rows to rescore. See
+     [Weighted screening](#weighted-screening).
    * **Segments share the budgets.** Each segment has its own vector files. Thus the
      algorithm above runs one time per segment, with the `rows` and partitions of that
      segment, and the rescored rows of all segments fold into one collector. The
@@ -687,6 +689,42 @@ Vector retrieval is approximate by design: a row in an unprobed partition, or ou
 Hamming oversample, is never rescored. But vector retrieval must be deterministic. The
 probe set, the oversample, and the rescored rows depend only on the epoch and the request.
 They never depend on read timing, caching, or coalescing.
+
+### Weighted screening
+
+A Hamming distance counts each component of the query the same, but a large component
+changes the similarity more than a small one. With the request's `vectorScreening` set to
+`weighted`, the engine uses the size of each query component, and the stored signatures
+stay the same:
+
+```text
+u_i      = round(7.5 × (q_i / max|q| + 1))            4 bits, from 0 to 15
+plane k  = bit k of every u_i, k from 0 to 3
+distance = Σ 2^k × Hamming(row signature, plane k)
+```
+
+The lowest distance is exactly the highest dot product of the row's signs with the query
+in 4-bit steps. All of the values are integers, so the order is deterministic. For a field
+of more than 4,368 dimensions, the engine drops the lowest bits of each distance, so rows
+with almost equal distances can tie.
+
+Only some of the probed rows get this distance. Plane 3 holds the signs of the query, so
+the Hamming distance to plane 3 alone is a cheap first test. The engine calculates the
+full distance for the fifth of the probed rows that are nearest by that test, or for two
+times the budget if that is more. If `vectorRowsPerDocument` then leaves fewer rows than
+the budget, the engine calculates the full distance for all of the probed rows.
+
+This mode also changes the budget. The engine scans all segments first. Then it keeps the
+⌈`vectorOversample` × depth⌉ rows with the lowest distance in the whole epoch, ties to the
+lower segment and then the lower row. No segment has a minimum number of rows. Thus an
+index with many segments rescores the same number of rows as an index with one. Each
+segment probes its share of max(6 × that budget, `vectorScanTarget`) rows, also with no
+minimum. The eligibility test, `vectorRowsPerDocument`, and the int8 rescore do not
+change.
+
+The published RaBitQ method also compares a query of 4-bit components with 1-bit rows
+([Gao and Long, 2024](https://arxiv.org/abs/2405.12497)). Quarry's rows have no rotation,
+centroid, or correction factor, so Quarry's distance has no error bound.
 
 ## The collector
 
