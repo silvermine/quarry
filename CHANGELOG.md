@@ -3,6 +3,20 @@
 All notable changes to this project will be documented in this file.
 See [our coding standards][commit-messages] for commit guidelines.
 
+### [0.11.1](https://github.com/silvermine/quarry/compare/v0.11.0...v0.11.1) (2026-12-24)
+
+
+### Features
+
+* add weighted screening of vector rows, off by default ([f5f3249](https://github.com/silvermine/quarry/commit/f5f3249a9a63329f59ed3bfcec76e437f0e7f450))
+
+
+### Performance Improvements
+
+* compile claims only when a visibility is not memoized ([912201d](https://github.com/silvermine/quarry/commit/912201d42fcbf80f25c8655029ec8c7018c0a91d))
+* read rescore rows in one pass, with a narrower gap in local copies ([8ff2d10](https://github.com/silvermine/quarry/commit/8ff2d1061e419ba2dfd98258b1e4cdf5a520166e))
+
+
 ## [0.11.0](https://github.com/silvermine/quarry/compare/v0.10.0...v0.11.0) (2026-12-23)
 
 
