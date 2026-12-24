@@ -1117,6 +1117,10 @@ impl BlobStore for ReplicaStore {
       self.shared.inner.get(key, range).await
    }
 
+   fn is_local(&self, key: &str) -> bool {
+      self.shared.lock().entries.get(key).is_some_and(|entry| matches!(entry.status, Status::Ready { .. }))
+   }
+
    async fn head(&self, key: &str) -> Result<Option<BlobMetadata>> {
       self.shared.inner.head(key).await
    }
@@ -1203,9 +1207,11 @@ mod tests {
       let store = ReplicaStore::new(inner, make_options(root.join("replica"), 1000)).unwrap();
       let range = Some(ByteRange { offset: 10, length: 20 });
 
+      assert!(!store.is_local("s/vec/f/i8.bin"));
       assert_eq!(store.get("s/vec/f/i8.bin", range).await.unwrap(), body.slice(10..30));
       wait_until_idle(&store).await;
       assert_eq!(store.get_stats().ready_bytes, 201);
+      assert!(store.is_local("s/vec/f/i8.bin"));
 
       // Served locally now, even with the inner object gone.
       std::fs::remove_dir_all(root.join("store")).unwrap();
@@ -1649,6 +1655,7 @@ mod tests {
       store.retain_index("a", &HashSet::new());
       wait_until_stopped(&store).await;
       assert_eq!(keys.map(|key| store.count_missing([key])), [1, 1, 1, 0]);
+      assert_eq!(keys.map(|key| store.is_local(key)), [false, false, false, true]);
       assert_eq!(store.get_stats().ready_bytes, BODY_BYTES);
       assert!(store.take_evicted().is_empty(), "the host removed them, not the need for room");
       std::fs::remove_dir_all(&root).unwrap();

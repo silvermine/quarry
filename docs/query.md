@@ -418,16 +418,18 @@ needs, by ranged reads. It never downloads a whole structure before it answers:
      coalesces vector reads. It merges probed ranges of the binary signature matrix that
      are at most 64 KiB apart into one read. It does the same for probed row map ranges
      that are at most 8 KiB apart, and for int8 rescore rows that are at most 32 KiB
-     apart. Each gap balances two costs. First, every byte that a read returns shares the
-     one network link of the worker, so an unnecessary kilobyte delays every other
-     transfer. Second, every request costs the worker processor time to sign, send, and
-     receive. The processor of a function host is slow, so the hundreds of requests of a
-     cold query are a large part of its time. Rescore rows are scattered and each row is
-     large. Thus a merge of them saves many requests, for bytes that the link carries
-     quickly. Row map entries are small, so a narrow gap already merges most of them. The
-     binary matrix keeps a wide gap because probed partitions are long runs of rows, so
-     its gaps are few. Each request also has a price, and the merged reads decrease the
-     total price.
+     apart, or 16 KiB when a [local replica](#the-local-replica) has the matrix. Each gap
+     balances two costs. First, every byte that a read returns shares the one network link
+     of the worker, so an unnecessary kilobyte delays every other transfer. Second, every
+     request costs the worker processor time to sign, send, and receive. The processor of
+     a function host is slow, so the hundreds of requests of a cold query are a large part
+     of its time. Rescore rows are scattered and each row is large. Thus a merge of them
+     saves many requests, for bytes that the link carries quickly. Row map entries are
+     small, so a narrow gap already merges most of them. The binary matrix keeps a wide
+     gap because probed partitions are long runs of rows, so its gaps are few. Each
+     request also has a price, and the merged reads decrease the total price. A read of a
+     local copy has no request, but it copies the bytes between the rows. Thus the gap of
+     rescore rows is narrower there.
    * It never loads a whole vector matrix or row map into memory, on the query path or in
      the background. A [local replica](#the-local-replica) answers these same ranged reads
      from whole copies on local disk, when it has them.

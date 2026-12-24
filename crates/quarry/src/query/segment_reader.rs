@@ -148,6 +148,10 @@ impl TieredStore {
       result
    }
 
+   pub fn is_local(&self, key: &str) -> bool {
+      self.serving.is_local(key)
+   }
+
    async fn get_untraced(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes> {
       let bytes = match self.serving.get(key, range).await {
          Ok(bytes) => bytes,
@@ -886,55 +890,37 @@ impl SegmentReader {
       self.store.get(&object_key, to_range((HEADER_SIZE + (start_row * row_bytes)) as u64, (row_count * row_bytes) as u64)).await
    }
 
+   /// Whether this machine has a whole copy of an object, which answers its ranged reads.
+   pub fn is_local(&self, relative_key: &str) -> bool {
+      self.store.is_local(&self.get_object_key(relative_key))
+   }
+
    pub fn is_cached(&self, relative_key: &str) -> bool {
       self.cache.get(&self.get_object_key(relative_key)).is_some()
    }
 
    /// Read rows of a vector matrix by ranged reads, merging nearby ranges. `rows` are
-   /// ascending; rows at most `max_gap_rows` apart share a read. Returns each wanted
-   /// row's bytes, by row number.
-   pub async fn read_matrix_rows(&self, key: &str, row_bytes: usize, rows: &[usize], max_gap_rows: usize) -> Result<HashMap<usize, Bytes>> {
-      let object_key = self.get_object_key(key);
-      let mut result = HashMap::with_capacity(rows.len());
+   /// ascending; rows at most `max_gap_rows` apart share a read. Returns the bytes of each
+   /// wanted row, in the order of `rows`.
+   pub async fn read_matrix_rows(&self, key: &str, row_bytes: usize, rows: &[usize], max_gap_rows: usize) -> Result<Vec<Bytes>> {
+      debug_assert!(rows.is_sorted(), "the wanted rows of {key} are not ascending");
 
-      if let Some(cached) = get_cached::<Bytes>(&self.cache, &object_key) {
-         for &row in rows {
-            result.insert(row, cached.slice(row * row_bytes..(row + 1) * row_bytes));
-         }
-         return Ok(result);
+      let object_key = &self.get_object_key(key);
+
+      if let Some(cached) = get_cached::<Bytes>(&self.cache, object_key) {
+         return Ok(rows.iter().map(|&row| cached.slice(row * row_bytes..(row + 1) * row_bytes)).collect());
       }
 
-      let mut runs: Vec<(usize, usize)> = Vec::new();
+      let parts = try_join_all(rows.chunk_by(|previous, next| next - previous <= max_gap_rows).map(|run| async move {
+         let (start, end) = (run[0], run[run.len() - 1] + 1);
+         let range = to_range((HEADER_SIZE + (start * row_bytes)) as u64, ((end - start) * row_bytes) as u64);
+         let bytes = self.store.get(object_key, range).await?;
 
-      for &row in rows {
-         match runs.last_mut() {
-            Some(last) if (row as i64) - (last.1 as i64) <= max_gap_rows as i64 => last.1 = last.1.max(row),
-            _ => runs.push((row, row)),
-         }
-      }
-
-      let parts = try_join_all(runs.iter().map(|&(start, end)| {
-         let object_key = &object_key;
-
-         async move {
-            let bytes = self
-               .store
-               .get(object_key, to_range((HEADER_SIZE + (start * row_bytes)) as u64, ((end - start + 1) * row_bytes) as u64))
-               .await?;
-
-            Ok::<_, QuarryError>(
-               rows
-                  .iter()
-                  .filter(|&&row| start <= row && row <= end)
-                  .map(|&row| (row, bytes.slice((row - start) * row_bytes..(row - start + 1) * row_bytes)))
-                  .collect::<Vec<_>>(),
-            )
-         }
+         Ok::<_, QuarryError>(run.iter().map(move |row| bytes.slice((row - start) * row_bytes..(row - start + 1) * row_bytes)))
       }))
       .await?;
 
-      result.extend(parts.into_iter().flatten());
-      Ok(result)
+      Ok(parts.into_iter().flatten().collect())
    }
 
    async fn get_block_ranges(&self) -> Result<Arc<Vec<DictionaryBlockRange>>> {
@@ -1075,6 +1061,46 @@ mod tests {
 
    fn sum_of<T: Copy + Into<u64>>(values: &[T]) -> String {
       values.iter().map(|&value| value.into() as u128).sum::<u128>().to_string()
+   }
+
+   #[tokio::test]
+   async fn matrix_rows_come_in_order_and_share_a_read_when_they_are_near() {
+      let matrix: Vec<u8> = std::iter::repeat_n(0, HEADER_SIZE).chain((0..40u8).flat_map(|row| [row, row])).collect();
+      let store = memory(&[("indexes/test/segments/s/i8.bin", matrix)]);
+      let entry: SegmentEntry = serde_json::from_value(json!({
+         "id": "s", "kind": "base", "ordBase": 0, "docCount": 0, "chunkCount": 0, "impactScale": 1.0, "idmap": "idmap.bin",
+         "dict": { "index": "dict.idx", "blocks": "dict.blk", "terms": 0 }, "postings": [], "positions": [], "fast": {}, "vectors": {},
+         "docstore": { "rowsPerGroup": 1, "groups": 0, "rows": "rows.bin", "offsets": "offsets.bin" }, "objects": {},
+      }))
+      .unwrap();
+      let tiers = Arc::new(TieredStore::with_one_tier(store.clone()));
+      let reader = SegmentReader::new(tiers, "test", Arc::new(entry), Arc::new(LruCache::new(1 << 20)), None);
+      let read = |rows: &'static [usize], gap: usize| {
+         let (reader, store) = (&reader, &store);
+
+         async move {
+            store.reads.lock().unwrap().clear();
+
+            let read = reader.read_matrix_rows("i8.bin", 2, rows, gap).await.unwrap();
+            let values: Vec<usize> = read.iter().map(|bytes| bytes[0] as usize).collect();
+
+            assert!(read.iter().all(|bytes| bytes.len() == 2 && bytes[0] == bytes[1]));
+            assert_eq!(values, rows);
+
+            let reads = store.reads.lock().unwrap();
+
+            reads
+               .iter()
+               .map(|(_, range)| range.unwrap())
+               .map(|range| (range.offset as usize - HEADER_SIZE, range.length))
+               .collect::<Vec<_>>()
+         }
+      };
+
+      assert_eq!(read(&[1, 2, 5, 9, 39], 3).await, [(2, 10), (18, 2), (78, 2)]);
+      assert_eq!(read(&[1, 2, 5, 9, 39], 4).await, [(2, 18), (78, 2)]);
+      assert_eq!(read(&[3, 4], 0).await, [(6, 2), (8, 2)]);
+      assert!(read(&[], 4).await.is_empty());
    }
 
    #[tokio::test]
@@ -1419,9 +1445,7 @@ mod tests {
             });
             step!(format!("{}:matrixRows", id), {
                let rows = reader.read_matrix_rows(&field.i8, field.i8_dims as usize, &[1, 2, 9, 30, 31, 500], 4).await.unwrap();
-               let mut rows: Vec<_> = rows.into_iter().collect();
-               rows.sort_by_key(|(row, _)| *row);
-               json!(rows.iter().map(|(row, part)| json!([row, sum_of(part)])).collect::<Vec<_>>())
+               json!([1, 2, 9, 30, 31, 500].iter().zip(&rows).map(|(row, part)| json!([row, sum_of(part)])).collect::<Vec<_>>())
             });
             step!(format!("{}:rowmap", id), {
                let map = reader.get_row_map(field).await.unwrap();

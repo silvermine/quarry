@@ -78,6 +78,13 @@ pub trait BlobStore: Send + Sync {
       Err(QuarryError::Other(format!("store is read-only: cannot write {key}")))
    }
 
+   /// Whether a local replica answers a read of this object from its whole copy, where a
+   /// request costs little and a caller gains nothing by reading far past the bytes it wants.
+   fn is_local(&self, key: &str) -> bool {
+      let _ = key;
+      false
+   }
+
    /// The S3 general-purpose bucket that this store is, when it is one, so that another
    /// bucket can copy from it without moving the bytes through this process.
    fn get_bucket(&self) -> Option<&str> {

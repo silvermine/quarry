@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use bytes::Bytes;
+
 use crate::errors::Result;
 use crate::formats::vectors::{
    get_int8_dot, get_int8_similarity, get_signature, hamming, quantize_int8, Centroids, PartitionDirectory, NO_CHUNK,
@@ -19,6 +21,11 @@ const PROBE_FACTOR: f64 = 6.0;
 const RESCORE_GAP_BYTES: usize = 32768;
 const PROBE_GAP_BYTES: usize = 65536;
 const ROW_MAP_GAP_BYTES: usize = 8192;
+
+/// A read of a local copy has no request to save, but it copies the bytes between the
+/// rows, so a narrower gap costs less.
+const LOCAL_RESCORE_GAP_BYTES: usize = 16384;
+
 const ROW_OWNER_BYTES: usize = 8;
 const INELIGIBLE: u16 = u16::MAX;
 
@@ -318,26 +325,23 @@ fn get_breadth_score(rows: &mut [f64], breadth: Breadth) -> f64 {
    total
 }
 
-/// Rescore the selected rows and fold them into documents by maximum similarity, keeping
-/// each document where it was first met. A breadth decay above 0 adds the document's
-/// other rescored rows to its score (docs/ranking.md#vector-retrieval).
-fn fold_rows<'a>(
+/// Rescore the selected rows, whose int8 rows are `rows` in the same order, and fold them
+/// into documents by maximum similarity, keeping each document where it was first met. A
+/// breadth decay above 0 adds the document's other rescored rows to its score
+/// (docs/ranking.md#vector-retrieval).
+fn fold_rows(
    selected: Vec<SelectedRow>,
    segment_index: usize,
    int8_query: &[i8],
    breadth: Breadth,
-   row_bytes: impl Fn(usize) -> Option<&'a [u8]>,
+   rows: &[impl AsRef<[u8]>],
 ) -> Vec<VectorScore> {
    let mut by_document: HashMap<u32, usize> = HashMap::with_capacity(selected.len());
    let mut scores: Vec<VectorScore> = Vec::with_capacity(selected.len());
    let mut row_scores: Vec<Vec<f64>> = Vec::new();
 
-   for SelectedRow { row, document, chunk } in selected {
-      // A row the read did not return scores as an all-zero vector would.
-      let score = match row_bytes(row) {
-         Some(bytes) => get_int8_similarity(bytes, 0, int8_query),
-         None => 0.0,
-      };
+   for (SelectedRow { row, document, chunk }, bytes) in selected.into_iter().zip(rows) {
+      let score = get_int8_similarity(bytes.as_ref(), 0, int8_query);
 
       let best = VectorScore {
          segment_index,
@@ -432,10 +436,17 @@ pub async fn search_segment_vectors(
 
    let int8_query = quantize_int8(&query.values, i8_dims);
    let wanted: Vec<usize> = selected.iter().map(|row| row.row).collect();
-   let rescore_gap = RESCORE_GAP_BYTES.checked_div(i8_dims).unwrap_or(usize::MAX);
-   let rescore_rows = segment.reader.read_matrix_rows(&record.i8, i8_dims, &wanted, rescore_gap).await?;
+   let rows = read_rescore_rows(segment, record, &wanted).await?;
 
-   Ok(fold_rows(selected, segment_index, &int8_query, breadth, |row| rescore_rows.get(&row).map(|bytes| &bytes[..])))
+   Ok(fold_rows(selected, segment_index, &int8_query, breadth, &rows))
+}
+
+/// Read rows of a field's int8 matrix, in the order of `rows`, which are ascending.
+async fn read_rescore_rows(segment: &SegmentState, record: &VectorFieldRecord, rows: &[usize]) -> Result<Vec<Bytes>> {
+   let i8_dims = record.i8_dims as usize;
+   let gap_bytes = if segment.reader.is_local(&record.i8) { LOCAL_RESCORE_GAP_BYTES } else { RESCORE_GAP_BYTES };
+
+   segment.reader.read_matrix_rows(&record.i8, i8_dims, rows, gap_bytes.checked_div(i8_dims).unwrap_or(usize::MAX)).await
 }
 
 /// A similarity above a floor, as a share of the rest of the range, from 0 to 1.
@@ -452,11 +463,10 @@ pub(crate) async fn read_row_similarities(
    rows: &[usize],
 ) -> Result<HashMap<usize, f64>> {
    let i8_dims = record.i8_dims as usize;
-   let gap = RESCORE_GAP_BYTES.checked_div(i8_dims).unwrap_or(usize::MAX);
-   let read = segment.reader.read_matrix_rows(&record.i8, i8_dims, rows, gap).await?;
+   let read = read_rescore_rows(segment, record, rows).await?;
    let query = quantize_int8(values, i8_dims);
 
-   Ok(read.into_iter().map(|(row, bytes)| (row, get_int8_similarity(&bytes, 0, &query))).collect())
+   Ok(rows.iter().zip(read).map(|(&row, bytes)| (row, get_int8_similarity(&bytes, 0, &query))).collect())
 }
 
 #[cfg(test)]
@@ -607,8 +617,8 @@ mod tests {
          SelectedRow { row: 2, document: 5, chunk: 1 },
          SelectedRow { row: 3, document: 5, chunk: 2 },
       ];
-      let rows: [&[u8]; 4] = [&[1], &[3], &[2], &[2]];
-      let scores = fold_rows(selected, 4, &[1], Breadth { decay: 0.0, floor: 0.0 }, |row| if row == 1 { None } else { Some(rows[row]) });
+      let rows: [&[u8]; 4] = [&[1], &[0], &[2], &[2]];
+      let scores = fold_rows(selected, 4, &[1], Breadth { decay: 0.0, floor: 0.0 }, &rows);
 
       assert_eq!(scores.len(), 2);
       assert_eq!((scores[0].ordinal, scores[0].best_row, scores[0].best_chunk_index), (5, 2, Some(1)));
@@ -690,9 +700,9 @@ mod tests {
             };
             let selected = select_nearest_rows(&selection, |ordinal| ordinal % 7 != 3);
             let int8_query = quantize_int8(&queries[qi], i8_dims);
-            let scores = fold_rows(selected, 0, &int8_query, Breadth { decay: 0.0, floor: 0.0 }, |row| {
-               Some(&i8_rows[HEADER_SIZE + row * i8_dims..HEADER_SIZE + (row + 1) * i8_dims])
-            });
+            let rows: Vec<&[u8]> =
+               selected.iter().map(|row| &i8_rows[HEADER_SIZE + row.row * i8_dims..HEADER_SIZE + (row.row + 1) * i8_dims]).collect();
+            let scores = fold_rows(selected, 0, &int8_query, Breadth { decay: 0.0, floor: 0.0 }, &rows);
             let actual: Vec<serde_json::Value> = scores
                .iter()
                .map(|s| serde_json::json!([s.ordinal, hex::encode(s.score.to_le_bytes()), s.best_row, s.best_chunk_index]))
