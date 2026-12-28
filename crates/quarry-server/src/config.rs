@@ -1,5 +1,6 @@
 //! The server's configuration, from environment variables only (docs/server.md#configuration).
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -46,6 +47,10 @@ pub struct Config {
    pub hot_indexes: usize,
    pub max_open_copies: usize,
    pub warm_indexes: Vec<String>,
+
+   /// With how many of the first indexes of the start list the server is ready, or `None`
+   /// for all of them.
+   pub ready_indexes: Option<usize>,
 
    /// The list in the store that tells which indexes to hold, and how often to look at it.
    pub warm_list: Option<String>,
@@ -123,12 +128,13 @@ impl Config {
          Some(other) => return Err(format!("WARM_OBJECTS must be all or vectors, not {other}")),
       };
 
+      let mut named = HashSet::new();
       let warm_indexes: Vec<String> = env
          .get("WARM_INDEXES")
          .unwrap_or_default()
          .split(',')
          .map(str::trim)
-         .filter(|index| !index.is_empty())
+         .filter(|index| !index.is_empty() && named.insert(index.to_string()))
          .map(str::to_string)
          .collect();
 
@@ -136,6 +142,9 @@ impl Config {
          assert_valid_index_id(index).map_err(|err| format!("WARM_INDEXES: {err}"))?;
       }
 
+      // Without a value, the server waits for all. So 0 is a mistake: for a server that
+      // waits for no copy, there is READY_WARM_TIMEOUT_S.
+      let ready_indexes = env.get("READY_INDEXES").map(|_| env.at_least_one("READY_INDEXES", 1)).transpose()?;
       let warm_list = env.get("WARM_LIST");
 
       if let Some(list) = &warm_list {
@@ -180,6 +189,7 @@ impl Config {
          hot_indexes: env.parse("HOT_INDEXES", 20)?,
          max_open_copies: env.at_least_one("MAX_OPEN_COPIES", 16_384)?,
          warm_indexes,
+         ready_indexes,
          warm_list,
          warm_list_interval: Duration::from_secs(env.at_least_one("WARM_LIST_INTERVAL_S", 60)? as u64),
          status_interval,
@@ -205,15 +215,23 @@ mod tests {
 
    #[test]
    fn reads_defaults_and_derived_limits() {
-      let config = read(&[("QUARRY_BUCKET", "indexes"), ("REPLICA_MB", "10"), ("THREADS", "3"), ("WARM_INDEXES", "a, b,,")]).unwrap();
+      let config = read(&[("QUARRY_BUCKET", "indexes"), ("REPLICA_MB", "10"), ("THREADS", "3"), ("WARM_INDEXES", "a, b,,a")]).unwrap();
 
       assert_eq!(config.source, Source::Bucket("indexes".to_string()));
       assert_eq!((config.max_in_flight, config.max_queued), (6, 12));
       assert_eq!(config.replica_bytes, 10 * MIB);
       assert_eq!(config.replica_streams, 32);
       assert_eq!(config.warm_indexes, ["a", "b"]);
+      assert_eq!(config.ready_indexes, None);
       assert_eq!(config.max_switch_delay, Duration::from_secs(300));
       assert_eq!(config.ready_warm_timeout, Duration::from_secs(900));
+   }
+
+   #[test]
+   fn reads_with_how_many_indexes_the_server_is_ready() {
+      let config = read(&[("QUARRY_BUCKET", "indexes"), ("REPLICA_MB", "10"), ("READY_INDEXES", "3")]).unwrap();
+
+      assert_eq!(config.ready_indexes, Some(3));
    }
 
    #[test]
@@ -228,6 +246,8 @@ mod tests {
       assert!(with(("WARM_LIST", "a/b")).contains("WARM_LIST"));
       assert!(with(("WARM_INDEXES", "a,b/c")).contains("WARM_INDEXES"));
       assert!(with(("WRITE_STATUS", "true")).contains("WARM_LIST"));
+      assert!(with(("READY_INDEXES", "0")).contains("READY_INDEXES"));
+      assert!(with(("READY_INDEXES", "all")).contains("READY_INDEXES"));
       assert!(with(("MAX_IN_FLIGHT", "0")).contains("MAX_IN_FLIGHT"));
       assert!(with(("WARM_OBJECTS", "some")).contains("WARM_OBJECTS"));
       assert!(with(("LOG_REQUESTS", "yes")).contains("LOG_REQUESTS"));

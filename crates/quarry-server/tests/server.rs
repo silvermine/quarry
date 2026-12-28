@@ -55,8 +55,8 @@ struct FaultyStore {
    inner: Arc<dyn BlobStore>,
    fault: std::sync::Mutex<Option<Fault>>,
 
-   /// Reads of keys that start with this wait until it is gone.
-   held: std::sync::Mutex<Option<String>>,
+   /// Reads of keys that start with one of these wait until it is gone.
+   held: std::sync::Mutex<Vec<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -68,7 +68,7 @@ enum Fault {
 #[async_trait::async_trait]
 impl BlobStore for FaultyStore {
    async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes, QuarryError> {
-      while self.held.lock().unwrap().as_ref().is_some_and(|held| key.starts_with(held)) {
+      while self.held.lock().unwrap().iter().any(|held| key.starts_with(held)) {
          tokio::time::sleep(Duration::from_millis(5)).await;
       }
 
@@ -521,17 +521,7 @@ async fn copies_the_most_wanted_index_of_the_start_list_last() {
    let harness = Harness::new(&indexes, &[("WARM_INDEXES", "a,b,c,d,e"), ("REPLICA_STREAMS", "1")]).await;
 
    harness.start_and_wait_until_ready().await;
-
-   let mut copied: Vec<String> = Vec::new();
-
-   for call in harness.calls.calls().iter().filter(|call| call.key.contains("/segments/")) {
-      let index = call.key.split('/').nth(1).unwrap().to_string();
-
-      if !copied.contains(&index) {
-         copied.push(index);
-      }
-   }
-   assert_eq!(copied, ["e", "d", "c", "b", "a"]);
+   assert_eq!(list_copied(&harness, 0), ["e", "d", "c", "b", "a"]);
 }
 
 #[tokio::test]
@@ -550,6 +540,186 @@ async fn a_start_list_larger_than_the_disk_keeps_its_most_wanted_indexes() {
 
       assert_eq!((stats["localEpoch"] == 1, &stats["isTooLarge"]), (is_local, &json!(!is_local)), "{stats}");
    }
+}
+
+/// The indexes whose objects the store gave after the first `skipped` calls, in the order
+/// of the first object of each.
+fn list_copied(harness: &Harness, skipped: usize) -> Vec<String> {
+   let mut copied: Vec<String> = Vec::new();
+
+   for call in harness.calls.calls().iter().skip(skipped).filter(|call| call.key.contains("/segments/")) {
+      let index = call.key.split('/').nth(1).unwrap().to_string();
+
+      if !copied.contains(&index) {
+         copied.push(index);
+      }
+   }
+   copied
+}
+
+/// Let the store answer no read of the segments of these indexes, and of no others.
+fn hold(harness: &Harness, indexes: &[&str]) {
+   *harness.faults.held.lock().unwrap() = indexes.iter().map(|index| format!("indexes/{index}/segments/")).collect();
+}
+
+/// Wait until the server that runs has the first epoch of an index on its disk.
+async fn wait_until_copied(harness: &Harness, index: &str) {
+   wait_until_epoch_copied(harness, index, 1).await;
+}
+
+async fn wait_until_epoch_copied(harness: &Harness, index: &str, epoch: u64) {
+   for _ in 0..1000 {
+      if harness.get_index(index).await["localEpoch"] == epoch {
+         return;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+   }
+   panic!("epoch {epoch} of {index} never became local: {}", harness.get_index(index).await);
+}
+
+#[tokio::test]
+async fn an_index_that_storage_does_not_answer_for_holds_up_no_new_epoch() {
+   let harness = Harness::new(&["a", "b"], &[("WARM_INDEXES", "a,b"), ("READY_INDEXES", "1")]).await;
+
+   // The server is ready with a, and then waits for an answer about b.
+   *harness.faults.held.lock().unwrap() = vec!["indexes/b/log/".to_string()];
+   harness.start_and_wait_until_ready().await;
+   tokio::time::sleep(Duration::from_millis(1100)).await;
+
+   commit(&harness.store, "a", 2).await;
+   tokio::time::sleep(Duration::from_millis(1100)).await;
+   harness.search("a").await;
+   wait_until_epoch_copied(&harness, "a", 2).await;
+   assert_eq!(harness.get_index("b").await["localEpoch"], Value::Null);
+
+   hold(&harness, &[]);
+   wait_until_copied(&harness, "b").await;
+}
+
+#[tokio::test]
+async fn is_ready_with_the_first_indexes_and_copies_no_other_before() {
+   let harness = Harness::new(&["a", "b", "c"], &[("WARM_INDEXES", "a,b,c"), ("READY_INDEXES", "2")]).await;
+
+   hold(&harness, &["a"]);
+   harness.app.start();
+   tokio::time::sleep(Duration::from_millis(1500)).await;
+   assert!(!harness.app.is_ready());
+   assert_eq!(list_copied(&harness, 0), ["b"]);
+
+   hold(&harness, &["c"]);
+   harness.start_and_wait_until_ready().await;
+   assert_eq!(harness.get_index("a").await["localEpoch"], 1);
+   assert_eq!(harness.get_index("c").await["localEpoch"], Value::Null);
+
+   hold(&harness, &[]);
+   wait_until_copied(&harness, "c").await;
+}
+
+#[tokio::test]
+async fn copies_the_indexes_after_the_ready_ones_in_the_order_of_the_list() {
+   let variables = [("WARM_INDEXES", "a,b,c,d,e"), ("READY_INDEXES", "2"), ("REPLICA_STREAMS", "1")];
+   let harness = Harness::new(&["a", "b", "c", "d", "e"], &variables).await;
+
+   harness.start_and_wait_until_ready().await;
+   wait_until_copied(&harness, "e").await;
+   assert_eq!(list_copied(&harness, 0), ["b", "a", "c", "d", "e"]);
+}
+
+#[tokio::test]
+async fn a_search_moves_its_index_to_the_front_of_the_background_copies() {
+   let indexes = ["a", "b", "c", "d", "e", "f", "g"];
+   let variables = [("WARM_INDEXES", "a,b,c,d,e,f,g"), ("READY_INDEXES", "1"), ("REPLICA_STREAMS", "1")];
+   let harness = Harness::new(&indexes, &variables).await;
+
+   // Before the server looks at the rest of the list.
+   hold(&harness, &["a"]);
+   harness.app.start();
+   assert_eq!(harness.search("e").await.status, StatusCode::OK, "from storage");
+
+   let start = harness.calls.calls().len();
+
+   // And while copies wait: those of b and c take every place that there is, and d is
+   // next.
+   hold(&harness, &["b", "c"]);
+   harness.start_and_wait_until_ready().await;
+   wait_until_copied(&harness, "e").await;
+   assert_eq!(list_copied(&harness, start), ["a", "e"]);
+   assert_eq!(harness.search("f").await.status, StatusCode::OK);
+
+   let searched = harness.calls.calls().len();
+
+   hold(&harness, &[]);
+   wait_until_copied(&harness, "g").await;
+   wait_until_copied(&harness, "d").await;
+
+   let copied: Vec<String> = list_copied(&harness, searched).into_iter().filter(|index| !["b", "c"].contains(&index.as_str())).collect();
+
+   assert_eq!(copied, ["f", "d", "g"]);
+}
+
+#[tokio::test]
+async fn an_index_that_cannot_be_held_takes_a_place_among_the_ready_ones() {
+   let harness = Harness::new(&["a", "b"], &[("WARM_INDEXES", "none,a,b"), ("READY_INDEXES", "2")]).await;
+
+   hold(&harness, &["b"]);
+   harness.start_and_wait_until_ready().await;
+   assert_eq!((&harness.get_index("a").await["localEpoch"], &harness.get_index("b").await["localEpoch"]), (&json!(1), &Value::Null));
+}
+
+#[tokio::test]
+async fn more_ready_indexes_than_the_list_has_are_all_of_them() {
+   let harness = Harness::new(&["a", "b"], &[("WARM_INDEXES", "a,b"), ("READY_INDEXES", "9")]).await;
+
+   hold(&harness, &["b"]);
+   harness.app.start();
+   tokio::time::sleep(Duration::from_millis(1500)).await;
+   assert!(!harness.app.is_ready());
+   hold(&harness, &[]);
+   harness.start_and_wait_until_ready().await;
+}
+
+#[tokio::test]
+async fn background_copies_give_the_room_to_the_most_wanted_and_not_to_the_searched() {
+   let sized = Harness::new(&["a"], &[("WARM_INDEXES", "a")]).await;
+
+   sized.wait_for_local("a", 1).await;
+
+   let room = sized.get_replica_bytes().await * 5 / 2;
+   let variables = [("WARM_INDEXES", "a,b,c,d"), ("READY_INDEXES", "1")];
+   let harness = Harness::with(&["a", "b", "c", "d"], &variables, 0, Some(room)).await;
+
+   assert_eq!(harness.search("d").await.status, StatusCode::OK);
+   harness.start_and_wait_until_ready().await;
+   wait_until_copied(&harness, "b").await;
+
+   for (index, is_local) in [("a", true), ("b", true), ("c", false), ("d", false)] {
+      let stats = harness.get_index(index).await;
+
+      assert_eq!((stats["localEpoch"] == 1, &stats["isTooLarge"]), (is_local, &json!(!is_local)), "{stats}");
+   }
+}
+
+#[tokio::test]
+async fn after_the_timeout_the_rest_waits_no_longer_for_the_first() {
+   let variables = [("WARM_INDEXES", "a,b"), ("READY_INDEXES", "1"), ("READY_WARM_TIMEOUT_S", "1")];
+   let harness = Harness::new(&["a", "b"], &variables).await;
+
+   hold(&harness, &["a"]);
+   harness.start_and_wait_until_ready().await;
+   wait_until_copied(&harness, "b").await;
+   assert_eq!(harness.get_index("a").await["localEpoch"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_warm_request_does_not_wait_for_the_server_to_be_ready() {
+   let harness = Harness::new(&["a", "b", "c"], &[("WARM_INDEXES", "a,b,c"), ("READY_INDEXES", "1")]).await;
+
+   hold(&harness, &["a"]);
+   harness.app.start();
+   harness.post("/v1/warm", json!({ "indexes": [ "c" ], "pin": true })).await;
+   wait_until_copied(&harness, "c").await;
+   assert!(!harness.app.is_ready());
+   assert_eq!(harness.get_index("b").await["copyingEpoch"], Value::Null);
 }
 
 fn name_warm(indexes: &[&str]) -> Vec<WarmIndex> {
@@ -630,14 +800,14 @@ async fn a_ready_server_stays_ready_while_it_lacks_a_new_index_and_its_status_sa
    assert_eq!((whole.warm_list.as_ref(), whole.indexes["a"].local), (Some(&first), Some(1)));
 
    // The copy of the new index cannot end yet.
-   *harness.faults.held.lock().unwrap() = Some("indexes/b/segments/".to_string());
+   hold(&harness, &["b"]);
 
    let second = producer.put_warm_list("main", &name_warm(&["a", "b"])).await.unwrap();
    let lacking = wait_for_status(&harness, |status| status.warm_list.as_ref() == Some(&second)).await;
 
    assert_eq!((lacking.has_warm_list, lacking.indexes["b"].local), (false, None), "{lacking:?}");
    assert!(is_ready().await, "a load balancer must not take the server out for this");
-   *harness.faults.held.lock().unwrap() = None;
+   hold(&harness, &[]);
    wait_for_status(&harness, |status| status.has_warm_list && status.indexes["b"].local == Some(1)).await;
 
    // Nor for a list that is not valid, nor for storage that fails.
@@ -652,6 +822,52 @@ async fn a_ready_server_stays_ready_while_it_lacks_a_new_index_and_its_status_sa
    harness.set_fault(Some(Fault::Fail));
    tokio::time::sleep(Duration::from_millis(1500)).await;
    assert!(is_ready().await);
+}
+
+#[tokio::test]
+async fn a_server_that_is_ready_with_a_part_of_the_list_does_not_say_that_it_has_the_list() {
+   let harness = Harness::new(&["a", "b"], &[WITH_STATUS, &[("READY_INDEXES", "1")]].concat()).await;
+
+   Producer::new(harness.store.clone()).put_warm_list("main", &name_warm(&["a", "b"])).await.unwrap();
+   hold(&harness, &["b"]);
+   harness.start_and_wait_until_ready().await;
+
+   let part = wait_for_status(&harness, |status| status.indexes["a"].local == Some(1)).await;
+
+   assert_eq!((part.has_warm_list, part.indexes["b"].local), (false, None), "{part:?}");
+   tokio::time::sleep(Duration::from_millis(1500)).await;
+   wait_for_status(&harness, |status| !status.has_warm_list).await;
+
+   hold(&harness, &[]);
+   wait_for_status(&harness, |status| status.has_warm_list && status.indexes["b"].local == Some(1)).await;
+}
+
+#[tokio::test]
+async fn follows_a_list_that_changes_before_the_server_is_ready() {
+   let variables = [("WARM_LIST", "main"), ("READY_INDEXES", "1"), ("REPLICA_STREAMS", "1")];
+   let harness = Harness::new(&["a", "b", "c", "d", "e", "f"], &variables).await;
+   let producer = Producer::new(harness.store.clone());
+
+   producer.put_warm_list("main", &name_warm(&["a", "b", "c", "d"])).await.unwrap();
+   hold(&harness, &["a"]);
+   harness.app.start();
+   while harness.get_index("a").await["copyingEpoch"] != 1 {
+      tokio::time::sleep(Duration::from_millis(5)).await;
+   }
+
+   // The server is still ready with a. The new first index comes next, and then the rest
+   // in the new order, without b, which left the list.
+   producer.put_warm_list("main", &name_warm(&["e", "a", "f", "d", "c"])).await.unwrap();
+   harness.app.update_warm_list().await;
+   wait_until_copied(&harness, "e").await;
+   assert_eq!(list_copied(&harness, 0), ["e"]);
+   assert_eq!(harness.get_index("b").await, Value::Null);
+
+   hold(&harness, &[]);
+   harness.start_and_wait_until_ready().await;
+   assert_eq!(harness.get_index("a").await["localEpoch"], 1);
+   wait_until_copied(&harness, "c").await;
+   assert_eq!(list_copied(&harness, 0), ["e", "a", "f", "d", "c"]);
 }
 
 #[tokio::test]
