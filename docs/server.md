@@ -72,6 +72,7 @@ of these reasons:
 
    * **The start list.** `WARM_INDEXES` names indexes to copy when the server starts. They
      are pinned. When not all of them fit on the disk, the first ones have the room.
+     [Start and stop](#start-and-stop) has the order of the copies.
    * **The warm list.** With `WARM_LIST`, the server holds the indexes of a
      [list in the bucket](#the-warm-list), in place of `WARM_INDEXES`.
    * **A request.** `POST /v1/warm` copies more indexes, most wanted first. With `"pin":
@@ -176,7 +177,7 @@ gone.
 | | Asks | Changes |
 | --- | --- | --- |
 | [`/readyz`](#start-and-stop) | Can the server take requests? | Stays 200 from the first time until the server stops |
-| `hasWarmList` | Does the disk have every index of the newest list? | Goes false when the list names a new index, and true when the server has it |
+| `hasWarmList` | Does the disk have every index of the newest list, also with `READY_INDEXES`? | Goes false when the list names a new index, and true when the server has it |
 
 A server without a new index still answers its searches, from storage. Never use
 `hasWarmList` for a load balancer: one new index would take every server out of service at
@@ -206,8 +207,11 @@ server finds the new list, and none slips past the count.
 `/readyz` answers 200 after these steps:
 
    1. The server reads its bucket one time.
-   2. It copies each index of the start list that exists and that fits. The most wanted is
-      the last, because the system can still have the last files in memory.
+   2. It copies the start list, or only its first `READY_INDEXES` indexes. It leaves out
+      an index that does not exist, that it cannot read, or that does not fit. No other
+      index takes the place of one that it leaves out. The most wanted is the last of
+      these, because the system can still have the last files in memory. Without
+      `READY_INDEXES`, the whole list thus goes in reverse order.
    3. It gives up the pages of the other copies that are in memory, and reads the copies
       one time, the most wanted first in line for the memory that the container has left,
       so that the first searches do not wait for the disk. Copies that are still in memory
@@ -219,6 +223,27 @@ Then `/readyz` stays 200 until the server stops, whatever happens to storage, to
 or to the [warm list](#the-warm-list). Use `/readyz` for a load balancer, and `/healthz`
 to decide whether to replace the process. `/healthz` reads no storage, so a storage fault
 does not replace every server.
+
+**The rest of the list.** With `READY_INDEXES`, the server copies the other indexes of the
+list after step 3, or after `READY_WARM_TIMEOUT_S`:
+
+   * **They go in the order of the list,** the most wanted first. So put the indexes that
+     searches use before those that no search uses yet.
+   * **A search moves its index to the front,** before all indexes that no search used.
+     Until the index is local, storage answers its searches. The move does not change
+     which indexes have the room when not all of them fit.
+   * **They are [background copies](query.md#the-local-replica),** which leave the disk,
+     the network, and the page cache to the searches. Thus the rest of the list takes at
+     least two times as long as at full speed. Other copies, such as those of new epochs
+     and of `POST /v1/warm`, do not wait for them. But an object that is already copied in
+     the background when `POST /v1/warm` names its index ends at the background speed.
+   * **A new version of the warm list** that comes before the server is ready does not
+     change which indexes it waits for. The other indexes then go in the order of the new
+     version. An index that is new among its first `READY_INDEXES` is copied at full
+     speed.
+
+A search can thus read storage for any index after the first ones. Choose `READY_INDEXES`
+so that the first indexes get nearly all searches, and fit in the page cache.
 
 **Health check settings.** Searches and health checks share threads, so a check can wait
 behind searches that read a slow disk. Give each check a timeout of 5 seconds, and act
@@ -257,7 +282,7 @@ the free disk.
 | `CACHE_MB` | 1024 | The [memory cache](query.md#the-caches) |
 | `MANIFEST_CACHE_MB` | 64 | The manifests kept in memory, by their stored size |
 | `HOT_INDEXES` | 20 | How many of the most searched indexes the memory cache keeps ([sharing one worker](query.md#sharing-one-worker-across-many-indexes)) |
-| `LOCAL_DIRECTORY` | `/var/lib/quarry` | Holds the subfolders of the local replica and the disk cache, which the server empties when it starts |
+| `LOCAL_DIRECTORY` | `/var/lib/quarry` | Holds the subfolders of the local replica and the disk cache, which the server empties when it starts. On Linux, use a volume and not a layer of the container: overlayfs does not flush a part of a file when it is asked to, so copies take the disk and the page cache from searches |
 | `REPLICA_MB` | Required | The disk for copies of indexes |
 | `DISK_CACHE_MB` | 1024 | The [disk cache](query.md#the-disk-cache), for indexes that are not local |
 | `REPLICA_STREAMS` | 32 | Full ranged reads (8 MiB) in flight for all copies together. Small objects count for less, so more of them are copied at once. The copies share `MAX_SOCKETS` with the searches that read storage |
@@ -271,6 +296,7 @@ the free disk.
 | `STATUS_INTERVAL_S` | 60 | How often the server writes its status when nothing changes, at most 60 |
 | `WARM_OBJECTS` | `all` | `all`, or `vectors` for only the small objects and the vector objects |
 | `MAX_SWITCH_DELAY_S` | 300 | The limit of copy, then switch, at most 900. 0 turns it off |
+| `READY_INDEXES` | All | How many of the first indexes of the start list `/readyz` waits for ([start and stop](#start-and-stop)), at least 1. A number larger than the list is the whole list |
 | `READY_WARM_TIMEOUT_S` | 900 | How long `/readyz` waits for the start list ([start and stop](#start-and-stop)) |
 | `DRAIN_DELAY_S` | 10 | [Start and stop](#start-and-stop) |
 | `SHUTDOWN_GRACE_S` | 30 | [Start and stop](#start-and-stop) |
@@ -335,7 +361,8 @@ container. Measure your own indexes.
    * **Time to start.** The copies of all 188 GB took 5 to 6 minutes at 500 MB/s. They
      would take about 25 minutes at 125 MB/s, which is longer than the default of
      `READY_WARM_TIMEOUT_S`. The read of the copies adds at most the time that the disk
-     needs for what fits in memory: 36 GB took 108 s.
+     needs for what fits in memory: 36 GB took 108 s. With `READY_INDEXES`, only the first
+     indexes count for this time.
 
 ## Logs and metrics
 

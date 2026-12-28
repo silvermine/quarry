@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use crate::admission::Admission;
 use crate::config::Config;
-use crate::keeper::{Keeper, Wanted};
+use crate::keeper::{Keeper, KeeperOptions, Wanted};
 use crate::process::{find_page_cache_room, read_process_stats};
 use crate::records::{Gauge, Metrics};
 use crate::stores::Stores;
@@ -26,7 +26,7 @@ use crate::stores::Stores;
 /// How often the server tries to read the store until it succeeds once.
 const STORE_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How often the server looks whether the copies of the start list are done.
+/// How often the server looks whether it has the copies to be ready with.
 const START_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// A status that changed is written after this part of the interval.
@@ -102,7 +102,13 @@ impl App {
          max_switch_delay_millis: config.max_switch_delay.as_millis() as i64,
          ..EngineOptions::new(stores.durable.clone(), stores.replica.clone())
       }));
-      let keeper = Arc::new(Keeper::new(engine.clone(), stores.replica.clone(), config.warm_objects, config.replica_min_queries));
+      let keeper = Arc::new(Keeper::new(KeeperOptions {
+         engine: engine.clone(),
+         replica: stores.replica.clone(),
+         objects: config.warm_objects,
+         min_queries: config.replica_min_queries,
+         ready_count: config.ready_indexes.unwrap_or(usize::MAX),
+      }));
 
       let server = generate_ksuid(&SystemClock, &SystemRandom).map(|id| id.to_string()).unwrap_or_default();
 
@@ -110,7 +116,7 @@ impl App {
 
       // With a warm list, the server must read that first.
       if config.warm_list.is_none() {
-         keeper.start_with(list_warm_indexes(&config));
+         keeper.start_with(&list_warm_indexes(&config));
       }
 
       Arc::new(App {
@@ -142,7 +148,7 @@ impl App {
 
       keep_running("the keeper", move || keeper.clone().run());
       keep_running("the first read of the store", move || store.clone().read_store_once());
-      keep_running("the first read of the copies", move || copies.clone().preload_start_list());
+      keep_running("the first read of the copies", move || copies.clone().preload_ready_list());
       if self.config.warm_list.is_some() {
          let list = self.clone();
 
@@ -172,10 +178,16 @@ impl App {
       }
    }
 
-   /// Read the copies of the start list once when they are done, as far as they fit in memory,
-   /// so that the first searches do not wait for the disk.
-   async fn preload_start_list(self: Arc<Self>) {
-      while !self.keeper.is_start_list_done() {
+   /// Read the copies that the server is ready with once when they are done, as far as
+   /// they fit in memory, so that the first searches do not wait for the disk. Only then
+   /// does the rest of the start list get its copies, or when the server no longer waits
+   /// to be ready.
+   async fn preload_ready_list(self: Arc<Self>) {
+      while !self.keeper.is_ready_list_done() {
+         if self.has_waited() {
+            self.keeper.start_background();
+         }
+
          tokio::time::sleep(START_POLL).await;
       }
 
@@ -184,12 +196,19 @@ impl App {
          // own, and the last tenth is for what nothing else here counts.
          let room = room.saturating_sub(self.config.cache_bytes * 135 / 100) * 9 / 10;
          let started = Instant::now();
-         let bytes = self.replica.preload(&self.keeper.get_start_list().unwrap_or_default(), room).await;
+         let bytes = self.replica.preload(&self.keeper.get_ready_list().unwrap_or_default(), room).await;
 
          eprintln!("read {} MB of local copies into memory in {:.1} s", bytes / 1_000_000, started.elapsed().as_secs_f64());
       }
 
       self.has_preloaded.store(true, Ordering::SeqCst);
+      self.keeper.start_background();
+   }
+
+   /// Whether the server has waited for its copies for as long as it may before it is
+   /// ready.
+   fn has_waited(&self) -> bool {
+      self.started_at.elapsed() >= self.config.ready_warm_timeout
    }
 
    fn lock_warm_list(&self) -> MutexGuard<'_, FollowedList> {
@@ -202,7 +221,7 @@ impl App {
    async fn follow_warm_list(self: Arc<Self>) {
       let list = self.config.warm_list.as_deref().unwrap_or_default();
 
-      while self.keeper.get_start_list().is_none() {
+      while self.keeper.get_ready_list().is_none() {
          let found = get_warm_list(self.durable.as_ref(), list).await;
          let (version, wanted) = match &found {
             Ok(Some(found)) => (Some(found.version.clone()), list_wanted(found, &self.config)),
@@ -215,7 +234,7 @@ impl App {
          };
 
          self.note_warm_list(version, &wanted, found.err());
-         self.keeper.start_with(wanted);
+         self.keeper.start_with(&wanted);
       }
 
       loop {
@@ -367,8 +386,7 @@ impl App {
          return true;
       }
 
-      let has_waited = self.started_at.elapsed() >= self.config.ready_warm_timeout;
-      let is_ready = self.has_read_store.load(Ordering::SeqCst) && (has_waited || self.has_preloaded.load(Ordering::SeqCst));
+      let is_ready = self.has_read_store.load(Ordering::SeqCst) && (self.has_waited() || self.has_preloaded.load(Ordering::SeqCst));
 
       self.was_ready.store(is_ready, Ordering::SeqCst);
       is_ready
