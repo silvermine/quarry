@@ -169,6 +169,38 @@ the time that they add. Its `cold` mode drops the files of the index from the pa
 before each request. It fails when the drop fails, and warns when part of the index stays
 in the page cache.
 
+## Comparing two builds
+
+The `quarry-replay` binary of the `quarry-bench` crate tells whether a change of the
+engine changes any answer, and what the change costs. It needs no golden files, only two
+builds of `quarry-server`, an index, and a file of requests. Each line of the file is a
+JSON object with an `index` and a `request`.
+
+```bash
+quarry-replay run --url http://127.0.0.1:8080 --requests requests.jsonl --out before.jsonl
+quarry-replay run --url http://127.0.0.1:8081 --requests requests.jsonl --out after.jsonl
+quarry-replay compare --before before.jsonl --after after.jsonl
+```
+
+`run` sends the requests to a server and stores each answer with its times and its reads.
+`--concurrency` sets how many requests are in flight. `--rate` sends them at random times
+of that mean rate instead, whether or not the server keeps up, and `--passes` repeats
+them. `--count` and `--weights` draw requests in the proportions of a file of index
+weights, for a mixed load. `--seed` makes two runs draw the same requests. A request
+that gets no answer is stored with status 0. `quarry-replay help` lists all the flags.
+
+`compare` first prints the costs, with the spread between passes as a measure of the
+noise. Then it prints how many answers are equal byte for byte without their
+[`reads`](query.md#response). For each kind of difference, it prints the number, the
+size, and the worst cases. `Kind` in `differences.rs` says what each kind and its size
+mean. The command fails when anything differs, and also when a request is an error on
+both sides. When a change must change answers, `--allow top10=0.01` allows a kind in 1%
+of the requests. `--allow score=0:0.001` allows any number of differences of size 0.001
+or less.
+
+First compare a build with itself. A difference there comes from the run and not from a
+change.
+
 ## The 0.8 index fixture
 
 `crates/quarry/tests/fixtures/index-0.8` is a small index that the builder and producer of

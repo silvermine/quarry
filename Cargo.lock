@@ -1958,6 +1958,10 @@ dependencies = [
 name = "quarry-bench"
 version = "0.0.0"
 dependencies = [
+ "bytes",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "serde",
  "serde_json",
