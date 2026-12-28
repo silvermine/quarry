@@ -27,7 +27,7 @@ use bytes::Bytes;
 use futures::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{oneshot, Notify, Semaphore};
 
 use crate::build::log::get_key_index;
 use crate::cache::index_heat::IndexHeat;
@@ -50,6 +50,17 @@ pub const DEFAULT_MAX_OPEN_COPIES: usize = 256;
 
 /// The parts that one full ranged read of a copy counts as.
 const UNITS_PER_STREAM: u32 = 8;
+
+/// Background copies may take one of this many streams, and at least one.
+const BACKGROUND_SHARE: usize = 8;
+
+/// The speed that background copies take for the full speed when too little was copied
+/// before them to measure it: the baseline throughput of a common cloud volume.
+const ASSUMED_BYTES_PER_SECOND: f64 = 125_000_000.0;
+
+/// The most bytes that background copies write before they rest. Small, so that a read of a
+/// search that meets a write waits a few milliseconds at most.
+const BACKGROUND_WRITE_BYTES: usize = 1024 * 1024;
 const PRELOADS_IN_FLIGHT: usize = 16;
 const MAX_STREAMS: usize = 1024;
 
@@ -74,15 +85,34 @@ pub enum Eviction {
 /// Why a host copies a whole index, which decides what is copied first: the objects of a
 /// new epoch of an index that is already local, since searches wait for them to move to
 /// that epoch; then the indexes the host chose; then those that their queries chose.
+///
+/// Background copies have a lane of their own, with one stream in 8 and at least one, so
+/// they and the others go on at the same time. They write one group at a time, for at most
+/// half of the time of the disk and at most half of the speed that the others reached, and
+/// they leave the page cache to what searches read. In that lane, the indexes that were
+/// searched go first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyReason {
    NewEpoch,
    Chosen,
    Queried,
+   BackgroundSearched,
+   Background,
 }
 
 impl CopyReason {
-   const COUNT: usize = 3;
+   const COUNT: usize = 5;
+   const BACKGROUND: [CopyReason; 2] = [CopyReason::BackgroundSearched, CopyReason::Background];
+
+   /// Whether these copies are made in the background.
+   pub fn is_background(self) -> bool {
+      CopyReason::BACKGROUND.contains(&self)
+   }
+}
+
+/// Whether the copies of a queue are made in the background.
+fn is_background(queue: usize) -> bool {
+   CopyReason::BACKGROUND.iter().any(|reason| *reason as usize == queue)
 }
 
 pub struct ReplicaOptions {
@@ -138,6 +168,27 @@ impl ReplicaOptions {
          reads_in_flight: 0,
       }
    }
+
+   /// The units that a range counts as, of the `UNITS_PER_STREAM` of a full one.
+   fn count_units(&self, bytes: u64) -> u32 {
+      let chunk = self.chunk_bytes.max(1);
+
+      (bytes.min(chunk) * u64::from(UNITS_PER_STREAM)).div_ceil(chunk) as u32
+   }
+
+   /// The slots of its lane that a copy takes. In the background, a large object takes a
+   /// whole stream, so that an index that a search moves up does not wait behind many of
+   /// them.
+   fn count_slots(&self, size: Option<u64>, is_background: bool) -> usize {
+      match is_background {
+         true => self.count_units(size.unwrap_or(self.chunk_bytes)).max(1) as usize,
+         false => 1,
+      }
+   }
+
+   fn count_background_streams(&self) -> usize {
+      self.streams.div_ceil(BACKGROUND_SHARE)
+   }
 }
 
 /// The shared name of an object: every map and queue that names it holds the same text.
@@ -155,6 +206,10 @@ enum Status {
 
 struct Entry {
    status: Status,
+
+   /// The queue that the key waits in, or waited in last. The key can also be in others,
+   /// which it left.
+   queue: usize,
 
    /// The object's size, when a host gave it.
    size: Option<u64>,
@@ -182,12 +237,46 @@ struct IndexKeys {
 
 /// What the copier does next.
 enum Step {
-   Copy(Key, Option<u64>),
+   Copy {
+      key: Key,
+      size: Option<u64>,
+      is_background: bool,
+   },
    Delete,
 
-   /// Nothing is queued, and copies still run.
+   /// Nothing more can start until a copy that runs ends, or new work comes.
    Wait,
    Stop,
+}
+
+/// How fast the copies go that are not made in the background.
+#[derive(Default)]
+struct Speed {
+   bytes: u64,
+
+   /// The time in which at least one copy ran, up to the last bytes that the disk got. A
+   /// copy that hangs after that adds nothing. Neither do bytes on their way, so the speed is
+   /// never taken for higher than it was.
+   busy: Duration,
+   since: Option<Instant>,
+}
+
+impl Speed {
+   fn note_running(&mut self, is_running: bool) {
+      self.since = is_running.then(|| self.since.unwrap_or_else(Instant::now));
+   }
+
+   /// Count bytes that the disk has now, and the time that they took.
+   fn note_copied(&mut self, bytes: u64) {
+      self.bytes += bytes;
+      self.busy += self.since.replace(Instant::now()).map_or(Duration::ZERO, |since| since.elapsed());
+   }
+
+   /// The seconds that a byte takes, or `None` while fewer than `enough` bytes were
+   /// copied: these say more of the latency of the store than of its speed.
+   fn get_seconds_per_byte(&self, enough: u64) -> Option<f64> {
+      (self.bytes >= enough.max(1)).then(|| self.busy.as_secs_f64() / self.bytes as f64)
+   }
 }
 
 #[derive(Default)]
@@ -198,7 +287,7 @@ struct State {
    by_index: HashMap<String, IndexKeys>,
 
    /// Keys to copy, in the order of the queues: one for each `CopyReason`, and then one for
-   /// each suffix. A key whose entry is no longer queued is passed over.
+   /// each suffix. A key whose entry is no longer queued there is passed over.
    queues: Vec<VecDeque<Key>>,
 
    /// The indexes that lost copies to make room since a host last asked.
@@ -221,6 +310,13 @@ struct State {
    /// Copies started. Each has a number, which names its file, so that the delete of an old
    /// copy never meets a new copy of the same key.
    copies: u64,
+
+   full_speed: Speed,
+
+   /// The least seconds for each byte of a background write, from the first one on. It
+   /// does not follow `full_speed` after that: a small copy that runs alone takes the
+   /// latency of the store, and would make the background copies ever slower.
+   background_pace: Option<f64>,
 
    /// The keys whose copies are open, so that closing some does not look at every copy.
    open: HashSet<Key>,
@@ -280,18 +376,45 @@ impl State {
             let key: Key = key.into();
 
             self.by_index.entry(get_group(&key).to_string()).or_default().keys.insert(key.clone());
-            self
-               .entries
-               .insert(key.clone(), Entry { status: Status::Failed { at: Instant::now() }, size, is_pinned: false, is_dropped: false });
+            self.entries.insert(
+               key.clone(),
+               Entry { status: Status::Failed { at: Instant::now() }, queue, size, is_pinned: false, is_dropped: false },
+            );
             key
          }
       };
 
       self.update(&key, |entry| {
          entry.status = Status::Queued;
+         entry.queue = queue;
          entry.size = size.or(entry.size);
       });
       self.queues[queue].push_back(key);
+   }
+
+   /// Move a key that waits for its copy to a queue that comes earlier. One that is there,
+   /// or is copied now, stays where it is.
+   fn move_up(&mut self, key: &str, queue: usize) {
+      let Some((key, _)) =
+         self.entries.get_key_value(key).filter(|(_, entry)| matches!(entry.status, Status::Queued) && queue < entry.queue)
+      else {
+         return;
+      };
+      let key = key.clone();
+
+      self.update(&key, |entry| entry.queue = queue);
+      self.queues[queue].push_back(key);
+   }
+
+   /// Take the first key that waits in a queue.
+   fn pop_queued(&mut self, queue: usize) -> Option<Key> {
+      while let Some(key) = self.queues[queue].pop_front() {
+         if self.entries.get(&key).is_some_and(|entry| matches!(entry.status, Status::Queued) && entry.queue == queue) {
+            return Some(key);
+         }
+      }
+
+      None
    }
 
    fn set_pinned(&mut self, key: &str, is_pinned: bool) {
@@ -378,6 +501,11 @@ struct Shared {
    /// The network, and the memory, that copies may use, in `UNITS_PER_STREAM` for each stream.
    network: Semaphore,
 
+   /// The part of `network` that background copies may use.
+   background: Semaphore,
+
+   background_writer: Arc<BackgroundWriter>,
+
    /// Tells the copier of new work while it waits for copies that run.
    has_work: Notify,
    local_reads: LocalReads,
@@ -410,10 +538,20 @@ impl ReplicaStore {
 
       let state = State { queues: vec![VecDeque::new(); CopyReason::COUNT + options.suffixes.len()], ..State::default() };
       let network = Semaphore::new(options.streams * UNITS_PER_STREAM as usize);
+      let background = Semaphore::new(options.count_background_streams() * UNITS_PER_STREAM as usize);
       let local_reads = LocalReads::new(options.reads_in_flight);
 
       Ok(ReplicaStore {
-         shared: Arc::new(Shared { inner, options, state: Mutex::new(state), network, has_work: Notify::new(), local_reads }),
+         shared: Arc::new(Shared {
+            inner,
+            options,
+            state: Mutex::new(state),
+            network,
+            background,
+            background_writer: Arc::default(),
+            has_work: Notify::new(),
+            local_reads,
+         }),
       })
    }
 
@@ -437,9 +575,10 @@ impl ReplicaStore {
    }
 
    /// Queue copies of these objects of one index, in order, whatever their suffixes and
-   /// query counts. An object that has a copy, or whose copy is queued, keeps it. With
-   /// `is_pinned`, the copies of all of them are never removed for another index's; without
-   /// it, they are ordinary copies, and lose the pins that they had.
+   /// query counts. An object that has a copy keeps it, and one whose copy is queued moves
+   /// up when `reason` comes before the one that it waits for. With `is_pinned`, the
+   /// copies of all of them are never removed for another index's; without it, they are
+   /// ordinary copies, and lose the pins that they had.
    pub fn copy_index(&self, objects: &[(String, Option<u64>)], reason: CopyReason, is_pinned: bool) {
       let mut state = self.shared.lock();
 
@@ -448,6 +587,8 @@ impl ReplicaStore {
 
          if state.is_wanted(key) {
             state.add_queued(key, *size, reason as usize);
+         } else {
+            state.move_up(key, reason as usize);
          }
          state.set_pinned(key, is_pinned);
       }
@@ -533,7 +674,7 @@ impl ReplicaStore {
          .collect();
 
       for_each_file(others, |path| {
-         let _ = File::open(path).map(|file| drop_pages(&file));
+         let _ = File::open(path).map(|file| drop_pages(&file, 0, 0));
          0
       })
       .await;
@@ -728,26 +869,31 @@ impl Shared {
       tokio::spawn(async move { shared.copy_queued().await });
    }
 
-   /// `is_idle` tells that no copy runs, so the copier can stop when nothing is queued.
-   fn take_next(&self, is_idle: bool) -> Step {
+   /// The next copy of a lane that has a slot, given how many slots of each lane are
+   /// taken: of the others, and of the background. The copier can stop when none is and
+   /// nothing is queued.
+   fn take_next(&self, running: [usize; 2]) -> Step {
+      let slots = [self.options.streams, self.options.count_background_streams()].map(|streams| streams * UNITS_PER_STREAM as usize);
       let mut state = self.lock();
+      let queues = 0..state.queues.len();
+      let mut open = queues.filter(|queue| {
+         let lane = usize::from(is_background(*queue));
 
-      while let Some(key) = state.queues.iter_mut().find_map(VecDeque::pop_front) {
-         if !matches!(state.entries.get(&key), Some(Entry { status: Status::Queued, .. })) {
-            continue;
-         }
+         running[lane] < slots[lane]
+      });
 
+      if let Some((queue, key)) = open.find_map(|queue| Some((queue, state.pop_queued(queue)?))) {
          let size = state.entries.get(&key).and_then(|entry| entry.size);
 
          state.update(&key, |entry| entry.status = Status::Copying);
-         return Step::Copy(key, size);
+         return Step::Copy { key, size, is_background: is_background(queue) };
       }
 
       if !state.garbage.is_empty() {
          return Step::Delete;
       }
 
-      if !is_idle {
+      if running != [0, 0] {
          return Step::Wait;
       }
 
@@ -786,32 +932,43 @@ impl Shared {
    }
 
    async fn copy_queued(self: Arc<Self>) {
-      let mut running = FuturesUnordered::new();
+      let mut copies = FuturesUnordered::new();
+      let mut running = [0, 0];
 
       loop {
          self.delete_garbage().await;
 
-         if running.len() < self.options.streams * UNITS_PER_STREAM as usize {
-            match self.take_next(running.is_empty()) {
-               Step::Copy(key, size) => {
-                  running.push(self.copy_one(key, size));
-                  continue;
-               }
-               Step::Delete => continue,
-               Step::Stop => return,
-               Step::Wait => {}
+         match self.take_next(running) {
+            Step::Copy { key, size, is_background } => {
+               let lane = usize::from(is_background);
+               let slots = self.options.count_slots(size, is_background);
+               let copy = self.copy_one(key, size, is_background);
+
+               running[lane] += slots;
+               self.lock().full_speed.note_running(running[0] > 0);
+               copies.push(async move {
+                  copy.await;
+                  (lane, slots)
+               });
+               continue;
             }
+            Step::Delete => continue,
+            Step::Stop => return,
+            Step::Wait => {}
          }
 
          tokio::select! {
-            _ = running.next() => {}
+            Some((lane, slots)) = copies.next() => {
+               running[lane] -= slots;
+               self.lock().full_speed.note_running(running[0] > 0);
+            }
             () = self.has_work.notified() => {}
          }
       }
    }
 
-   async fn copy_one(&self, key: Key, size: Option<u64>) {
-      let copied = self.copy(&key, size).await;
+   async fn copy_one(&self, key: Key, size: Option<u64>, is_background: bool) {
+      let copied = self.copy(&key, size, is_background).await;
       let mut state = self.lock();
       let last_read = state.reads;
       let is_dropped = state.is_dropped(&key);
@@ -933,7 +1090,7 @@ impl Shared {
 
    /// Copy one object whole into a local file. Returns its size and the copy's number, or
    /// `None` when the object is gone or cannot fit.
-   async fn copy(&self, key: &str, size: Option<u64>) -> Result<Option<(u64, u64)>> {
+   async fn copy(&self, key: &str, size: Option<u64>, is_background: bool) -> Result<Option<(u64, u64)>> {
       let size = match size {
          Some(size) => size,
          None => match self.inner.head(key).await? {
@@ -954,7 +1111,8 @@ impl Shared {
       };
       let path = self.get_path(key, copy);
       let partial = path.with_extension("part");
-      let copied = self.copy_ranges(key, size, &partial).await.and_then(|()| std::fs::rename(&partial, &path).map_err(to_error));
+      let copied = self.copy_ranges(key, size, &partial, is_background).await;
+      let copied = copied.and_then(|()| std::fs::rename(&partial, &path).map_err(to_error));
 
       if let Err(err) = copied {
          let _ = std::fs::remove_file(&partial);
@@ -966,7 +1124,7 @@ impl Shared {
       Ok(Some((size, copy)))
    }
 
-   async fn copy_ranges(&self, key: &str, size: u64, partial: &Path) -> Result<()> {
+   async fn copy_ranges(&self, key: &str, size: u64, partial: &Path, is_background: bool) -> Result<()> {
       let file = Arc::new(File::create(partial).map_err(to_error)?);
       let chunk = self.options.chunk_bytes.max(1);
       let offsets: Vec<u64> = (0..size).step_by(chunk as usize).collect();
@@ -977,9 +1135,13 @@ impl Shared {
          .map(|offset| {
             let file = file.clone();
             let range = ByteRange { offset, length: chunk.min(size - offset) };
-            let units = (range.length * u64::from(UNITS_PER_STREAM)).div_ceil(chunk) as u32;
+            let units = self.options.count_units(range.length);
 
             async move {
+               let _background = match is_background {
+                  true => Some(self.background.acquire_many(units).await.map_err(QuarryError::other)?),
+                  false => None,
+               };
                let permit = self.network.acquire_many(units).await.map_err(QuarryError::other)?;
 
                if self.lock().is_dropped(key) {
@@ -992,10 +1154,15 @@ impl Shared {
                   return Err(QuarryError::Other(format!("short read copying {key} at {offset}")));
                }
 
-               tokio::task::spawn_blocking(move || write_flushed(&file, &bytes, offset))
-                  .await
-                  .map_err(|err| QuarryError::Other(format!("copy task failed: {err}")))?
-                  .map_err(to_error)?;
+               if is_background {
+                  self.background_writer.write(&file, &bytes, offset, self.get_background_pace()).await?;
+               } else {
+                  tokio::task::spawn_blocking(move || write_flushed(&file, &bytes, offset))
+                     .await
+                     .map_err(|err| QuarryError::Other(format!("copy task failed: {err}")))?
+                     .map_err(to_error)?;
+                  self.lock().full_speed.note_copied(range.length);
+               }
 
                // Until here, so that a disk slower than the network does not leave the ranges
                // that wait for it in memory without a limit.
@@ -1007,6 +1174,15 @@ impl Shared {
          .try_collect::<Vec<()>>()
          .await?;
       Ok(())
+   }
+
+   /// The least seconds for each byte of a background write, at half of the full speed.
+   fn get_background_pace(&self) -> f64 {
+      let streams_once = self.options.streams as u64 * self.options.chunk_bytes;
+      let mut state = self.lock();
+      let full = state.full_speed.get_seconds_per_byte(streams_once).unwrap_or(1.0 / ASSUMED_BYTES_PER_SECOND);
+
+      *state.background_pace.get_or_insert(2.0 * full)
    }
 
    /// A read of a whole copy, or `None` when there is none, or it cannot be read. The store
@@ -1040,13 +1216,159 @@ fn write_flushed(file: &File, bytes: &[u8], offset: u64) -> std::io::Result<()> 
    flush(file, offset, bytes.len() as u64)
 }
 
-/// Not `fsync`, which also commits the file system's journal for each file: a copy need not
-/// outlive the process.
+/// A part of a background copy that waits to be written.
+struct BackgroundWrite {
+   file: Arc<File>,
+   bytes: Bytes,
+   offset: u64,
+
+   /// The least time from this write to the next one.
+   least: Duration,
+   written: oneshot::Sender<std::io::Result<()>>,
+}
+
+#[derive(Default)]
+struct BackgroundWrites {
+   waiting: VecDeque<BackgroundWrite>,
+   is_writing: bool,
+}
+
+impl BackgroundWrites {
+   /// Take the first writes that wait, as many as may go before one rest, and at least one.
+   fn take_group(&mut self) -> Vec<BackgroundWrite> {
+      // The copy of a closed one has ended, so its file is gone.
+      self.waiting.retain(|write| !write.written.is_closed());
+
+      let mut bytes = 0;
+      let fitting = self.waiting.iter().enumerate().take_while(|(i, write)| {
+         bytes += write.bytes.len();
+         *i == 0 || bytes <= BACKGROUND_WRITE_BYTES
+      });
+      let count = fitting.count();
+
+      self.waiting.drain(..count).collect()
+   }
+}
+
+/// Writes the copies that nobody waits for, with a rest after each group of writes, so that
+/// searches have the disk at least half of the time. A rest alone is not enough on a disk with
+/// a limit of throughput: the limit lets the next write go faster, and the copies take all of
+/// the throughput. So each byte takes at least a given time.
+///
+/// Small writes go in a group, and the disk takes them at the same time. Otherwise each would
+/// need the latency of the disk two times, and thousands of small objects would take longer
+/// than all the bytes of the large ones.
+#[derive(Default)]
+struct BackgroundWriter {
+   writes: Mutex<BackgroundWrites>,
+}
+
+impl BackgroundWriter {
+   fn lock(&self) -> MutexGuard<'_, BackgroundWrites> {
+      self.writes.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+   }
+
+   /// Write a range of a copy, of which each byte takes at least `pace` seconds. It ends when
+   /// the disk has the range, and before the last rest.
+   async fn write(self: &Arc<Self>, file: &Arc<File>, bytes: &Bytes, offset: u64, pace: f64) -> Result<()> {
+      for start in (0..bytes.len()).step_by(BACKGROUND_WRITE_BYTES) {
+         let piece = bytes.slice(start..bytes.len().min(start + BACKGROUND_WRITE_BYTES));
+         let least = Duration::from_secs_f64(pace * piece.len() as f64);
+         let (written, is_written) = oneshot::channel();
+
+         self.add(BackgroundWrite { file: file.clone(), bytes: piece, offset: offset + start as u64, least, written });
+         is_written.await.map_err(QuarryError::other)?.map_err(to_error)?;
+      }
+
+      Ok(())
+   }
+
+   fn add(self: &Arc<Self>, write: BackgroundWrite) {
+      let mut writes = self.lock();
+
+      writes.waiting.push_back(write);
+
+      if !std::mem::replace(&mut writes.is_writing, true) {
+         tokio::spawn(self.clone().write_waiting());
+      }
+   }
+
+   async fn write_waiting(self: Arc<Self>) {
+      loop {
+         let group = {
+            let mut writes = self.lock();
+            let group = writes.take_group();
+
+            writes.is_writing = !group.is_empty();
+            group
+         };
+
+         if group.is_empty() {
+            return;
+         }
+
+         // The writes of a group whose task failed end with an error, because the task drops
+         // their senders.
+         let _ = tokio::task::spawn_blocking(move || {
+            let least = group.iter().map(|write| write.least).sum();
+
+            work_and_rest(least, || write_group(group));
+         })
+         .await;
+      }
+   }
+}
+
+/// Give the disk all writes of a group at once, and wait until it has them. They also give up
+/// their pages, or gigabytes of copies would push out those that searches read.
+fn write_group(group: Vec<BackgroundWrite>) {
+   let started: Vec<(BackgroundWrite, std::io::Result<()>)> = group
+      .into_iter()
+      .map(|write| {
+         let started = write.file.write_all_at(&write.bytes, write.offset);
+         let started = started.and_then(|()| start_flush(&write.file, write.offset, write.bytes.len() as u64));
+
+         (write, started)
+      })
+      .collect();
+
+   for (BackgroundWrite { file, bytes, offset, written, .. }, started) in started {
+      let flushed = started.and_then(|()| flush(&file, offset, bytes.len() as u64));
+
+      drop_pages(&file, offset, bytes.len() as u64);
+
+      let _ = written.send(flushed);
+   }
+}
+
+/// Work, and then wait for as long as the work took, or until `least` has passed.
+fn work_and_rest<T>(least: Duration, work: impl FnOnce() -> T) -> T {
+   let started = Instant::now();
+   let done = work();
+   let took = started.elapsed();
+
+   std::thread::sleep(took.max(least.saturating_sub(took)));
+   done
+}
+
+/// Wait until the disk has a range of a file. Not `fsync`, which also commits the file system's
+/// journal for each file: a copy need not outlive the process.
 #[cfg(target_os = "linux")]
 fn flush(file: &File, offset: u64, length: u64) -> std::io::Result<()> {
-   use std::os::fd::AsRawFd;
+   let wait = libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
 
-   let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+   sync_range(file, offset, length, wait)
+}
+
+/// Let the disk begin with a range of a file, without a wait for its end.
+#[cfg(target_os = "linux")]
+fn start_flush(file: &File, offset: u64, length: u64) -> std::io::Result<()> {
+   sync_range(file, offset, length, libc::SYNC_FILE_RANGE_WRITE)
+}
+
+#[cfg(target_os = "linux")]
+fn sync_range(file: &File, offset: u64, length: u64, flags: libc::c_uint) -> std::io::Result<()> {
+   use std::os::fd::AsRawFd;
 
    // SAFETY: the call takes no pointer, and the descriptor is open while `file` lives.
    if unsafe { libc::sync_file_range(file.as_raw_fd(), offset as libc::off64_t, length as libc::off64_t, flags) } == 0 {
@@ -1060,6 +1382,11 @@ fn flush(file: &File, offset: u64, length: u64) -> std::io::Result<()> {
       Some(libc::EIO | libc::ENOSPC) => Err(err),
       _ => Ok(()),
    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn start_flush(_: &File, _: u64, _: u64) -> std::io::Result<()> {
+   Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1078,18 +1405,18 @@ async fn for_each_file(paths: Vec<PathBuf>, work: impl Fn(&Path) -> u64 + Send +
       .await
 }
 
-/// Give up the pages of a file that the page cache has. They are clean, because a copy is
-/// flushed when it is made.
+/// Give up the pages of a range of a file that the page cache has; a length of 0 is to the
+/// end. They are clean, because a copy is flushed when it is made.
 #[cfg(target_os = "linux")]
-fn drop_pages(file: &File) {
+fn drop_pages(file: &File, offset: u64, length: u64) {
    use std::os::fd::AsRawFd;
 
    // SAFETY: the descriptor is open while `file` lives.
-   unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+   unsafe { libc::posix_fadvise(file.as_raw_fd(), offset as libc::off_t, length as libc::off_t, libc::POSIX_FADV_DONTNEED) };
 }
 
 #[cfg(not(target_os = "linux"))]
-fn drop_pages(_: &File) {}
+fn drop_pages(_: &File, _: u64, _: u64) {}
 
 /// Read a file to its end, and return its length.
 fn read_through(path: &Path) -> std::io::Result<u64> {
@@ -1462,6 +1789,11 @@ mod tests {
       async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes> {
          self.peak.fetch_max(self.running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
          tokio::time::sleep(Duration::from_millis(5)).await;
+
+         if key.ends_with("/hangs") {
+            std::future::pending::<()>().await;
+         }
+
          self.running.fetch_sub(1, Ordering::SeqCst);
          self.inner.get(key, range).await
       }
@@ -1508,6 +1840,354 @@ mod tests {
       wait_until_stopped(&store).await;
       assert_eq!((store.get_stats().ready_objects, store.get_stats().ready_bytes), (4, 120));
       assert_eq!(store.get(&keys[3], None).await.unwrap(), body);
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn copies_in_the_background_last_and_the_searched_ones_first_among_them() {
+      let root = make_root();
+      let keys = ["indexes/a/s/1", "indexes/b/s/1", "indexes/c/s/1", "indexes/d/s/1", "indexes/chosen/s/1"];
+      let (store, inner, _, _) = make_shared(&root, &keys, 10).await;
+
+      store.copy_index(&to_objects(&keys[..4]), CopyReason::Background, true);
+
+      // Searches of c and then of b move them, in that order, and a second one changes
+      // nothing.
+      for key in [keys[2], keys[1], keys[2]] {
+         store.copy_index(&to_objects(&[key]), CopyReason::BackgroundSearched, true);
+      }
+      store.copy_index(&to_objects(&keys[4..]), CopyReason::Chosen, true);
+      wait_until_stopped(&store).await;
+
+      let copied: Vec<String> = inner.calls().into_iter().map(|call| call.key).collect();
+
+      assert_eq!(copied, [keys[4], keys[2], keys[1], keys[0], keys[3]], "each is read once");
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn background_copies_take_few_streams_and_hold_up_no_others() {
+      let root = make_root();
+      let memory = MemoryBlobStore::new();
+      let body = Bytes::from(vec![7u8; 10]);
+      let to_keys = |index: &str| -> Vec<(String, Option<u64>)> { (0..40).map(|i| (format!("indexes/{index}/s/{i}"), Some(10))).collect() };
+      let (later, chosen) = (to_keys("later"), to_keys("chosen"));
+
+      for (key, _) in later.iter().chain(&chosen) {
+         memory.put_if_absent(key, body.clone(), &crate::formats::crc64nvme::crc64nvme_base64(&body)).await.unwrap();
+      }
+
+      let slow = Arc::new(SlowStore { inner: memory, running: AtomicUsize::new(0), peak: AtomicUsize::new(0) });
+      let options = ReplicaOptions { streams: 16, chunk_bytes: 10, ..make_options(root.join("replica"), 10_000) };
+      let store = ReplicaStore::new(slow.clone(), options).unwrap();
+
+      store.copy_index(&later, CopyReason::Background, true);
+
+      while store.get_stats().ready_objects < 6 {
+         tokio::time::sleep(Duration::from_millis(1)).await;
+      }
+      assert_eq!(slow.peak.load(Ordering::SeqCst), 2, "an eighth of the streams");
+
+      store.copy_index(&chosen, CopyReason::Chosen, true);
+
+      while !store.has_all(chosen.iter().map(|(key, _)| key.as_str())) {
+         tokio::time::sleep(Duration::from_millis(1)).await;
+      }
+      assert!(store.get_stats().pending_objects > 0, "the background copies go on after the others");
+      assert!(slow.peak.load(Ordering::SeqCst) <= 16, "all copies share the streams");
+      wait_until_stopped(&store).await;
+      assert_eq!(store.get_stats().ready_objects, 80);
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn background_copies_go_at_most_half_as_fast_as_the_others_went() {
+      let root = make_root();
+      let memory = MemoryBlobStore::new();
+      let body = Bytes::from(vec![7u8; 10]);
+      let to_keys = |index: &str| -> Vec<(String, Option<u64>)> { (0..20).map(|i| (format!("indexes/{index}/s/{i}"), Some(10))).collect() };
+      let (chosen, later) = (to_keys("chosen"), to_keys("later"));
+
+      for (key, _) in chosen.iter().chain(&later) {
+         memory.put_if_absent(key, body.clone(), &crate::formats::crc64nvme::crc64nvme_base64(&body)).await.unwrap();
+      }
+
+      let slow = Arc::new(SlowStore { inner: memory, running: AtomicUsize::new(0), peak: AtomicUsize::new(0) });
+      let options = ReplicaOptions { streams: 1, chunk_bytes: 10, ..make_options(root.join("replica"), 10_000) };
+      let store = ReplicaStore::new(slow, options).unwrap();
+
+      store.copy_index(&chosen, CopyReason::Chosen, true);
+      wait_until_stopped(&store).await;
+
+      let full = store.shared.lock().full_speed.busy;
+      let started = Instant::now();
+
+      assert!(full >= Duration::from_millis(100), "20 reads of 5 ms: {full:?}");
+      store.copy_index(&later, CopyReason::Background, true);
+      wait_until_stopped(&store).await;
+
+      // Nothing waits for the rest of the last one of the 20.
+      assert!(started.elapsed() >= full * 2 * 19 / 20, "{:?} after {full:?}", started.elapsed());
+
+      // Copies that take long and bring little do not slow the background copies down.
+      let pace = store.shared.get_background_pace();
+
+      store.shared.lock().full_speed.busy += Duration::from_secs(60);
+      assert_eq!(store.shared.get_background_pace(), pace);
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   /// A store of objects of one size, and their keys with their sizes.
+   async fn make_objects(count: usize, size: usize) -> (MemoryBlobStore, Vec<(String, Option<u64>)>) {
+      let memory = MemoryBlobStore::new();
+      let body = Bytes::from(vec![7u8; size]);
+      let objects: Vec<(String, Option<u64>)> = (0..count).map(|i| (format!("indexes/a/s/{i}"), Some(size as u64))).collect();
+
+      for (key, _) in &objects {
+         memory.put_if_absent(key, body.clone(), &crate::formats::crc64nvme::crc64nvme_base64(&body)).await.unwrap();
+      }
+
+      (memory, objects)
+   }
+
+   #[tokio::test]
+   async fn background_copies_have_a_limit_of_speed_when_none_was_measured() {
+      let root = make_root();
+      let size = 1024 * 1024;
+      let (memory, objects) = make_objects(6, size).await;
+      let options = ReplicaOptions { chunk_bytes: DEFAULT_CHUNK_BYTES, ..make_options(root.join("replica"), 100_000_000) };
+      let store = ReplicaStore::new(Arc::new(memory), options).unwrap();
+      let started = Instant::now();
+
+      store.copy_index(&objects, CopyReason::Background, true);
+      wait_until_stopped(&store).await;
+      assert_eq!(store.get_stats().ready_objects, 6);
+
+      // Nothing waits for the rest of the last one.
+      assert!(started.elapsed() >= Duration::from_secs_f64((5 * size) as f64 / 62_500_000.0), "{:?}", started.elapsed());
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn small_background_writes_that_wait_together_rest_only_once() {
+      let root = make_root();
+      let (memory, objects) = make_objects(20, 10).await;
+      let options = ReplicaOptions { streams: 32, chunk_bytes: DEFAULT_CHUNK_BYTES, ..make_options(root.join("replica"), 10_000) };
+      let store = ReplicaStore::new(Arc::new(memory), options).unwrap();
+
+      // A tenth of a second for each object, which is nearly two seconds one after
+      // another.
+      store.shared.lock().background_pace = Some(0.01);
+
+      let started = Instant::now();
+
+      store.copy_index(&objects, CopyReason::Background, true);
+      wait_until_stopped(&store).await;
+      assert_eq!(store.get_stats().ready_objects, 20);
+      assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn a_searched_index_waits_behind_as_many_large_objects_as_background_streams() {
+      let root = make_root();
+      let (memory, objects) = make_objects(40, 30).await;
+      let slow = SlowStore { inner: memory, running: AtomicUsize::new(0), peak: AtomicUsize::new(0) };
+      let inner = Arc::new(CountingBlobStore::new(Arc::new(slow)));
+      let options = ReplicaOptions { streams: 16, chunk_bytes: 10, ..make_options(root.join("replica"), 10_000) };
+      let store = ReplicaStore::new(inner.clone(), options).unwrap();
+      let (searched, others) = objects.split_last().unwrap();
+
+      store.copy_index(others, CopyReason::Background, true);
+
+      while store.get_stats().ready_objects == 0 {
+         tokio::time::sleep(Duration::from_millis(1)).await;
+      }
+
+      let done = store.get_stats().ready_objects;
+
+      store.copy_index(std::slice::from_ref(searched), CopyReason::BackgroundSearched, true);
+      wait_until_stopped(&store).await;
+
+      let before: HashSet<String> = inner.calls().into_iter().map(|call| call.key).take_while(|key| *key != searched.0).collect();
+
+      assert!(before.len() <= done + 2, "{} objects first, and {done} were done", before.len());
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn small_background_objects_go_several_to_a_stream() {
+      let root = make_root();
+      let (memory, objects) = make_objects(40, 10).await;
+      let slow = Arc::new(SlowStore { inner: memory, running: AtomicUsize::new(0), peak: AtomicUsize::new(0) });
+      let options = ReplicaOptions { streams: 16, chunk_bytes: 80, ..make_options(root.join("replica"), 10_000) };
+      let store = ReplicaStore::new(slow.clone(), options).unwrap();
+
+      store.copy_index(&objects, CopyReason::Background, true);
+      wait_until_stopped(&store).await;
+      assert_eq!(slow.peak.load(Ordering::SeqCst), 16, "eight for each of two streams");
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[tokio::test]
+   async fn a_copy_that_hangs_does_not_slow_the_background_copies() {
+      let root = make_root();
+      let (memory, mut objects) = make_objects(40, 10).await;
+      let slow = Arc::new(SlowStore { inner: memory, running: AtomicUsize::new(0), peak: AtomicUsize::new(0) });
+      let options = ReplicaOptions { streams: 2, chunk_bytes: 10, ..make_options(root.join("replica"), 10_000) };
+      let store = ReplicaStore::new(slow, options).unwrap();
+      let started = Instant::now();
+
+      objects.push(("indexes/a/s/hangs".to_string(), Some(10)));
+      store.copy_index(&objects, CopyReason::Chosen, true);
+
+      while store.get_stats().ready_objects < 40 {
+         tokio::time::sleep(Duration::from_millis(1)).await;
+      }
+
+      let took = started.elapsed();
+
+      tokio::time::sleep(took * 3).await;
+
+      let pace = store.shared.get_background_pace();
+
+      assert!(pace <= 2.0 * took.as_secs_f64() / 400.0, "{pace} s for each byte, after 400 bytes in {took:?}");
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[test]
+   fn the_time_until_late_bytes_counts() {
+      let mut speed = Speed::default();
+      let pause = Duration::from_millis(20);
+
+      speed.note_running(true);
+      std::thread::sleep(pause);
+      speed.note_copied(50);
+      std::thread::sleep(pause);
+      speed.note_copied(50);
+      assert!(speed.busy >= pause * 2, "{:?}", speed.busy);
+
+      let busy = speed.busy;
+
+      std::thread::sleep(pause);
+      speed.note_running(false);
+      assert_eq!((speed.busy, speed.bytes), (busy, 100));
+   }
+
+   #[test]
+   fn a_few_bytes_tell_no_speed() {
+      let speed = Speed { bytes: 100, busy: Duration::from_secs(2), since: None };
+
+      assert_eq!(speed.get_seconds_per_byte(101), None);
+      assert_eq!(speed.get_seconds_per_byte(100), Some(0.02));
+   }
+
+   #[test]
+   fn work_with_a_rest_takes_half_of_the_time_or_as_long_as_it_must() {
+      let time = |least: u64| {
+         let started = Instant::now();
+
+         work_and_rest(Duration::from_millis(least), || std::thread::sleep(Duration::from_millis(20)));
+         started.elapsed()
+      };
+
+      assert!(time(0) >= Duration::from_millis(40));
+      assert!(time(70) >= Duration::from_millis(70));
+   }
+
+   #[tokio::test]
+   async fn a_background_write_writes_every_piece() {
+      let root = make_root();
+      let body: Vec<u8> = (0..BACKGROUND_WRITE_BYTES * 2 + 5).map(|i| (i % 251) as u8).collect();
+
+      std::fs::create_dir_all(&root).unwrap();
+
+      let file = Arc::new(File::create(root.join("copy")).unwrap());
+
+      Arc::new(BackgroundWriter::default()).write(&file, &Bytes::from(body.clone()), 3, 0.0).await.unwrap();
+      assert!(std::fs::read(root.join("copy")).unwrap()[3..] == body[..]);
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   #[test]
+   fn a_group_of_background_writes_has_at_most_the_bytes_of_one_large_one() {
+      let root = make_root();
+
+      std::fs::create_dir_all(&root).unwrap();
+
+      let file = Arc::new(File::create(root.join("copy")).unwrap());
+      let part = BACKGROUND_WRITE_BYTES / 4;
+      let (waiting, copies): (VecDeque<_>, Vec<_>) = [4, 1, 2, 1, 1, 5, 1, 1]
+         .map(|parts| {
+            let (written, is_written) = oneshot::channel();
+            let bytes = Bytes::from(vec![0; parts * part]);
+
+            (BackgroundWrite { file: file.clone(), bytes, offset: 0, least: Duration::ZERO, written }, is_written)
+         })
+         .into_iter()
+         .unzip();
+      let mut writes = BackgroundWrites { waiting, is_writing: false };
+      let take =
+         |writes: &mut BackgroundWrites| -> Vec<usize> { writes.take_group().iter().map(|write| write.bytes.len() / part).collect() };
+
+      assert_eq!([take(&mut writes), take(&mut writes), take(&mut writes)], [vec![4], vec![1, 2, 1], vec![1]]);
+      assert_eq!(take(&mut writes), [5], "a write that is too large goes alone, or no other would ever go");
+      drop(copies);
+      assert_eq!(take(&mut writes), [0; 0], "no copy waits for the others any more");
+      std::fs::remove_dir_all(&root).unwrap();
+   }
+
+   /// How many pages of a file the page cache has.
+   #[cfg(target_os = "linux")]
+   fn count_cached_pages(path: &Path) -> usize {
+      use std::os::fd::AsRawFd;
+
+      let file = File::open(path).unwrap();
+      let size = file.metadata().unwrap().len() as usize;
+
+      // SAFETY: `pages` has a byte for each page of the map, and the map is only asked
+      // about, not read, and goes before `file` does.
+      unsafe {
+         let mut pages = vec![0u8; size.div_ceil(libc::sysconf(libc::_SC_PAGESIZE) as usize)];
+         let map = libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), 0);
+
+         assert_ne!(map, libc::MAP_FAILED);
+         assert_eq!(libc::mincore(map, size, pages.as_mut_ptr().cast()), 0);
+         libc::munmap(map, size);
+         pages.into_iter().filter(|page| page & 1 == 1).count()
+      }
+   }
+
+   #[cfg(target_os = "linux")]
+   #[tokio::test]
+   async fn background_copies_leave_the_page_cache() {
+      let root = make_root();
+      let memory = MemoryBlobStore::new();
+      let size = 3 * 1024 * 1024 + 5;
+      let body = Bytes::from(vec![7u8; size]);
+      let keys = ["indexes/chosen/s/1", "indexes/later/s/1"].map(str::to_string);
+
+      for key in &keys {
+         memory.put_if_absent(key, body.clone(), &crate::formats::crc64nvme::crc64nvme_base64(&body)).await.unwrap();
+      }
+
+      let options = ReplicaOptions { chunk_bytes: DEFAULT_CHUNK_BYTES, ..make_options(root.join("replica"), 100_000_000) };
+      let store = ReplicaStore::new(Arc::new(memory), options).unwrap();
+
+      store.copy_index(&[(keys[0].clone(), Some(size as u64))], CopyReason::Chosen, true);
+      store.copy_index(&[(keys[1].clone(), Some(size as u64))], CopyReason::Background, true);
+      wait_until_stopped(&store).await;
+
+      let [chosen, later] = ["chosen", "later"].map(|index| store.shared.list_copies(index)[0].0.clone());
+      let (kept, left) = (count_cached_pages(&chosen), count_cached_pages(&later));
+
+      drop_pages(&File::open(&chosen).unwrap(), 0, 0);
+
+      // Some file systems, such as the layers of a container, cannot flush a range, and
+      // then no page can go.
+      if count_cached_pages(&chosen) == 0 {
+         assert!(kept > 0 && left == 0, "{kept} and {left} pages");
+      }
       std::fs::remove_dir_all(&root).unwrap();
    }
 

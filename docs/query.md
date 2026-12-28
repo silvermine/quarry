@@ -284,6 +284,23 @@ long-lived process that serves many indexes:
      suffixes and query counts. The objects of a new epoch of a local index go first, then
      the indexes that the host chose, then the indexes that their queries chose. The host
      can pin them.
+   * **Background copies** are for indexes that nobody waits for. They have two more
+     reasons in `CopyReason`: `BackgroundSearched`, which goes first, and `Background`.
+     They have their own part of `streams`, one stream in 8 and at least one, so they and
+     the other copies go on at the same time. With fewer than 8 streams, that one stream
+     is a large part, and the other copies can wait for it. A large object takes a whole
+     stream of that part, and small objects go several to a stream.
+   * **The speed of background copies.** They write at most 1 MiB, and then rest for at
+     least as long as the write took, so searches have the disk at least half of the time.
+     Small objects that wait are written together, with one rest for all of them.
+     Background copies also go at most half as fast as the other copies went. The replica
+     measures that speed one time, when the first background copy writes. When the other
+     copies have then copied less than `streams` full ranged reads, the replica takes
+     125 MB/s for that speed.
+   * **The page cache.** A background copy leaves the page cache when the replica has
+     written it, so the copy does not push out the files that searches read.
+   * A copy that waits moves up when the host names its object again with a reason that
+     comes earlier. A copy that runs goes on as it is.
    * `has_all` tells whether an epoch is whole on local disk.
    * `retain_index` removes the copies that a new epoch no longer needs, or every copy of
      an index.
