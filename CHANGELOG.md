@@ -3,6 +3,16 @@
 All notable changes to this project will be documented in this file.
 See [our coding standards][commit-messages] for commit guidelines.
 
+## [0.12.0](https://github.com/silvermine/quarry/compare/v0.11.1...v0.12.0) (2026-12-28)
+
+
+### Features
+
+* copy objects in the background of a replica ([1b2db9e](https://github.com/silvermine/quarry/commit/1b2db9ef7b5b0d8aa24434fb567cdd859441c229))
+* let a server be ready with the first indexes of its list ([48d2e60](https://github.com/silvermine/quarry/commit/48d2e607cb5544628a475b89e82830816820e1bd))
+* report the processor time of the server process ([1975768](https://github.com/silvermine/quarry/commit/19757688dc5eb4e22c27cce41c6fb383d94172e6))
+
+
 ### [0.11.1](https://github.com/silvermine/quarry/compare/v0.11.0...v0.11.1) (2026-12-24)
 
 
