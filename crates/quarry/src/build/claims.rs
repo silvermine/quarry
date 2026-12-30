@@ -355,6 +355,18 @@ pub async fn list_failed_claims(store: &dyn BlobStore, index_id: &str, now: i64,
    Ok(failed)
 }
 
+/// Whether any epoch took a second attempt less than 24 hours ago. The names of the claims
+/// show this, so the function reads no claim.
+pub async fn has_recent_retry(store: &dyn BlobStore, index_id: &str, now: i64) -> Result<bool> {
+   let listing = list_all(store, &get_claims_prefix(index_id), None, None).await?;
+
+   Ok(listing
+      .entries
+      .iter()
+      .filter(|entry| now - entry.last_modified < FAILED_CLAIM_WINDOW_MILLIS)
+      .any(|entry| parse_claim_name(&entry.key).is_some_and(|(_, attempt)| attempt > 0)))
+}
+
 /// The failed claims of an index, listed on first use, so a build that never asks reads no
 /// claims.
 pub struct FailedClaims<'a> {

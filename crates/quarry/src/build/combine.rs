@@ -52,6 +52,25 @@ pub struct CombineReport {
    pub bytes: u64,
 }
 
+/// Why a delta left the small deltas before it, when the rule would have taken some.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HoldReason {
+   /// An epoch took a second attempt less than 24 hours ago.
+   SecondAttempt,
+
+   /// A transaction of the batch has waited for 24 hours or more. A combine can have failed
+   /// on it, and the collector can have deleted the claim that would show it.
+   OldTransaction,
+}
+
+/// What combining did for one delta.
+#[derive(Debug, Clone, Default)]
+pub struct CombineOutcome {
+   pub combined: Option<CombineReport>,
+   pub held_back: Option<HoldReason>,
+}
+
 /// Which deltas the next one takes in.
 #[derive(Debug, Clone, Copy)]
 pub struct CombineRule {

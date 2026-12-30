@@ -42,9 +42,12 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::build::claims::{
-   claim_listed, list_epoch_claims, ClaimContext, ClaimKind, ClaimOutcome, ClaimTarget, FailedClaims, ListedClaim,
+   claim_listed, has_recent_retry, list_epoch_claims, ClaimContext, ClaimKind, ClaimOutcome, ClaimTarget, FailedClaims, ListedClaim,
+   FAILED_CLAIM_WINDOW_MILLIS,
 };
-use crate::build::combine::{list_delta_sizes, take_deltas, CombineReport, CombineRule, DeltaSize, DEFAULT_MAX_COMBINED_BYTES};
+use crate::build::combine::{
+   list_delta_sizes, take_deltas, CombineOutcome, CombineReport, CombineRule, DeltaSize, HoldReason, DEFAULT_MAX_COMBINED_BYTES,
+};
 use crate::build::delta::{
    check_commit_record, get_units, plan_delta, read_synonym_set, resolve_synonyms, write_delta, DeltaContent, DeltaCounts, DeltaInputs,
    DeltaPlan, ParentEpoch, PendingTransaction,
@@ -283,6 +286,10 @@ pub struct BuildRecord {
    #[serde(skip_serializing_if = "Option::is_none")]
    pub combined: Option<CombineReport>,
 
+   /// Why this delta took in none of the deltas that the rule would have taken.
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub combine_held_back: Option<HoldReason>,
+
    /// Why the build stopped, for outcomes other than `committed`.
    #[serde(skip_serializing_if = "Option::is_none")]
    pub reason: Option<String>,
@@ -309,6 +316,7 @@ impl BuildRecord {
          phases_ms: IndexMap::new(),
          dropped_survivors: Vec::new(),
          combined: None,
+         combine_held_back: None,
          reason: None,
          retry_after_ms: None,
       }
@@ -739,7 +747,7 @@ struct EpochContent {
    rejections: Vec<Rejection>,
    changes: ChangeCounts,
    dropped_survivors: Vec<String>,
-   combined: Option<CombineReport>,
+   combining: CombineOutcome,
    phases_ms: IndexMap<String, f64>,
 
    /// The transaction whose stored-task outputs the commit retires.
@@ -1235,7 +1243,7 @@ impl Builder {
    fn apply_failures(&self, work: &mut Work, claims: &[ListedClaim], pending: &[PendingCommit], settings: &IndexSettings) {
       let limit = settings.merge_failure_limit;
       let now = self.clock.now();
-      let is_recent = |claim: &&ListedClaim| now - claim.last_modified < crate::build::claims::FAILED_CLAIM_WINDOW_MILLIS;
+      let is_recent = |claim: &&ListedClaim| now - claim.last_modified < FAILED_CLAIM_WINDOW_MILLIS;
 
       match work {
          Work::Delta { limit: halved, first: halved_first, reject_first } => {
@@ -1342,8 +1350,7 @@ impl Builder {
                clock: self.clock.as_ref(),
             };
             let mut plan = plan_delta(inputs).await?;
-            let batch_bytes = batch.iter().map(|commit| commit.get_size().1 as u64).sum();
-            let combined = self.combine_deltas(snapshot, parent, &mut plan, batch_bytes).await?;
+            let combining = self.combine_deltas(snapshot, parent, &mut plan, &batch).await?;
             let content = write_delta(parent, &plan, self.clock.as_ref(), self.random.as_ref()).await?;
             let kind = if plan.is_changed() { EpochKind::Delta } else { EpochKind::Advance };
 
@@ -1354,7 +1361,7 @@ impl Builder {
             let base = BaseContent { content, counts: plan.counts.clone(), ..BaseContent::default() };
             let mut epoch = self.assemble_base(snapshot, base, kind, Some(state), rejections, changes);
 
-            epoch.combined = combined;
+            epoch.combining = combining;
             epoch.settings = plan.settings;
             epoch.synonyms = plan.synonyms.clone();
             Ok(Built::Content(Box::new(epoch)))
@@ -1433,26 +1440,44 @@ impl Builder {
 
    /// Let a delta take in the small deltas before it, when the builder combines deltas and
    /// the rule finds any. A batch without upserts writes no segment, so it takes none.
+   /// After a second attempt at any epoch, which this build's own claim can be, no delta
+   /// combines for a day: a combine that does not fit the host then delays the index by one
+   /// lease a day at most. A transaction that is older than the claims that the collector
+   /// keeps combines nothing, because a combine can have failed on it without a trace.
    async fn combine_deltas(
       &self,
       snapshot: &EpochSnapshot,
       parent: &ParentEpoch,
       plan: &mut DeltaPlan,
-      batch_bytes: u64,
-   ) -> Result<Option<CombineReport>> {
+      batch: &[&PendingCommit],
+   ) -> Result<CombineOutcome> {
       let Some(max_bytes) = self.max_combined_bytes.filter(|_| !plan.upserts.is_empty()) else {
-         return Ok(None);
+         return Ok(CombineOutcome::default());
       };
+      let now = self.clock.now();
       let rule = CombineRule { delta_limit: plan.settings.merge_delta_count as usize, max_bytes };
-      let batch = DeltaSize { units: plan.upserts.iter().map(|document| get_units(document) as u64).sum(), bytes: batch_bytes };
+      let size = DeltaSize {
+         units: plan.upserts.iter().map(|document| get_units(document) as u64).sum(),
+         bytes: batch.iter().map(|commit| commit.get_size().1 as u64).sum(),
+      };
       let sizes = list_delta_sizes(&snapshot.manifest);
-      let taken = &sizes[sizes.len() - rule.count_taken(&sizes, batch)..];
+      let taken = &sizes[sizes.len() - rule.count_taken(&sizes, size)..];
 
       if taken.is_empty() {
-         return Ok(None);
+         return Ok(CombineOutcome::default());
       }
 
-      take_deltas(parent, snapshot, plan, taken).await.map(Some)
+      if batch.iter().any(|commit| now - commit.last_modified >= FAILED_CLAIM_WINDOW_MILLIS) {
+         return Ok(CombineOutcome { held_back: Some(HoldReason::OldTransaction), ..CombineOutcome::default() });
+      }
+
+      if has_recent_retry(self.durable.as_ref(), &parent.index_id, now).await? {
+         return Ok(CombineOutcome { held_back: Some(HoldReason::SecondAttempt), ..CombineOutcome::default() });
+      }
+
+      let combined = take_deltas(parent, snapshot, plan, taken).await?;
+
+      Ok(CombineOutcome { combined: Some(combined), ..CombineOutcome::default() })
    }
 
    /// Check a transaction a job streams before it runs: its commit record, its schema,
@@ -1551,7 +1576,7 @@ impl Builder {
          rejections,
          changes: ChangeCounts { quarantined, ..changes },
          dropped_survivors: Vec::new(),
-         combined: None,
+         combining: CombineOutcome::default(),
          phases_ms: IndexMap::new(),
          job: None,
       })
@@ -1590,7 +1615,7 @@ impl Builder {
          rejections,
          changes,
          dropped_survivors: base.dropped_survivors,
-         combined: None,
+         combining: CombineOutcome::default(),
          phases_ms: base.phases_ms,
          job: None,
       }
@@ -1621,7 +1646,7 @@ impl Builder {
          rejections,
          changes,
          dropped_survivors: base.dropped_survivors,
-         combined: None,
+         combining: CombineOutcome::default(),
          phases_ms: base.phases_ms,
          job: None,
       }
@@ -1649,7 +1674,8 @@ impl Builder {
       record.term_key_collisions = content.content.term_key_collisions;
       record.phases_ms = content.phases_ms.clone();
       record.dropped_survivors = content.dropped_survivors.clone();
-      record.combined = content.combined.clone();
+      record.combined = content.combining.combined.clone();
+      record.combine_held_back = content.combining.held_back;
 
       let state_key = match (&content.state, snapshot) {
          (Some(state), _) => {

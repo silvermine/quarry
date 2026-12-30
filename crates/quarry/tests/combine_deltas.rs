@@ -13,11 +13,16 @@ use indexmap::IndexMap;
 use serde_json::{json, Value};
 
 use quarry::build::builder::{read_epoch, read_newest_epoch, BuildOutcome, BuildRecord, Builder, BuilderOptions, EpochSnapshot};
+use quarry::build::claims::{create_claim, ClaimContext, ClaimKind, ClaimTarget};
+use quarry::build::combine::HoldReason;
 use quarry::build::delta::{ParentEpoch, ParentStatistics};
 use quarry::build::merge::read_live_documents;
 use quarry::build::segment_writer::{write_segment, CorpusStatistics, CorpusTerm, SegmentDocument, SegmentWriteOptions};
+use quarry::build::settings::DEFAULT_SETTINGS;
+use quarry::clock::Clock;
 use quarry::engine::{Engine, EngineOptions};
-use quarry::errors::Result;
+use quarry::errors::{QuarryError, Result};
+use quarry::gc::collect::{collect, CollectOptions};
 use quarry::ids::ksuid::SystemRandom;
 use quarry::manifest::manifest::{EpochKind, Manifest};
 use quarry::manifest::segment_entry::{get_segment_entry_json, SegmentKind};
@@ -33,6 +38,9 @@ const START: i64 = 1_790_000_000_000;
 const SECOND: i64 = 1000;
 const HOUR: i64 = 3600 * SECOND;
 const DAY: i64 = 24 * HOUR;
+
+/// How long the claim of a delta lasts, by default.
+const LEASE: i64 = 900 * SECOND;
 
 /// Every kind of field, so a combine moves each kind of data.
 fn make_schema() -> IndexSchema {
@@ -402,6 +410,172 @@ async fn a_combined_delta_is_the_segment_that_a_direct_write_of_its_documents_gi
    }
 }
 
+/// A durable tier on which no source rows can be read, as when a combine runs out of
+/// memory: the build stops, and its claim stays.
+struct NoSourceStore(Arc<MemoryBlobStore>);
+
+#[async_trait]
+impl BlobStore for NoSourceStore {
+   async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes> {
+      match key.contains("/src/") {
+         true => Err(QuarryError::Other("the process died".to_string())),
+         false => self.0.get(key, range).await,
+      }
+   }
+
+   async fn head(&self, key: &str) -> Result<Option<BlobMetadata>> {
+      self.0.head(key).await
+   }
+
+   async fn list(&self, prefix: &str, options: ListOptions) -> Result<ListResult> {
+      self.0.list(prefix, options).await
+   }
+
+   async fn put_if_absent(&self, key: &str, body: Bytes, crc64nvme: &str) -> Result<PutResult> {
+      self.0.put_if_absent(key, body, crc64nvme).await
+   }
+}
+
+#[tokio::test]
+async fn a_combine_that_fails_costs_one_lease_a_day_and_rejects_nothing() {
+   let clock = Arc::new(FixedClock::new(START));
+   let index = Index::new(&clock, true);
+   let failing = index.make_builder(Arc::new(NoSourceStore(index.durable.clone())));
+
+   // No merge is due, because that would fail too.
+   replace(&index, 200, &[("mergeDeltaBytesRatio", 2.0), ("mergeDeltaCount", 64.0)]).await;
+   index.build().await;
+   write(&index, &[(300, 1)], &[]).await;
+   index.build().await;
+
+   let mut failures = Vec::new();
+
+   for hour in 0..50 {
+      write(&index, &[(301 + hour, 1)], &[]).await;
+
+      if failing.build("test").await.is_err() {
+         failures.push(clock.now());
+         assert_eq!(failing.build("test").await.unwrap()[0].outcome, BuildOutcome::ClaimHeld);
+         clock.advance(LEASE);
+
+         let retry = failing.build("test").await.unwrap();
+
+         assert_eq!((retry[0].outcome, retry[0].changes.upserts), (BuildOutcome::Committed, 1));
+      }
+
+      assert!(index.list_live(index.read_newest().await.epoch).await.contains_key(&format!("d{}", 301 + hour)));
+      clock.advance(HOUR);
+   }
+
+   assert_eq!(failures.len(), 3, "failed at {failures:?}");
+   assert!(failures.windows(2).all(|pair| pair[1] - pair[0] >= DAY), "failed at {failures:?}");
+   assert!(!index.durable.list_keys().iter().any(|key| key.contains("/quarantine/")), "a good transaction was rejected");
+}
+
+#[tokio::test]
+async fn combines_only_when_no_epoch_of_the_last_day_took_a_second_attempt() {
+   let clock = Arc::new(FixedClock::new(START));
+   let index = Index::new(&clock, true);
+
+   replace(&index, 40, &[("mergeDeltaBytesRatio", 2.0)]).await;
+   index.build().await;
+   write(&index, &[(50, 1)], &[]).await;
+   index.build().await;
+
+   // Another builder claims epoch 3 and dies.
+   let claims = ClaimContext {
+      store: index.durable.as_ref(),
+      clock: clock.as_ref(),
+      random: &SystemRandom,
+      settings: &DEFAULT_SETTINGS,
+      builder_id: "build-z",
+   };
+
+   create_claim(&claims, "test", 3, 0, ClaimTarget::of(ClaimKind::Delta)).await.unwrap().unwrap();
+   clock.advance(LEASE);
+
+   for (wait, is_expected) in [(0, false), (HOUR, false), (DAY - HOUR, true)] {
+      clock.advance(wait);
+
+      let form = 1 + (wait / HOUR) as usize;
+
+      write(&index, &[(51, form), (52, form)], &[]).await;
+
+      let record = &index.build().await[0];
+      let held_back = if is_expected { None } else { Some(HoldReason::SecondAttempt) };
+
+      assert_eq!((is_combined(record), record.combine_held_back), (is_expected, held_back), "{} hours later", wait / HOUR);
+   }
+}
+
+#[tokio::test]
+async fn a_second_attempt_at_a_merge_holds_combines_back_too() {
+   let clock = Arc::new(FixedClock::new(START));
+   let index = Index::new(&clock, true);
+
+   replace(&index, 40, &[("mergeDeltaBytesRatio", 2.0)]).await;
+   index.build().await;
+   write(&index, &[(51, 1)], &[]).await;
+
+   let first = &index.build().await[0];
+
+   assert_eq!((first.combined.as_ref(), first.combine_held_back), (None, None), "there was nothing to take");
+
+   // A merge took a second attempt at an earlier epoch, so this build's own claim is a first.
+   let claims = ClaimContext {
+      store: index.durable.as_ref(),
+      clock: clock.as_ref(),
+      random: &SystemRandom,
+      settings: &DEFAULT_SETTINGS,
+      builder_id: "build-z",
+   };
+
+   create_claim(&claims, "test", 2, 1, ClaimTarget::of(ClaimKind::Merge)).await.unwrap().unwrap();
+   write(&index, &[(50, 1)], &[]).await;
+   assert_eq!(index.build().await[0].combine_held_back, Some(HoldReason::SecondAttempt));
+
+   clock.advance(DAY);
+   write(&index, &[(50, 2), (54, 1)], &[]).await;
+   assert!(is_combined(&index.build().await[0]));
+}
+
+#[tokio::test]
+async fn a_combine_that_failed_is_not_tried_again_after_its_claim_is_collected() {
+   let clock = Arc::new(FixedClock::new(START));
+   let index = Index::new(&clock, true);
+   let failing = index.make_builder(Arc::new(NoSourceStore(index.durable.clone())));
+
+   replace(&index, 40, &[("mergeDeltaBytesRatio", 2.0)]).await;
+   index.build().await;
+   write(&index, &[(51, 1)], &[]).await;
+   index.build().await;
+   write(&index, &[(50, 1)], &[]).await;
+   assert!(failing.build("test").await.is_err());
+
+   // No builder runs for a day, and the collector deletes the claim of the failed attempt.
+   clock.advance(DAY + SECOND);
+
+   let options = CollectOptions {
+      durable: index.durable.as_ref(),
+      serving: index.serving.as_ref(),
+      has_one_tier: false,
+      clock: clock.as_ref(),
+      random: &SystemRandom,
+      sweep_serving: false,
+      local_roots: Vec::new(),
+      trace_id: String::new(),
+      mode: String::new(),
+   };
+
+   collect("test", &options).await.unwrap();
+   assert!(!index.durable.list_keys().iter().any(|key| key.contains("/claims/")), "the claims are deleted");
+
+   let records = failing.build("test").await.unwrap();
+
+   assert_eq!((records[0].outcome, records[0].combine_held_back), (BuildOutcome::Committed, Some(HoldReason::OldTransaction)));
+   assert!(index.list_live(index.read_newest().await.epoch).await.contains_key("d050"));
+}
+
 #[tokio::test]
 async fn a_full_epoch_gives_up_its_newest_delta_whatever_its_size() {
    let index = Index::new(&Arc::new(FixedClock::new(START)), true);
@@ -493,7 +667,7 @@ impl Random {
 /// Commit a transaction of random changes: mostly a few new versions, some of them stale,
 /// with ID deletes and filter deletes.
 async fn write_random(index: &Index, random: &mut Random, step: usize) {
-   let now = quarry::clock::Clock::now(index.clock.as_ref()) as u64;
+   let now = index.clock.now() as u64;
    let mut transaction = index.make_producer().begin("test").await.unwrap();
    let count = [1, 1, 1, 2, 3, 6][random.next(6)];
    let mut ids: Vec<usize> = (0..count).map(|_| random.next(60)).collect();
