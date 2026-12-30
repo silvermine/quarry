@@ -84,6 +84,10 @@ struct BuildArgs {
    #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..))]
    max_combined_mb: Option<u64>,
 
+   /// Put the columns of a small delta in its metadata object
+   #[arg(long, global = true)]
+   bundle_columns: bool,
+
    /// With --rebuild-mode parallel, run stored rebuild tasks in this many child processes
    #[arg(long, global = true)]
    rebuild_workers: Option<usize>,
@@ -230,6 +234,7 @@ fn make_engine(stores: &Stores, args: &BuildArgs, host: Option<Arc<dyn BuilderHo
       rebuild_budget_millis: Some(args.rebuild_budget_seconds * 1000),
       combine_deltas: args.combine_deltas,
       max_combined_bytes: args.max_combined_mb.map(|mb| mb * 1024 * 1024),
+      bundle_columns: args.bundle_columns,
       has_one_tier: stores.has_one_tier,
       ..EngineOptions::new(stores.durable.clone(), stores.serving.clone())
    })

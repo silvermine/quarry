@@ -94,6 +94,7 @@ mod tests {
          max_segment_mb: Some(512),
          combine_deltas: false,
          max_combined_mb: None,
+         bundle_columns: false,
          rebuild_workers: Some(4),
       };
 
@@ -132,6 +133,7 @@ mod tests {
          max_segment_mb: None,
          combine_deltas: false,
          max_combined_mb: None,
+         bundle_columns: false,
          rebuild_workers: Some(2),
       };
 
