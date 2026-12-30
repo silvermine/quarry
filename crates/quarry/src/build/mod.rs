@@ -1,5 +1,6 @@
 pub mod builder;
 pub mod claims;
+pub mod combine;
 pub mod corpus_counter;
 pub mod delete_versions;
 pub mod delta;
