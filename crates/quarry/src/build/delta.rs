@@ -598,6 +598,10 @@ pub struct DeltaPlan {
    /// Ordinals to tombstone, by segment index.
    pub tombstones: BTreeMap<usize, BTreeSet<u32>>,
 
+   /// How many of the parent's segments, from the first, the epoch keeps. `upserts` holds
+   /// the live documents of the others.
+   pub kept_segments: usize,
+
    /// ID deletes and filter deletes to remember.
    pub deletes: Vec<IdDelete>,
    pub filter_deletes: Vec<FilterDelete>,
@@ -820,6 +824,7 @@ pub async fn plan_delta(inputs: DeltaInputs<'_>) -> Result<DeltaPlan> {
    Ok(DeltaPlan {
       upserts: outcomes.upserts,
       tombstones: outcomes.tombstones,
+      kept_segments: parent.readers.len(),
       deletes: outcomes.deletes,
       filter_deletes: batch_filters.into_iter().map(|(_, filter)| filter).collect(),
       settings,
@@ -980,18 +985,19 @@ pub fn write_delete_versions(
    Ok(())
 }
 
-/// Turn a plan into the delta epoch's content: tombstones, the delta segment, then the
-/// delete versions, each named by a fresh KSUID in that order. The upserts go into the
-/// segment by ascending ID bytes.
+/// Turn a plan into the delta epoch's content: the segments it keeps, then tombstones, the
+/// delta segment, and the delete versions, each named by a fresh KSUID in that order. The
+/// upserts go into the segment by ascending ID bytes.
 pub async fn write_delta(parent: &ParentEpoch, plan: &DeltaPlan, clock: &dyn Clock, random: &dyn RandomSource) -> Result<DeltaContent> {
    let mut content = DeltaContent::from_parent(parent);
 
+   content.segments.truncate(plan.kept_segments);
    write_tombstones(parent, &plan.tombstones, &mut content, clock, random).await?;
 
    if !plan.upserts.is_empty() {
       let segment_id = generate_ksuid(clock, random)?;
 
-      content.add_segment(write_delta_segment(parent, parent.readers.len(), 0, &plan.upserts, segment_id.as_str()).await?);
+      content.add_segment(write_delta_segment(parent, plan.kept_segments, 0, &plan.upserts, segment_id.as_str()).await?);
    }
 
    write_delete_versions(

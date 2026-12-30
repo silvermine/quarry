@@ -1,5 +1,17 @@
 //! Combining small deltas (docs/builder.md#combining-deltas): choosing which of an
-//! epoch's newest deltas the next delta takes in.
+//! epoch's newest deltas the next delta takes in, and reading their live documents.
+
+use serde::Serialize;
+
+use crate::build::builder::{get_segment_bytes, EpochSnapshot};
+use crate::build::delta::{DeltaPlan, ParentEpoch};
+use crate::build::merge::for_each_live_document;
+use crate::errors::Result;
+use crate::manifest::manifest::Manifest;
+use crate::manifest::segment_entry::SegmentKind;
+
+/// The default for the most stored bytes that a batch and the deltas taken can have.
+pub const DEFAULT_MAX_COMBINED_BYTES: u64 = 32 * 1024 * 1024;
 
 /// How much larger than everything already taken a delta can be, and still be taken. The
 /// builder then takes small deltas soon, and writes a large one again only after its size
@@ -13,6 +25,30 @@ pub struct DeltaSize {
    pub units: u64,
 
    /// Stored bytes: a delta's objects, or a batch's parts.
+   pub bytes: u64,
+}
+
+impl DeltaSize {
+   /// The stored bytes that taking the delta costs: without live documents, none is read.
+   fn get_read_bytes(&self) -> u64 {
+      if self.units == 0 {
+         0
+      } else {
+         self.bytes
+      }
+   }
+}
+
+/// What a delta took in, for its build record.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CombineReport {
+   /// The deltas taken.
+   pub segments: u64,
+
+   /// Their live documents, which the new delta holds.
+   pub documents: u64,
+
+   /// The stored bytes of the deltas that had live documents to read.
    pub bytes: u64,
 }
 
@@ -36,8 +72,7 @@ impl CombineRule {
       let mut count = 0;
 
       for delta in deltas.iter().rev() {
-         // Nothing of a delta without live documents is read.
-         let bytes = if delta.units == 0 { taken.bytes } else { taken.bytes.saturating_add(delta.bytes) };
+         let bytes = taken.bytes.saturating_add(delta.get_read_bytes());
          let is_small = delta.units <= taken.units.saturating_mul(MAX_SIZE_RATIO);
          let is_forced = is_full && count == 0;
 
@@ -51,6 +86,55 @@ impl CombineRule {
 
       count
    }
+}
+
+/// List the sizes of the deltas after an epoch's base, oldest first.
+pub fn list_delta_sizes(manifest: &Manifest) -> Vec<DeltaSize> {
+   let first = manifest.segments.iter().rposition(|segment| segment.kind != SegmentKind::Delta).map_or(0, |last_base| last_base + 1);
+
+   manifest.segments[first..]
+      .iter()
+      .map(|segment| {
+         let tombstones = manifest.tombstones.as_ref().and_then(|tombstones| tombstones.get(&segment.id));
+         let dead = tombstones.map_or(0, |entry| entry.count + entry.chunk_count);
+         let units = u64::from(segment.doc_count) + u64::from(segment.chunk_count);
+
+         DeltaSize { units: units.saturating_sub(dead), bytes: get_segment_bytes(segment) as u64 }
+      })
+      .collect()
+}
+
+/// Move the live documents of the parent's newest deltas, whose sizes are `taken`, into a
+/// plan, so the delta of the plan replaces those deltas. A document that the plan deletes or
+/// replaces stays out.
+pub async fn take_deltas(
+   parent: &ParentEpoch,
+   snapshot: &EpochSnapshot,
+   plan: &mut DeltaPlan,
+   taken: &[DeltaSize],
+) -> Result<CombineReport> {
+   let kept_segments = parent.readers.len() - taken.len();
+   let replaced = plan.tombstones.split_off(&kept_segments);
+   let own_documents = plan.upserts.len();
+
+   for segment_index in kept_segments..parent.readers.len() {
+      let is_kept = |ordinal: u32| !replaced.get(&segment_index).is_some_and(|ordinals| ordinals.contains(&ordinal));
+
+      for_each_live_document(parent, snapshot, segment_index, is_kept, |_, document| {
+         plan.upserts.push(document);
+         Ok(())
+      })
+      .await?;
+   }
+
+   plan.kept_segments = kept_segments;
+   plan.upserts.sort_unstable_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
+
+   Ok(CombineReport {
+      segments: taken.len() as u64,
+      documents: (plan.upserts.len() - own_documents) as u64,
+      bytes: taken.iter().map(DeltaSize::get_read_bytes).sum(),
+   })
 }
 
 #[cfg(test)]
