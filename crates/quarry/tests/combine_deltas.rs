@@ -167,19 +167,21 @@ struct Index {
    durable: Arc<MemoryBlobStore>,
    serving: Arc<MemoryBlobStore>,
    is_combining: bool,
+   is_bundling: bool,
 }
 
 impl Index {
    fn new(clock: &Arc<FixedClock>, is_combining: bool) -> Index {
       let make_store = || Arc::new(MemoryBlobStore::with_storage_time(clock.clone()));
 
-      Index { clock: clock.clone(), durable: make_store(), serving: make_store(), is_combining }
+      Index { clock: clock.clone(), durable: make_store(), serving: make_store(), is_combining, is_bundling: false }
    }
 
    fn make_builder(&self, durable: Arc<dyn BlobStore>) -> Builder {
       Builder::new(BuilderOptions {
          clock: Some(self.clock.clone()),
          combine_deltas: self.is_combining,
+         bundle_columns: self.is_bundling,
          ..BuilderOptions::new(durable, self.serving.clone())
       })
    }
@@ -393,6 +395,7 @@ async fn a_combined_delta_is_the_segment_that_a_direct_write_of_its_documents_gi
          is_corpus_total: false,
          is_collision_fatal: false,
          pair_words: Some(&pair_words),
+         bundle_columns: false,
       },
    )
    .await
@@ -707,7 +710,10 @@ async fn compare_random_run(seed: u64, steps: usize) -> Coverage {
    let mut random = Random(seed);
    let mut coverage = Coverage::default();
    let clock = Arc::new(FixedClock::new(START));
-   let indexes = [Index::new(&clock, false), Index::new(&clock, true)];
+
+   // The columns of a delta are read from its bundle too when a combine or a merge takes it.
+   let is_bundling = seed % 2 == 0;
+   let indexes = [Index::new(&clock, false), Index { is_bundling, ..Index::new(&clock, true) }];
    let [plain, combining] = &indexes;
 
    // Each index's epoch after each step, because their merges come at different times.

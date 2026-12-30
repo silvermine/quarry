@@ -38,7 +38,7 @@ use crate::formats::lexical::positions::encode_position_region;
 use crate::formats::lexical::postings::{encode_posting_list, Posting, POSTINGS_PER_BLOCK};
 use crate::formats::lexical::term_key::{get_keyword_variant, get_term_key};
 use crate::formats::permissions::{build_string_table, encode_permission_index, encode_string_table, AccessEntry, AttributeSpec, Audience};
-use crate::formats::segment_meta::{encode_segment_meta, is_meta_section};
+use crate::formats::segment_meta::{encode_segment_meta, is_column, is_meta_section, MAX_BUNDLED_COLUMN_BYTES};
 use crate::formats::spans::{encode_span_group, get_span_field_name, FieldSpans, SpanList, UNITS_PER_GROUP as SPAN_UNITS_PER_GROUP};
 use crate::formats::token_position::{get_field_length, list_distinct_words, list_value_spans, TokenPosition};
 use crate::formats::vectors::{
@@ -165,6 +165,10 @@ pub struct SegmentWriteOptions<'a> {
    /// documents when omitted; a delta reuses its base's, and builds no pair terms for a
    /// variant without a list.
    pub pair_words: Option<&'a PairWords>,
+
+   /// Whether the metadata bundle of a delta also holds its columns, when they are small
+   /// together.
+   pub bundle_columns: bool,
 }
 
 /// One source row group: its key under the segment and the inclusive ordinal range it
@@ -994,7 +998,7 @@ pub async fn write_segment(documents: &[SegmentDocument], options: &SegmentWrite
       entry.words = Some(files.add("words.bin", encode_word_list(&list)));
    }
 
-   bundle_meta(&mut entry, &mut files)?;
+   bundle_meta(&mut entry, &mut files, options.bundle_columns)?;
 
    let files: IndexMap<String, Bytes> = files.0.into_iter().map(|(key, bytes)| (key, Bytes::from(bytes))).collect();
 
@@ -1028,8 +1032,11 @@ struct LexicalOutput {
 
 /// Move the small objects most queries read into the segment's metadata object. The
 /// entry keeps naming them by their own keys; readers find those keys in the bundle.
-fn bundle_meta(entry: &mut SegmentEntry, files: &mut Files) -> Result<()> {
-   let keys: Vec<String> = files.0.keys().filter(|key| is_meta_section(key, entry.kind)).cloned().collect();
+fn bundle_meta(entry: &mut SegmentEntry, files: &mut Files, bundle_columns: bool) -> Result<()> {
+   let column_bytes: usize = files.0.iter().filter(|(key, _)| is_column(key)).map(|(_, bytes)| bytes.len()).sum();
+   let has_columns = bundle_columns && entry.kind == SegmentKind::Delta && column_bytes <= MAX_BUNDLED_COLUMN_BYTES;
+   let is_section = |key: &&String| is_meta_section(key, entry.kind) || (has_columns && is_column(key));
+   let keys: Vec<String> = files.0.keys().filter(is_section).cloned().collect();
    let mut sections: IndexMap<String, Vec<u8>> = IndexMap::with_capacity(keys.len());
 
    for key in keys {
@@ -1891,6 +1898,7 @@ mod tests {
          is_corpus_total: false,
          is_collision_fatal: true,
          pair_words: None,
+         bundle_columns: false,
       }
    }
 

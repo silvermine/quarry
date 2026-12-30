@@ -551,6 +551,7 @@ pub(crate) mod one_pass {
             is_corpus_total: true,
             is_collision_fatal: false,
             pair_words: Some(self.pair_words),
+            bundle_columns: false,
          };
          let result = write_segment(&self.slice, &options).await?;
 

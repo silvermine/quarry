@@ -14,7 +14,7 @@
 //!
 //! ```text
 //! delta::plan_delta(DeltaInputs) -> Result<DeltaPlan>
-//! delta::write_delta(&ParentEpoch, &DeltaPlan, &dyn Clock, &dyn RandomSource) -> Result<DeltaContent>
+//! delta::write_delta(&ParentEpoch, &DeltaPlan, bool, &dyn Clock, &dyn RandomSource) -> Result<DeltaContent>
 //! rebuild_job::run_replace(&JobContext, &PendingTransaction) -> Result<JobResult>
 //! rebuild_job::run_large_transaction(&JobContext, &PendingTransaction) -> Result<JobResult>
 //! rebuild_job::run_task(&JobContext, &PendingTransaction, &RebuildTask) -> Result<()>
@@ -685,6 +685,10 @@ pub struct BuilderOptions {
    /// builder's memory low; 32 MiB by default.
    pub max_combined_bytes: Option<u64>,
 
+   /// Whether a small delta has its columns in its metadata bundle
+   /// (docs/formats/README.md#segment-metadata); off by default.
+   pub bundle_columns: bool,
+
    /// Unique to one builder invocation; generated when omitted.
    pub builder_id: Option<String>,
 }
@@ -705,6 +709,7 @@ impl BuilderOptions {
          rebuild_budget_millis: None,
          combine_deltas: false,
          max_combined_bytes: None,
+         bundle_columns: false,
          builder_id: None,
       }
    }
@@ -781,6 +786,7 @@ pub struct Builder {
 
    /// `None` when deltas are not combined.
    max_combined_bytes: Option<u64>,
+   bundle_columns: bool,
 }
 
 impl Builder {
@@ -806,6 +812,7 @@ impl Builder {
          rebuild_mode: options.rebuild_mode.unwrap_or_default(),
          rebuild_budget_millis: options.rebuild_budget_millis.unwrap_or(DEFAULT_REBUILD_BUDGET_MILLIS),
          max_combined_bytes: options.combine_deltas.then(|| options.max_combined_bytes.unwrap_or(DEFAULT_MAX_COMBINED_BYTES)),
+         bundle_columns: options.bundle_columns,
       }
    }
 
@@ -1351,7 +1358,7 @@ impl Builder {
             };
             let mut plan = plan_delta(inputs).await?;
             let combining = self.combine_deltas(snapshot, parent, &mut plan, &batch).await?;
-            let content = write_delta(parent, &plan, self.clock.as_ref(), self.random.as_ref()).await?;
+            let content = write_delta(parent, &plan, self.bundle_columns, self.clock.as_ref(), self.random.as_ref()).await?;
             let kind = if plan.is_changed() { EpochKind::Delta } else { EpochKind::Advance };
 
             rejections.extend(plan.rejections.iter().cloned());

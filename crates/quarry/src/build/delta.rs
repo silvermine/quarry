@@ -942,6 +942,7 @@ pub async fn write_delta_segment(
    earlier_documents: u32,
    upserts: &[SegmentDocument],
    segment_id: &str,
+   bundle_columns: bool,
 ) -> Result<SegmentWriteResult> {
    let statistics = ParentStatistics { parent, kept_segments };
    let pair_words = parent.get_pair_words();
@@ -955,6 +956,7 @@ pub async fn write_delta_segment(
       is_corpus_total: false,
       is_collision_fatal: false,
       pair_words: Some(&pair_words),
+      bundle_columns,
    };
 
    write_segment(upserts, &options).await
@@ -988,7 +990,13 @@ pub fn write_delete_versions(
 /// Turn a plan into the delta epoch's content: the segments it keeps, then tombstones, the
 /// delta segment, and the delete versions, each named by a fresh KSUID in that order. The
 /// upserts go into the segment by ascending ID bytes.
-pub async fn write_delta(parent: &ParentEpoch, plan: &DeltaPlan, clock: &dyn Clock, random: &dyn RandomSource) -> Result<DeltaContent> {
+pub async fn write_delta(
+   parent: &ParentEpoch,
+   plan: &DeltaPlan,
+   bundle_columns: bool,
+   clock: &dyn Clock,
+   random: &dyn RandomSource,
+) -> Result<DeltaContent> {
    let mut content = DeltaContent::from_parent(parent);
 
    content.segments.truncate(plan.kept_segments);
@@ -997,7 +1005,7 @@ pub async fn write_delta(parent: &ParentEpoch, plan: &DeltaPlan, clock: &dyn Clo
    if !plan.upserts.is_empty() {
       let segment_id = generate_ksuid(clock, random)?;
 
-      content.add_segment(write_delta_segment(parent, plan.kept_segments, 0, &plan.upserts, segment_id.as_str()).await?);
+      content.add_segment(write_delta_segment(parent, plan.kept_segments, 0, &plan.upserts, segment_id.as_str(), bundle_columns).await?);
    }
 
    write_delete_versions(

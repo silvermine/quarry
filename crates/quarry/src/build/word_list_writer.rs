@@ -183,6 +183,7 @@ mod tests {
          is_corpus_total: false,
          is_collision_fatal: false,
          pair_words: None,
+         bundle_columns: false,
       };
       let written = write_segment(documents, &options).await.unwrap();
       let list = decode_word_list(&written.files[written.entry.words.as_deref().unwrap()]).unwrap();

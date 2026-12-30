@@ -13,6 +13,10 @@ use crate::formats::header::{read_header, write_header, Magic, HEADER_SIZE};
 use crate::formats::lexical::pairs::compare_utf16;
 use crate::manifest::segment_entry::SegmentKind;
 
+/// The most bytes of columns that a small delta has in its bundle. Every query reads the
+/// bundle, so with more bytes a query would read too much that the query does not need.
+pub const MAX_BUNDLED_COLUMN_BYTES: usize = 16 * 1024;
+
 /// Whether a segment object belongs in the segment's metadata bundle: a delta segment's
 /// dictionary index, the chunk map, the audience strings and permission index, the row
 /// group and span group offsets, and vector partition directories. A base segment's
@@ -35,6 +39,12 @@ pub fn is_meta_section(relative_key: &str, kind: SegmentKind) -> bool {
       || relative_key == "alt/offsets.bin"
       || relative_key == "alt/chunk-offsets.bin"
       || is_partition_directory
+}
+
+/// Whether a segment object is a fast column or its string table, which builders can bundle
+/// too. Every reader reads these whole, and looks for them in the bundle.
+pub fn is_column(relative_key: &str) -> bool {
+   relative_key.starts_with("fast/")
 }
 
 /// Bundle sections, by key, into one segment metadata object: a table of names with byte
@@ -155,5 +165,16 @@ mod tests {
       assert!(!is_meta_section("vec//partitions.bin", SegmentKind::Base));
       assert!(!is_meta_section("vec/a/b/partitions.bin", SegmentKind::Base));
       assert!(!is_meta_section("fast/date.bin", SegmentKind::Delta));
+   }
+
+   #[test]
+   fn knows_the_columns() {
+      assert!(is_column("fast/date.bin"));
+      assert!(is_column("fast/tag.strings.json"));
+
+      // Readers read parts of these, or do not look for them in the bundle.
+      for key in ["vec/body/rowmap.bin", "vec/body/i8.bin", "idmap.bin", "words.bin", "dict/blocks.bin", "doc/rows.bin"] {
+         assert!(!is_column(key), "{key}");
+      }
    }
 }
