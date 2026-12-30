@@ -1393,7 +1393,7 @@ impl<'a> RebuildJob<'a> {
       let segment_id = generate_ksuid(self.ctx.clock.as_ref(), self.ctx.random.as_ref())?;
       let written = match (self.parent, self.kind) {
          (Some((parent, _)), JobKind::Changes) => {
-            write_delta_segment(parent, &documents, parent.get_ord_base() + slice.ord_base, segment_id.as_str()).await
+            write_delta_segment(parent, parent.readers.len(), slice.ord_base, &documents, segment_id.as_str(), false).await
          }
          _ => {
             let counts = self.get_counts().await?;
@@ -1411,6 +1411,7 @@ impl<'a> RebuildJob<'a> {
                // there, as in a delta.
                is_collision_fatal: self.kind == JobKind::Replace,
                pair_words: Some(pair_words),
+               bundle_columns: false,
             };
 
             write_segment(&documents, &options).await

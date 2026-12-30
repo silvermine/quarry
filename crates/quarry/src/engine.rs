@@ -86,6 +86,17 @@ pub struct EngineOptions {
    /// In `serial` mode, how long one invocation keeps starting rebuild tasks.
    pub rebuild_budget_millis: Option<u64>,
 
+   /// Whether a delta takes in the small deltas before it
+   /// (docs/builder.md#combining-deltas); off by default.
+   pub combine_deltas: bool,
+
+   /// The most stored bytes of a batch and the deltas that it takes in; 32 MiB when omitted.
+   pub max_combined_bytes: Option<u64>,
+
+   /// Whether a small delta has its columns in its metadata bundle
+   /// (docs/formats/README.md#segment-metadata); off by default.
+   pub bundle_columns: bool,
+
    /// When one worker serves many indexes: the queries counted per index, which the memory
    /// cache consults to keep only hot indexes' objects
    /// (docs/query.md#sharing-one-worker-across-many-indexes). The host may share it with
@@ -123,6 +134,9 @@ impl EngineOptions {
          max_segment_bytes: None,
          rebuild_mode: None,
          rebuild_budget_millis: None,
+         combine_deltas: false,
+         max_combined_bytes: None,
+         bundle_columns: false,
          index_heat: None,
          has_one_tier: false,
          max_switch_delay_millis: DEFAULT_MAX_SWITCH_DELAY_MILLIS,
@@ -285,6 +299,9 @@ pub struct Engine {
    max_segment_bytes: Option<u64>,
    rebuild_mode: Option<RebuildMode>,
    rebuild_budget_millis: Option<u64>,
+   combine_deltas: bool,
+   max_combined_bytes: Option<u64>,
+   bundle_columns: bool,
    index_heat: Option<Arc<IndexHeat>>,
    context: SearchContext,
    has_one_tier: bool,
@@ -312,6 +329,9 @@ impl Engine {
          max_segment_bytes: options.max_segment_bytes,
          rebuild_mode: options.rebuild_mode,
          rebuild_budget_millis: options.rebuild_budget_millis,
+         combine_deltas: options.combine_deltas,
+         max_combined_bytes: options.max_combined_bytes,
+         bundle_columns: options.bundle_columns,
          index_heat: options.index_heat,
          context: SearchContext { store: Arc::new(store), cache: Arc::new(cache) },
          has_one_tier: options.has_one_tier,
@@ -499,6 +519,9 @@ impl Engine {
          max_segment_bytes: self.max_segment_bytes.map(|bytes| bytes as usize),
          rebuild_mode: self.rebuild_mode,
          rebuild_budget_millis: self.rebuild_budget_millis.map(|millis| millis as i64),
+         combine_deltas: self.combine_deltas,
+         max_combined_bytes: self.max_combined_bytes,
+         bundle_columns: self.bundle_columns,
          ..BuilderOptions::new(self.durable.clone(), self.serving.clone())
       })
    }

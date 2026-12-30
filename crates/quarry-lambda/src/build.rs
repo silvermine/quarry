@@ -60,6 +60,9 @@ pub struct BuildHost {
    max_tasks: usize,
    max_segment_units: Option<u64>,
    max_segment_bytes: Option<u64>,
+   combine_deltas: bool,
+   max_combined_bytes: Option<u64>,
+   bundle_columns: bool,
    has_one_bucket: bool,
 }
 
@@ -95,6 +98,9 @@ impl BuildHost {
          max_tasks: settings.max_tasks_in_flight,
          max_segment_units: settings.max_segment_units,
          max_segment_bytes: settings.max_segment_bytes,
+         combine_deltas: settings.combine_deltas,
+         max_combined_bytes: settings.max_combined_bytes,
+         bundle_columns: settings.bundle_columns,
          has_one_bucket: settings.has_one_bucket,
       }
    }
@@ -117,6 +123,9 @@ impl BuildHost {
          rebuild_mode: Some(RebuildMode::Parallel),
          max_segment_units: self.max_segment_units,
          max_segment_bytes: self.max_segment_bytes,
+         combine_deltas: self.combine_deltas,
+         max_combined_bytes: self.max_combined_bytes,
+         bundle_columns: self.bundle_columns,
          has_one_tier: self.has_one_bucket,
          ..EngineOptions::new(self.durable.clone(), self.serving.clone())
       })
@@ -319,6 +328,7 @@ mod tests {
       use std::sync::Mutex;
 
       use async_trait::async_trait;
+      use quarry::build::builder::read_newest_epoch;
       use quarry::build::rebuild_job::RebuildTask;
       use quarry::errors::QuarryError;
       use quarry::producer::producer::{IndexState, Producer};
@@ -409,6 +419,9 @@ mod tests {
                max_tasks: 4,
                max_segment_units: Some(5),
                max_segment_bytes: None,
+               combine_deltas: false,
+               max_combined_bytes: None,
+               bundle_columns: false,
                has_one_bucket: true,
             };
 
@@ -417,7 +430,10 @@ mod tests {
 
          async fn load(&self, index: &str, documents: usize) {
             let schema = parse_index_schema(json!({
-               "fields": { "title": { "kind": "text", "unit": "document", "variants": { "exact": { "weight": 1.0 } } } },
+               "fields": {
+                  "title": { "kind": "text", "unit": "document", "variants": { "exact": { "weight": 1.0 } } },
+                  "tag": { "kind": "keyword", "fast": true },
+               },
             }))
             .unwrap();
             let mut replace = Producer::new(self.store.clone()).begin_replace(index, Some(schema), None).await.unwrap();
@@ -505,6 +521,59 @@ mod tests {
 
          assert_eq!(committed.len(), 1, "{committed:?}");
          assert_eq!(committed[0]["epoch"], 1);
+      }
+
+      #[tokio::test]
+      async fn bundles_columns_only_when_the_option_is_on() {
+         for is_bundling in [false, true] {
+            let mut harness = Harness::new();
+
+            harness.host.bundle_columns = is_bundling;
+            harness.load("news", 1).await;
+            harness.handle(json!({ "index": "news" }), 15 * MINUTE).await;
+
+            let mut change = Producer::new(harness.store.clone()).begin("news").await.unwrap();
+
+            // Prevents the merge, which a base this small starts after any delta.
+            change.set_settings(&[("mergeDeltaBytesRatio".to_string(), 2.0)].into_iter().collect()).unwrap();
+            change.upsert_value(&json!({ "id": "x", "fields": { "title": { "exact": [ "ferry" ] } } }), None).unwrap();
+            change.commit().await.unwrap();
+            harness.host.handle_for(json!({ "index": "news" }), 15 * MINUTE).await.unwrap();
+
+            let snapshot = read_newest_epoch(harness.store.as_ref(), "news").await.unwrap().unwrap();
+            let delta = snapshot.manifest.segments.last().unwrap();
+
+            assert!(!delta.fast.is_empty());
+            assert_eq!(delta.objects.keys().any(|key| key.starts_with("fast/")), !is_bundling);
+         }
+      }
+
+      #[tokio::test]
+      async fn combines_deltas_only_when_the_option_is_on() {
+         for is_combining in [false, true] {
+            let mut harness = Harness::new();
+
+            harness.host.combine_deltas = is_combining;
+            harness.load("news", 1).await;
+            harness.handle(json!({ "index": "news" }), 15 * MINUTE).await;
+
+            let mut combined = Vec::new();
+
+            for id in ["x", "y"] {
+               let mut change = Producer::new(harness.store.clone()).begin("news").await.unwrap();
+
+               // Prevents the merge, which a base this small starts after any delta.
+               change.set_settings(&[("mergeDeltaBytesRatio".to_string(), 2.0)].into_iter().collect()).unwrap();
+               change.upsert_value(&json!({ "id": id, "fields": { "title": { "exact": [ "ferry" ] } } }), None).unwrap();
+               change.commit().await.unwrap();
+
+               let records = harness.host.handle_for(json!({ "index": "news" }), 15 * MINUTE).await.unwrap();
+
+               combined.push(records[0]["combined"]["segments"].clone());
+            }
+
+            assert_eq!(combined, [Value::Null, if is_combining { json!(1) } else { Value::Null }]);
+         }
       }
 
       #[tokio::test(start_paused = true)]

@@ -119,8 +119,7 @@ has the full request latency of the store, even when it returns few bytes. Thus 
 builder puts these structures into one object per segment, `meta.bin`, and a cold query
 reads that object one time. This object is the bundle.
 
-The bundle holds exactly these objects. Each object has the name of its key in the
-segment:
+The bundle holds these objects. Each object has the name of its key in the segment:
 
    * `dict/index.bin`, the [dictionary index](lexical.md#dictionary-index-bsdx), in a
      delta segment only
@@ -136,6 +135,10 @@ segment:
      [alternative counts](lexical.md#alternative-counts-bsac)
    * every `vec/{field}/partitions.bin`, the
      [partition directories](vectors.md#partition-directory-bsvp)
+   * every `fast/{field}.bin` and `fast/{field}.strings.json`, the
+     [fast-value columns](fast-values.md) and their string tables, in a delta segment
+     only, when the builder option `bundle_columns` is on and these objects together have
+     at most 16 KiB
 
 The builder moves each of these objects into the bundle and does not write it separately.
 The segment entry continues to name each one by its own key, as if it were a separate
@@ -151,6 +154,24 @@ reason is that queries find the terms of a base segment in the epoch's
 [shared dictionary](lexical.md#shared-dictionary-bssd), and only the builder reads the
 index. A reader reads a key that `objects` lists as a separate object, not from the
 bundle.
+
+The option `bundle_columns` is off by default. It is for indexes that get many small
+transactions. In a schema with many fields, most objects of a small delta are columns of a
+few bytes, and each one costs a write, a copy to the serving tier, and a delete. In a
+measurement with 40 fast fields, the delta of one document had 57 objects without the
+option, and 7 with it.
+
+The limit applies to all the columns of the segment together: the bundle holds all of them
+or none. The reason for the limit is that every query reads the bundle, but only some
+queries read a column. In the same measurement, with eight deltas, a cold search with
+facets, a filter, and a sort made 43 requests in place of 94. A cold search that used no
+column made the same number of requests, and read 2 KB more for each delta of one
+document, and 15 KB more for each delta near the limit. Warm searches read nothing in all
+cases.
+
+Vector row maps, the document ID map, and all other objects stay separate, because some
+readers do not look for them in the bundle. A delta that the builder writes with
+[stored tasks](../builder.md#rebuild-modes) also keeps its columns separate.
 
 After the [file header](#file-header) (record count = sections), the bundle holds a table
 of sections sorted by name. The bytes of the sections follow in the same order. Each table
