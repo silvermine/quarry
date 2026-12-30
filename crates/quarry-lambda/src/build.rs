@@ -60,6 +60,8 @@ pub struct BuildHost {
    max_tasks: usize,
    max_segment_units: Option<u64>,
    max_segment_bytes: Option<u64>,
+   combine_deltas: bool,
+   max_combined_bytes: Option<u64>,
    has_one_bucket: bool,
 }
 
@@ -95,6 +97,8 @@ impl BuildHost {
          max_tasks: settings.max_tasks_in_flight,
          max_segment_units: settings.max_segment_units,
          max_segment_bytes: settings.max_segment_bytes,
+         combine_deltas: settings.combine_deltas,
+         max_combined_bytes: settings.max_combined_bytes,
          has_one_bucket: settings.has_one_bucket,
       }
    }
@@ -117,6 +121,8 @@ impl BuildHost {
          rebuild_mode: Some(RebuildMode::Parallel),
          max_segment_units: self.max_segment_units,
          max_segment_bytes: self.max_segment_bytes,
+         combine_deltas: self.combine_deltas,
+         max_combined_bytes: self.max_combined_bytes,
          has_one_tier: self.has_one_bucket,
          ..EngineOptions::new(self.durable.clone(), self.serving.clone())
       })
@@ -409,6 +415,8 @@ mod tests {
                max_tasks: 4,
                max_segment_units: Some(5),
                max_segment_bytes: None,
+               combine_deltas: false,
+               max_combined_bytes: None,
                has_one_bucket: true,
             };
 
@@ -505,6 +513,34 @@ mod tests {
 
          assert_eq!(committed.len(), 1, "{committed:?}");
          assert_eq!(committed[0]["epoch"], 1);
+      }
+
+      #[tokio::test]
+      async fn combines_deltas_only_when_the_option_is_on() {
+         for is_combining in [false, true] {
+            let mut harness = Harness::new();
+
+            harness.host.combine_deltas = is_combining;
+            harness.load("news", 1).await;
+            harness.handle(json!({ "index": "news" }), 15 * MINUTE).await;
+
+            let mut combined = Vec::new();
+
+            for id in ["x", "y"] {
+               let mut change = Producer::new(harness.store.clone()).begin("news").await.unwrap();
+
+               // Prevents the merge, which a base this small starts after any delta.
+               change.set_settings(&[("mergeDeltaBytesRatio".to_string(), 2.0)].into_iter().collect()).unwrap();
+               change.upsert_value(&json!({ "id": id, "fields": { "title": { "exact": [ "ferry" ] } } }), None).unwrap();
+               change.commit().await.unwrap();
+
+               let records = harness.host.handle_for(json!({ "index": "news" }), 15 * MINUTE).await.unwrap();
+
+               combined.push(records[0]["combined"]["segments"].clone());
+            }
+
+            assert_eq!(combined, [Value::Null, if is_combining { json!(1) } else { Value::Null }]);
+         }
       }
 
       #[tokio::test(start_paused = true)]

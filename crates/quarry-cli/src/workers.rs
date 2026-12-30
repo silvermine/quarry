@@ -92,6 +92,8 @@ mod tests {
          rebuild_budget_seconds: 600,
          max_segment_units: Some(1000),
          max_segment_mb: Some(512),
+         combine_deltas: false,
+         max_combined_mb: None,
          rebuild_workers: Some(4),
       };
 
@@ -128,6 +130,8 @@ mod tests {
          rebuild_budget_seconds: 600,
          max_segment_units: None,
          max_segment_mb: None,
+         combine_deltas: false,
+         max_combined_mb: None,
          rebuild_workers: Some(2),
       };
 

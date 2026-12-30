@@ -76,6 +76,14 @@ struct BuildArgs {
    #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..))]
    max_segment_mb: Option<u64>,
 
+   /// Let a delta take in the small deltas before it
+   #[arg(long, global = true)]
+   combine_deltas: bool,
+
+   /// With --combine-deltas, the most stored MiB of a batch and the deltas it takes in
+   #[arg(long, global = true, value_parser = clap::value_parser!(u64).range(1..))]
+   max_combined_mb: Option<u64>,
+
    /// With --rebuild-mode parallel, run stored rebuild tasks in this many child processes
    #[arg(long, global = true)]
    rebuild_workers: Option<usize>,
@@ -220,6 +228,8 @@ fn make_engine(stores: &Stores, args: &BuildArgs, host: Option<Arc<dyn BuilderHo
       max_segment_bytes: args.max_segment_mb.map(|mb| mb * 1024 * 1024),
       rebuild_mode: Some(to_rebuild_mode(args.rebuild_mode)),
       rebuild_budget_millis: Some(args.rebuild_budget_seconds * 1000),
+      combine_deltas: args.combine_deltas,
+      max_combined_bytes: args.max_combined_mb.map(|mb| mb * 1024 * 1024),
       has_one_tier: stores.has_one_tier,
       ..EngineOptions::new(stores.durable.clone(), stores.serving.clone())
    })

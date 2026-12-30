@@ -15,7 +15,8 @@
 //! `REPLICA_MIN_QUERIES`, `DISK_CACHE_MB`, `HOT_INDEXES` (which turns on query counts
 //! per index), `WARM_INDEXES` (indexes to copy to the replica as an environment starts,
 //! most wanted first), and `WARM_AFTER_MS` (how long after each response background
-//! copies may run), and the build host `TASK_FUNCTION`.
+//! copies may run), and the build host `TASK_FUNCTION`, `COMBINE_DELTAS`, and
+//! `MAX_COMBINED_MB`.
 
 mod build;
 mod build_queue;
@@ -62,6 +63,8 @@ pub struct Settings {
    pub warm_after: std::time::Duration,
    pub max_segment_units: Option<u64>,
    pub max_segment_bytes: Option<u64>,
+   pub combine_deltas: bool,
+   pub max_combined_bytes: Option<u64>,
 }
 
 /// What the documents of one segment can take in memory. A write takes about twice that, and
@@ -186,6 +189,8 @@ fn read_settings() -> Result<Settings, Error> {
       warm_after: std::time::Duration::from_millis(env_or("WARM_AFTER_MS", 5000)),
       max_segment_units: env_opt::<u64>("MAX_SEGMENT_UNITS").filter(|units| *units > 0),
       max_segment_bytes: env_mb("MAX_SEGMENT_MB").filter(|bytes| *bytes > 0).or(Some(DEFAULT_MAX_SEGMENT_BYTES)),
+      combine_deltas: std::env::var("COMBINE_DELTAS").is_ok_and(|value| value == "true"),
+      max_combined_bytes: env_mb("MAX_COMBINED_MB").filter(|bytes| *bytes > 0),
    })
 }
 
