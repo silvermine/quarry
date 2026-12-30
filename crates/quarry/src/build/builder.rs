@@ -52,7 +52,7 @@ use crate::build::delta::{
    check_commit_record, get_units, plan_delta, read_synonym_set, resolve_synonyms, write_delta, DeltaContent, DeltaCounts, DeltaInputs,
    DeltaPlan, ParentEpoch, PendingTransaction,
 };
-use crate::build::log::{get_commit_record_key, get_commits_prefix, get_index_prefix, get_log_prefix, list_all};
+use crate::build::log::{get_commit_record_key, get_commits_prefix, get_index_prefix, get_log_prefix, list_all, write_log_entry};
 use crate::build::quarantine::{
    write_reports, REASON_BUILD_FAILURE, REASON_DELETED, REASON_FUTURE_DATED, REASON_NO_INDEX, REASON_ROLLED_BACK,
 };
@@ -1820,9 +1820,8 @@ impl Builder {
          return Ok(record.with_outcome(BuildOutcome::AbandonedTimeout, "the build limit passed before the commit"));
       }
 
-      let log_key = format!("{prefix}{}", get_log_key(epoch));
       let body = Bytes::from(serialize_manifest_with_segments(&manifest, segments)?);
-      let is_committed = create_with_confirmation(self.durable.as_ref(), &log_key, body).await? == PutResult::Created;
+      let is_committed = write_log_entry(self.durable.as_ref(), index_id, epoch, body).await?;
 
       record.phases_ms.insert("commit".to_string(), (self.clock.now() - started) as f64);
 
