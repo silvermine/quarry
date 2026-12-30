@@ -111,11 +111,13 @@ continue, and their records have `merge.triggered` true together with a delta `k
 
 | Field | Meaning |
 | --- | --- |
-| `deleted` | `{ logEntries, segments, tombstoneFiles, deleteFiles, stateFiles, servingObjects, markers, claims, quarantineReports, commitRecords, parts, orphanedParts, sharedDictionaryFiles, synonymSets, rebuildFolders, tempFiles }`: objects deleted, by kind. `synonymSets` counts sets deleted from either tier's synonyms folder, and `rebuildFolders` finished stored-task job folders. `parts` counts parts deleted with their commit record, and `orphanedParts` parts of folders no commit record names. `servingObjects` counts serving-tier objects the daily sweep deleted that had no durable copy left; `tempFiles` counts the file-system adapter's stale temporary files and orphan sidecars |
+| `deleted` | `{ logEntries, segments, tombstoneFiles, deleteFiles, stateFiles, servingObjects, markers, claims, quarantineReports, commitRecords, parts, orphanedParts, sharedDictionaryFiles, synonymSets, rebuildFolders, epochNames, tempFiles }`: objects deleted, by kind. `synonymSets` counts sets deleted from either tier's synonyms folder, `rebuildFolders` finished stored-task job folders, and `epochNames` older [epoch names](builder.md#epoch-names). `parts` counts parts deleted with their commit record, and `orphanedParts` parts of folders no commit record names. `servingObjects` counts serving-tier objects the daily sweep deleted that had no durable copy left; `tempFiles` counts the file-system adapter's stale temporary files and orphan sidecars |
 | `lateCommits` | Commit records whose upload started more than `lagSeconds` − `skewToleranceSeconds` after their name's time, which a builder may have skipped: `[ { key, delaySeconds } ]`, so a producer can write those transactions again. Best effort: a record that started on time and finished late is not caught ([commit records](garbage-collection.md#step-5-commit-records-and-their-parts)) |
 | `backlog` | `{ pendingCommits, oldestPendingAgeSeconds }` |
 | `bytesFreed` | Bytes deleted, both tiers |
 | `retainedEpochs` | The retention set |
+| `isNameCreated` | Whether the newest epoch had no [name](builder.md#epoch-names), and the run created it. After the first run of an index, this shows a writer whose names failed, one that is too old to write them, or one that committed the next epoch during the run |
+| `nameFailures` | `{ creates, deletes, error }`, as in a [build record](#build-records). `deletes` counts every older name that is still there. `creates` is also 1 when the run could not list the names |
 
 See [garbage collection](garbage-collection.md) for what each deletion means.
 

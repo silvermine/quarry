@@ -10,6 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use serde::Serialize;
 
+use crate::build::log::list_all;
 use crate::errors::{QuarryError, Result};
 use crate::formats::crc64nvme::crc64nvme_base64;
 use crate::manifest::manifest::{pad_epoch, parse_epoch};
@@ -21,7 +22,7 @@ pub const NAMES_PREFIX: &str = "epochs/";
 /// The most time that a commit gives to one request for a name.
 pub const NAME_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// What a commit could not do with the names of an index.
+/// What a commit or a collection run could not do with the names of an index.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NameFailures {
@@ -79,6 +80,13 @@ pub async fn create_name(store: &dyn BlobStore, index_id: &str, epoch: u64) -> R
 
 pub async fn delete_name(store: &dyn BlobStore, index_id: &str, epoch: u64) -> Result<()> {
    limit_time(store.delete(&get_name_key(index_id, epoch))).await
+}
+
+/// The epochs that the names of one index name, in ascending order.
+pub async fn list_index_names(store: &dyn BlobStore, index_id: &str) -> Result<Vec<u64>> {
+   let listing = list_all(store, &get_names_prefix(index_id), None, None).await?;
+
+   Ok(listing.entries.iter().filter_map(|entry| parse_name_key(&entry.key)).map(|(_, epoch)| epoch).collect())
 }
 
 #[cfg(test)]

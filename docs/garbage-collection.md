@@ -52,7 +52,22 @@ takes.
 
 ## The collection steps
 
-A run does seven steps in order.
+A run does seven steps in order. Before them, it repairs the
+[names of the epochs](#epoch-names).
+
+### Epoch names
+
+The run lists `epochs/{indexId}/`, the [epoch names](builder.md#epoch-names) of the index,
+and compares them with the newest epoch in its listing of the log:
+
+   * When the newest epoch has no name, it creates that name, also when a higher name is
+     there. Thus an index that gets no new epoch also has a name.
+   * It deletes each name that is lower than the newest epoch.
+   * It never deletes a higher name, because a builder can be about to commit that epoch.
+
+A name is a hint to look at the log, so no change here changes what a reader sees. A fault
+of a name is in `nameFailures` of the [record](observability.md#collection-records), and
+the run goes on.
 
 ### Step 1: the retention set
 

@@ -260,6 +260,11 @@ and that has written no part yet, can still create the index.
 time, or that was paused for days, can then commit an epoch whose objects are gone. With
 the deleted epoch, that builder finds its epoch number taken, and can only lose.
 
+A person who deletes the folder `indexes/{indexId}/` by hand all the same must also delete
+`epochs/{indexId}/`, with the [names](builder.md#epoch-names) of the epochs. Garbage
+collection never deletes a name that is higher than the newest epoch. So the old names
+would stay above the epochs of a new index with the same ID.
+
    * **Searches** find the index no more when their worker has the new epoch, within
      `refreshSeconds`. This also ends [pins](query.md#pinned-epochs), and the wait of
      [copy, then switch](query.md#copy-then-switch).

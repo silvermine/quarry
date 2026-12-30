@@ -9,11 +9,12 @@ use bytes::Bytes;
 use serde_json::json;
 
 use quarry::build::builder::{BuildOutcome, BuildRecord, BuilderHost, FunctionHost};
-use quarry::build::epoch_names::{create_name, parse_name_key, NameFailures, NAMES_PREFIX};
+use quarry::build::epoch_names::{create_name, delete_name, get_name_key, parse_name_key, NameFailures, NAMES_PREFIX};
 use quarry::build::log::{get_newest_epoch, write_log_entry, CommitResult, Deadline, NewEntry};
 use quarry::clock::Clock;
 use quarry::engine::{Engine, EngineOptions};
 use quarry::errors::{QuarryError, Result};
+use quarry::gc::collect::CollectionRecord;
 use quarry::ids::ksuid::SystemRandom;
 use quarry::mirror::{mirror_index, MirrorOptions, MirrorOutcome, MirrorRecord};
 use quarry::producer::producer::Producer;
@@ -210,6 +211,10 @@ impl Harness {
       };
 
       mirror_index("test", &options).await
+   }
+
+   async fn collect(&self, store: Arc<dyn BlobStore>) -> CollectionRecord {
+      self.engine(store, None).gc("test").await.unwrap()
    }
 
    /// Commit one epoch through a store, by the writer of this number, and tell what failed of
@@ -455,4 +460,61 @@ async fn a_writer_that_loses_the_epoch_deletes_no_name() {
    assert_eq!((records[0].outcome, records[0].conflicts.commits_lost), (BuildOutcome::CommitLost, 1));
    assert!(!calls.calls().iter().any(|call| call.operation == StoreOperation::Delete && call.key.starts_with(NAMES_PREFIX)));
    assert_eq!(list_names(&harness.source), [2, 3]);
+}
+
+#[tokio::test]
+async fn a_collection_creates_a_missing_name_and_deletes_only_older_ones() {
+   // A builder can be about to commit epoch 3. Its name does not replace that of epoch 2.
+   for (before, after, is_created, deleted) in [
+      (vec![2], vec![2], false, 0),
+      (vec![], vec![2], true, 0),
+      (vec![1], vec![2], true, 1),
+      (vec![1, 2], vec![2], false, 1),
+      (vec![1, 2, 3], vec![2, 3], false, 1),
+      (vec![1, 3], vec![2, 3], true, 1),
+      (vec![3], vec![2, 3], true, 0),
+   ] {
+      let harness = Harness::with_two_epochs().await;
+      let store = harness.source.as_ref();
+
+      delete_name(store, "test", 2).await.unwrap();
+      for epoch in &before {
+         create_name(store, "test", *epoch).await.unwrap();
+      }
+
+      // The names of another index, whose ID starts the same, are not this one's.
+      create_name(store, "test-2", 1).await.unwrap();
+
+      let record = harness.collect(harness.source.clone()).await;
+
+      assert!(store.head(&get_name_key("test-2", 1)).await.unwrap().is_some());
+      delete_name(store, "test-2", 1).await.unwrap();
+      assert_eq!(list_names(store), after, "from {before:?}");
+      assert_eq!((record.is_name_created, record.deleted.epoch_names), (is_created, deleted), "from {before:?}");
+      assert_eq!(record.name_failures, NameFailures::default());
+   }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_name_that_fails_never_stops_a_collection() {
+   for fault in [Fault::Refuse, Fault::Hang] {
+      for (operation, creates, deletes) in [(StoreOperation::PutIfAbsent, 1, 0), (StoreOperation::Delete, 0, 1)] {
+         let harness = Harness::with_two_epochs().await;
+
+         delete_name(harness.source.as_ref(), "test", 2).await.unwrap();
+         create_name(harness.source.as_ref(), "test", 1).await.unwrap();
+         harness.clock.advance(3 * 60 * MINUTE);
+
+         let record = harness.collect(Faulty::with(harness.source.clone(), &[(operation, fault)])).await;
+         let failures = record.name_failures;
+
+         assert_eq!((failures.creates, failures.deletes, failures.error.is_some()), (creates, deletes, true), "{operation:?} {fault:?}");
+         assert_eq!(record.epoch, 2, "the rest of the run is done");
+      }
+   }
+
+   let harness = Harness::with_two_epochs().await;
+   let record = harness.collect(Faulty::with(harness.source.clone(), &[(StoreOperation::List, Fault::Refuse)])).await;
+
+   assert_eq!((record.epoch, record.name_failures.creates, record.name_failures.error.is_some()), (2, 1, true));
 }
