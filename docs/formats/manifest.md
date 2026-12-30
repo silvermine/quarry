@@ -184,7 +184,7 @@ of the example is complete: it has one entry for each of the epoch's
 | `dict` | The [dictionary](lexical.md#dictionary-index-bsdx): `index` (the dictionary index object, bundled in a delta segment and its own object in a base segment), `blocks` (the object holding every block), and `terms` (the number of entries across all blocks) |
 | `postings` | Posting files. A dictionary entry's posting file index is an index into this list |
 | `positions` | Position files. A dictionary entry's position file index is an index into this list |
-| `fast` | [Fast-value columns](fast-values.md), keyed by field |
+| `fast` | [Fast-value columns](fast-values.md), keyed by field; [bundled](README.md#segment-metadata) in some small delta segments |
 | `vectors` | Per vector field: `rows`, `dims`, `i8Dims`, `partitions`, and the `binary`, `i8`, `rowmap`, and `partitionDir` objects, and for a chunk-unit field the `chunkRows` object ([vectors](vectors.md)) |
 | `docstore` | The [document store](document-store.md#row-groups): `rowsPerGroup`; `groups`, the number of row groups; `rows`, the object holding every group; and `offsets`, the [row group offsets](document-store.md#row-group-offsets-bsro) giving each group's byte range in `rows`. Each group's ordinal range follows from its number |
 | `spans`, `chunkSpans` | The [character spans](document-store.md#spans-bssn) of document-unit and of chunk-unit text fields, when the schema keeps spans for any: `unitsPerGroup`; `groups`, the number of span groups; `fields`, the `{field}.{variant}` names in the order that each unit lists them; `data`, the object holding every group; and `offsets`, giving each group's byte range in `data` |

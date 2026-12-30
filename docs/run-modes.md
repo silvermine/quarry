@@ -232,6 +232,7 @@ of three forms: inline JSON, `@path` to read a file, or `-` to read standard inp
 | `--max-segment-mb <n>` | None | None | MiB that the documents of one base segment can take in memory while it is written ([bounded memory](builder.md#bounded-memory)) |
 | `--combine-deltas` | None | Off | A delta takes in the small deltas before it ([combining deltas](builder.md#combining-deltas)) |
 | `--max-combined-mb <n>` | None | 32 | With `--combine-deltas`, the most MiB that a batch and the deltas it takes in have in storage |
+| `--bundle-columns` | None | Off | Puts the fast-value columns of a small delta in its [metadata bundle](formats/README.md#segment-metadata) |
 | `--rebuild-workers <n>` | None | None | With `--rebuild-mode parallel`, run stored rebuild tasks in this many child processes |
 
 ### Commands
@@ -310,6 +311,7 @@ A number that does not parse is the same as an unset variable.
 | `MAX_SEGMENT_MB` | Build, task | 3072 | The most MiB that the documents of one such segment can take in memory, by [estimate](builder.md#bounded-memory). The task then uses about twice that. The default is for a task function with 8 GB or more. Give both functions the same value, about a third of the memory of the task function |
 | `COMBINE_DELTAS` | Build | Off | A delta takes in the small deltas before it ([combining deltas](builder.md#combining-deltas)). Only `true` turns it on |
 | `MAX_COMBINED_MB` | Build | 32 | With `COMBINE_DELTAS`, the most MiB that a batch and the deltas it takes in have in storage |
+| `BUNDLE_COLUMNS` | Build | Off | Puts the fast-value columns of a small delta in its [metadata bundle](formats/README.md#segment-metadata). Only `true` turns it on |
 | `MAX_SOCKETS` | Query | 64 | Serving-tier reads in flight at once |
 | `CACHE_MB` | Query | The engine's default | The in-memory block cache's size, in MiB ([the caches](query.md#the-caches)) |
 | `WARM_SERVING` | Query | On | Opens the serving tier's connection and session as an engine starts, while a cold query lists the log. Only `false` turns it off |
