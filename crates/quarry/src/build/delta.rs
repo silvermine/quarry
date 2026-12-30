@@ -335,9 +335,10 @@ impl ParentEpoch {
       Ok(versions)
    }
 
-   /// The parent segments' total document count, the ordinal base of a new delta.
-   pub fn get_ord_base(&self) -> u32 {
-      self.manifest.segments.iter().map(|segment| segment.doc_count).sum()
+   /// The document count of the parent's first `kept_segments` segments: the ordinal base
+   /// of a new delta that follows them.
+   pub fn get_ord_base(&self, kept_segments: usize) -> u32 {
+      self.manifest.segments[..kept_segments].iter().map(|segment| segment.doc_count).sum()
    }
 
    /// The common words a delta reuses: the epoch's first base segment's.
@@ -357,6 +358,11 @@ impl ParentEpoch {
 /// term's document frequency summed over its segments.
 pub struct ParentStatistics<'a> {
    pub parent: &'a ParentEpoch,
+
+   /// How many of the parent's segments, from the first, the new epoch keeps. The delta
+   /// holds the documents of the others itself, so their document frequencies would count
+   /// twice.
+   pub kept_segments: usize,
 }
 
 #[async_trait]
@@ -383,7 +389,8 @@ impl CorpusStatistics for ParentStatistics<'_> {
 
       let sorted_keys: Vec<u64> = order.iter().map(|&index| terms[index].key).collect();
       let sorted_keys = &sorted_keys;
-      let per_segment: Vec<Vec<u64>> = futures::future::try_join_all(self.parent.readers.iter().map(|reader| async move {
+      let kept_readers = &self.parent.readers[..self.kept_segments];
+      let per_segment: Vec<Vec<u64>> = futures::future::try_join_all(kept_readers.iter().map(|reader| async move {
          let mut sums = vec![0u64; sorted_keys.len()];
 
          reader.add_document_frequencies(sorted_keys, &mut sums).await?;
@@ -920,22 +927,24 @@ pub async fn write_tombstones(
    Ok(())
 }
 
-/// Write one delta segment at an ordinal base, scored with the parent's statistics and
-/// the base's common words, under the epoch's salt. A delta that finds a term-key
-/// collision among its own key inputs commits anyway.
+/// Write one delta segment after the parent's first `kept_segments` segments and any
+/// `earlier_documents` of the same epoch, scored with the parent's statistics and the
+/// base's common words, under the epoch's salt. A delta that finds a term-key collision
+/// among its own key inputs commits anyway.
 pub async fn write_delta_segment(
    parent: &ParentEpoch,
+   kept_segments: usize,
+   earlier_documents: u32,
    upserts: &[SegmentDocument],
-   ord_base: u32,
    segment_id: &str,
 ) -> Result<SegmentWriteResult> {
-   let statistics = ParentStatistics { parent };
+   let statistics = ParentStatistics { parent, kept_segments };
    let pair_words = parent.get_pair_words();
    let options = SegmentWriteOptions {
       schema: &parent.manifest.schema,
       segment_id,
       kind: SegmentKind::Delta,
-      ord_base,
+      ord_base: parent.get_ord_base(kept_segments) + earlier_documents,
       term_key_salt: parent.manifest.term_key_salt,
       corpus: Some(&statistics),
       is_corpus_total: false,
@@ -982,7 +991,7 @@ pub async fn write_delta(parent: &ParentEpoch, plan: &DeltaPlan, clock: &dyn Clo
    if !plan.upserts.is_empty() {
       let segment_id = generate_ksuid(clock, random)?;
 
-      content.add_segment(write_delta_segment(parent, &plan.upserts, parent.get_ord_base(), segment_id.as_str()).await?);
+      content.add_segment(write_delta_segment(parent, parent.readers.len(), 0, &plan.upserts, segment_id.as_str()).await?);
    }
 
    write_delete_versions(
@@ -1042,6 +1051,59 @@ pub fn ensure_created(result: PutResult, key: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
    use super::*;
+   use crate::build::builder::{read_newest_epoch, Builder, BuilderHost, BuilderOptions, FunctionHost};
+   use crate::formats::lexical::term_key::get_term_key;
+   use crate::ids::ksuid::SystemRandom;
+   use crate::producer::producer::Producer;
+   use crate::schema::index_schema::parse_index_schema;
+   use crate::testing::fixed_clock::FixedClock;
+   use crate::testing::memory_blob_store::MemoryBlobStore;
+   use serde_json::json;
+
+   /// A parent epoch with one document in the base and one in each of two deltas.
+   async fn make_parent() -> ParentEpoch {
+      let clock = Arc::new(FixedClock::new(1_793_460_000_000));
+      let store = Arc::new(MemoryBlobStore::with_storage_time(clock.clone()));
+      let producer = Producer::with_sources(store.clone(), clock.clone(), Arc::new(SystemRandom));
+      let schema =
+         parse_index_schema(json!({ "fields": { "title": { "kind": "text", "variants": { "exact": { "weight": 1 } } } } })).unwrap();
+
+      for id in ["a", "b", "c"] {
+         let mut transaction = match id {
+            "a" => producer.begin_replace("news", Some(schema.clone()), None).await.unwrap(),
+            _ => producer.begin("news").await.unwrap(),
+         };
+
+         transaction.upsert_value(&json!({ "id": id, "fields": { "title": { "exact": [ "storm", id ] } } }), None).unwrap();
+         transaction.commit().await.unwrap();
+
+         // Cannot merge, so the deltas stay.
+         let host = (id != "a").then(|| -> Arc<dyn BuilderHost> { Arc::new(FunctionHost::default()) });
+         let options = BuilderOptions { clock: Some(clock.clone()), host, ..BuilderOptions::new(store.clone(), store.clone()) };
+
+         Builder::new(options).build("news").await.unwrap();
+         clock.advance(1_000);
+      }
+
+      let snapshot = read_newest_epoch(store.as_ref(), "news").await.unwrap().unwrap();
+
+      ParentEpoch::load(store, "news", snapshot.manifest.clone()).await.unwrap()
+   }
+
+   #[tokio::test]
+   async fn statistics_count_only_the_segments_that_a_delta_keeps() {
+      let parent = make_parent().await;
+      let storm = CorpusTerm { key: get_term_key("title.exact", "storm", 0), field_variant: "title.exact", token: "storm" };
+
+      for (kept_segments, expected) in [(3, 3), (2, 2), (1, 1)] {
+         let statistics = ParentStatistics { parent: &parent, kept_segments };
+
+         assert_eq!(statistics.get_document_frequencies(&[storm]).await.unwrap(), vec![expected]);
+         assert_eq!(statistics.document_count(), 3, "the epoch's documents stay in the index, whichever segment holds them");
+      }
+
+      assert_eq!([parent.get_ord_base(3), parent.get_ord_base(1)], [3, 1]);
+   }
 
    #[test]
    fn breaks_version_ties_toward_deletes_then_later_operations() {
