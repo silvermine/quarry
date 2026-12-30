@@ -59,12 +59,14 @@ used for decades.
    * **Base and deltas.** An epoch has one base segment and zero or more delta segments. A
      rebuild or a merge builds the base segment. Each delta segment comes from a batch of
      transactions. A transaction that is too large for one delta epoch writes several
-     delta segments. A base is split into several base segments when one base segment
-     would hold a vector matrix over 4 GB (see [step 5](#the-builder-loop)), or when a
-     rebuild exceeds the memory bound of the builder (see
-     [bounded memory](#bounded-memory)). A query searches the base and every delta
-     together, as one index. The ranking statistics in the manifest are unified across all
-     the segments, so relevance never depends on the segment that holds a document.
+     delta segments. A delta can also take in the small deltas before it (see
+     [combining deltas](#combining-deltas)). A base is split into several base segments
+     when one base segment would hold a vector matrix over 4 GB (see
+     [step 5](#the-builder-loop)), or when a rebuild exceeds the memory bound of the
+     builder (see [bounded memory](#bounded-memory)). A query searches the base and every
+     delta together, as one index. The ranking statistics in the manifest are unified
+     across all the segments, so relevance never depends on the segment that holds a
+     document.
    * **Tombstones.** A replaced or deleted document stays in its segment, and a tombstone
      marks its ordinal as dead. A tombstone file holds the dead ordinals of one segment as
      a bitmap (see [tombstones](formats/tombstones.md)). The manifest maps each segment to
@@ -169,7 +171,7 @@ Every manifest records its `kind`:
 | Kind | Built from | Segments | State object |
 | --- | --- | --- | --- |
 | `rebuild` | A [replace](producers.md#replace) | One new base; all previous segments dropped | New: watermark, `recent`, `futureDated`, and `settingsThrough` updated as for a delta; `lastRebuild` = the replace's commit ID |
-| `delta` | A batch of pending transactions | The previous segments, plus at most one new delta segment (several for a transaction over the epoch caps), with new tombstone files for touched segments | New: watermark, `recent`, `futureDated`, and `settingsThrough` updated |
+| `delta` | A batch of pending transactions | The previous segments, without those that the new delta [took in](#combining-deltas), plus at most one new delta segment (several for a transaction over the epoch caps), with new tombstone files for touched segments | New: watermark, `recent`, `futureDated`, and `settingsThrough` updated |
 | `merge` | The previous epoch's segments | One new base with tombstoned documents removed | The previous epoch's, reused unchanged |
 | `rollback` | A copy of an earlier epoch's manifest | The earlier epoch's | New: a copy of the earlier epoch's, with `rebuildFloor` raised |
 | `advance` | A batch whose transactions changed no segments or tombstones, or a rejected replace; or the [delete](producers.md#deleting-an-index) of the index, which a producer commits | The previous epoch's segments and tombstones, reused. A delete has none | New: watermark, `recent`, `futureDated`, and `settingsThrough` updated. For a delete: a copy of the previous epoch's, with `rebuildFloor` and `deletedAt` set |
@@ -685,7 +687,9 @@ One builder invocation builds one index. It can commit several epochs before it 
         a transaction goes into one epoch. Read each transaction as above. Then apply it
         by the version rule, its deletes first and then its upserts. The settings changes
         from the commit records of the batch are validated, applied in
-        [commit order](#settings-order), and recorded in the new manifest.
+        [commit order](#settings-order), and recorded in the new manifest. When the
+        builder [combines deltas](#combining-deltas), the new segment also holds the live
+        documents of the deltas that it takes in.
       * **A transaction over the caps:** When the first pending transaction alone exceeds
         `maxOpsPerEpoch` or `maxBytesPerEpoch`, the epoch is a delta of that transaction
         alone. The builder builds it with the stored tasks of the `parallel`
@@ -1214,6 +1218,85 @@ only after a safety window. The window is long enough that no query in progress 
 lagging reader can still hold their manifest. The epochs retained for `rollbackSeconds`
 make the undo of a bad merge a single rollback commit. The full lifecycle needs no
 coordination between cluster nodes: workers write files and create log entries.
+
+## Combining deltas
+
+An index that gets many small transactions gets many small deltas, and soon reaches
+`mergeDeltaCount`. The merge then writes the whole base again for a few changed documents.
+To prevent this, a delta can take in the small deltas before it. The new delta segment
+holds the documents of its batch and the live documents of the deltas that it takes in,
+and it replaces those deltas in the epoch. Combining is off by default. The host turns
+it on with a builder option:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `combine_deltas` | Off | Whether a delta takes in the small deltas before it |
+| `max_combined_bytes` | 32 MiB | The most stored bytes of the parts of the batch and the deltas taken |
+
+**Which deltas.** The size of a delta is its number of live units (documents plus chunks).
+The builder starts with the size of the batch, and looks at the deltas from the newest
+back. It takes a delta that is at most twice as large as everything already taken, and
+stops at the first delta that it does not take. Thus the builder takes small deltas soon,
+and writes a large delta again only after as many changes as half its size. When the
+epoch has `mergeDeltaCount` deltas or more, the builder takes the newest delta, whatever
+its size, so the number of deltas does not grow. No rule lets the builder take more than
+`max_combined_bytes`. A delta that has only tombstoned documents adds no bytes, because
+the builder does not read it.
+
+For example, a batch has 1 unit, and the deltas, from the oldest, have 900, 40, 5, and 2
+units. The builder takes the delta of 2 (total 3) and the delta of 5 (total 8). It keeps
+the delta of 40, because 40 is more than 16. The new delta has 8 units, and the epoch has
+3 deltas in place of 5.
+
+**The result.** The new delta is the delta that the builder would write if all its
+documents were in the batch. The documents come from the
+[source rows](formats/document-store.md#source-rows), as in a merge, and keep their
+versions. The document frequencies of the deltas taken are not added to those of the
+parent, so no document is counted twice. Scores can change a little for the documents of
+the deltas taken, because their impacts are computed again from newer statistics, as in a
+merge. The merge triggers do not change. A batch with no upserts writes no segment, so it
+combines nothing. A transaction over the epoch caps combines nothing.
+
+**When a combine fails.** A combine needs more memory and time than the delta alone. If
+the combine does not fit the host, the builder stops without a commit, and the lease of
+its claim must expire first. The next attempt sees that an epoch took a second attempt in
+the last 24 hours, and combines nothing, so the batch gets into the index. No delta of
+the index combines until 24 hours after that attempt. Thus a combine delays an index by
+at most one lease each day, and does not count towards the rejection of a transaction.
+
+A second attempt of any kind has this effect, also one at a merge. The builder does not
+look for the reason of the second attempt, because a builder that ran out of memory leaves
+only its claim.
+
+[Garbage collection](garbage-collection.md#step-4-claims-and-reports) deletes that claim
+after a day. If no builder ran in that time, nothing shows that the combine failed. But
+the transactions of the batch are older than the claim. Thus a batch with a transaction
+that has waited for 24 hours or more also combines nothing.
+
+The [build record](observability.md#build-records) says when one of these two rules held a
+combine back. If an index has `combineHeldBack` with the value `secondAttempt` again and
+again, and no merge or rebuild of the index fails, its combines probably do not fit the
+host. Then decrease `max_combined_bytes`, or give the host more memory.
+
+**Memory.** Stored bytes are compressed, and the builder holds the documents decoded, with
+an entry for each token and each document. Thus the limit keeps the memory low, but does
+not bound it: text that repeats itself compresses well, and gives many more tokens for
+each stored byte. Combines at the 32 MiB limit used this much, in a process that did
+nothing else:
+
+| Documents | Memory | Time |
+| --- | --- | --- |
+| Text with a large vocabulary, with or without vectors | 0.20 to 0.24 GB | 2 to 3 s |
+| 95,000 documents of a few words | 0.45 GB | 4 s |
+| Text with a vocabulary of 40 words | 0.84 GB | 5 s |
+| 344,000 almost equal documents of a few words | 1.25 GB | 10 s |
+
+A process that builds many epochs, one after the other, used more in all, because it also
+holds caches, and memory that earlier epochs freed. After many deltas on a large index, a
+combine near the limit took the process to 0.35 GB with ordinary text, and to 1.9 GB with
+the almost equal documents. After a merge with a `max_segment_bytes` of 512 MB, the
+process used 2.0 to 2.1 GB during such a combine. The largest total of any epoch was
+2.6 GB.
 
 ## Rollback
 
