@@ -281,8 +281,12 @@ the deleted epoch, that builder finds its epoch number taken, and can only lose.
    * **To undo a delete,** [roll back](builder.md#rollback) to the epoch before it, while
      `rollbackSeconds` has not passed.
    * **The data** stays until then. [Garbage collection](garbage-collection.md) removes it
-     later, and keeps only the deleted epoch and its state object. Commit records and
-     parts go after `changeRetentionDays`.
+     later, and keeps only the deleted epoch, its [name](builder.md#epoch-names), and its
+     state object. Commit records and parts go after `changeRetentionDays`.
+   * **Permissions.** The producer needs what a builder needs for a commit: to put objects
+     under `indexes/` and `epochs/`, and to delete objects under `epochs/`. Without the
+     last two, the delete works, but a [search server](server.md) can find it late, and
+     the call writes that to standard error.
 
 **Hosts of version 0.6.0 and earlier** do not know `deletedAt`. Their searches find an
 empty index, and refuse a request that names one of its fields, because it has none. Their

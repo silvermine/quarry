@@ -118,8 +118,15 @@ pub struct Manifest {
    pub deleted_at: Option<i64>,
 }
 
-fn pad_epoch(epoch: u64) -> String {
+pub fn pad_epoch(epoch: u64) -> String {
    format!("{epoch:012}")
+}
+
+/// Read what `pad_epoch` wrote.
+pub fn parse_epoch(digits: &str) -> Option<u64> {
+   let is_epoch = digits.len() == 12 && digits.bytes().all(|byte| byte.is_ascii_digit());
+
+   is_epoch.then(|| digits.parse().ok()).flatten()
 }
 
 /// Get the commit-log key for an epoch: `log/` plus 12 zero-padded digits.
@@ -132,9 +139,9 @@ pub fn get_log_key(epoch: u64) -> String {
 pub fn get_epoch_from_log_key(key: &str) -> Option<u64> {
    let stem = key.strip_suffix(".json")?;
    let digits = stem.get(stem.len().checked_sub(12)?..)?;
-   let is_log = stem[..stem.len() - 12].ends_with("log/") && digits.bytes().all(|byte| byte.is_ascii_digit());
+   let is_log = stem[..stem.len() - 12].ends_with("log/");
 
-   is_log.then(|| digits.parse().ok()).flatten()
+   is_log.then(|| parse_epoch(digits)).flatten()
 }
 
 pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest> {

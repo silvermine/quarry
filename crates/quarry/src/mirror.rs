@@ -10,7 +10,8 @@ use std::collections::HashSet;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use serde::Serialize;
 
-use crate::build::log::{get_index_prefix, get_newest_epoch, write_log_entry};
+use crate::build::epoch_names::NameFailures;
+use crate::build::log::{get_index_prefix, get_newest_epoch, write_log_entry, CommitResult, NewEntry};
 use crate::clock::Clock;
 use crate::errors::{QuarryError, Result};
 use crate::formats::document_store::SOURCE_PREFIX;
@@ -78,6 +79,9 @@ pub struct MirrorRecord {
    /// How long after the source's log entry the target's was written, when this run wrote it.
    #[serde(skip_serializing_if = "Option::is_none")]
    pub lag_seconds: Option<f64>,
+
+   /// What failed of the epoch's name in the target (docs/builder.md#epoch-names).
+   pub name_failures: NameFailures,
    pub ms: i64,
    #[serde(skip_serializing_if = "Option::is_none")]
    pub reason: Option<String>,
@@ -264,6 +268,7 @@ pub async fn mirror_index(index_id: &str, options: &MirrorOptions<'_>) -> Result
          bytes_copied: 0,
          objects_present: 0,
          lag_seconds: None,
+         name_failures: NameFailures::default(),
          ms: 0,
          reason: None,
       },
@@ -327,11 +332,15 @@ pub async fn mirror_index(index_id: &str, options: &MirrorOptions<'_>) -> Result
       return Ok(run.end(MirrorOutcome::UpToDate, None));
    }
 
-   if !write_log_entry(options.target, index_id, source_epoch, bytes).await? {
+   let entry = NewEntry { index_id, epoch: source_epoch, previous: (newest > 0).then_some(newest), manifest: bytes };
+
+   let CommitResult::Committed(name_failures) = write_log_entry(options.target, entry, None).await? else {
       let reason = format!("the target's log has another entry for epoch {source_epoch}");
 
       return Ok(run.end(MirrorOutcome::Failed, Some(reason)));
-   }
+   };
+
+   run.record.name_failures = name_failures;
 
    let (written, copied) = (options.source.head(&log_key).await?, options.target.head(&log_key).await?);
 

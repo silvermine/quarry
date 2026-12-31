@@ -164,6 +164,43 @@ Two writers make two different names and both succeed, so the names give order b
 mutual exclusion. Sequential numbers that are created if absent give exactly one winner on
 every backend that can create a file exclusively.
 
+### Epoch names
+
+A process that follows many indexes would have to list the log of each one. So each index
+also has the **name** of its newest epoch, in one folder for all indexes:
+
+```text
+epochs/{indexId}/{epoch}        an empty object: the key is the content
+```
+
+One listing of `epochs/` then shows the newest epoch of every index, 1,000 indexes in each
+page. A name is only a hint to look at the log. The log stays the truth: an epoch exists
+only when its log entry exists.
+
+Four things write a log entry: a build, a rollback, the
+[delete of an index](producers.md#deleting-an-index), and a [mirror](mirror.md) in its
+target. Each one does the same steps in the same order:
+
+   1. Create the name of the new epoch.
+   2. Check the deadline, when there is one.
+   3. Create the log entry. A writer that loses the epoch stops here, and deletes nothing.
+   4. Delete the name of the epoch before it.
+
+When step 1 works, a writer that stops between two steps leaves one name too many, and
+never one too few.
+
+**A name never fails a commit.** Each request for a name has at most 2 seconds. When a
+build has less time than that left, it does not try step 1. When the name of step 1 is
+missing, the writer tries again beside step 4. The writer deletes the older name in all
+cases. An index with no name is better than one whose name is old, because a reader lists
+the log of an index that has no name. The [record](observability.md#build-records) of the
+writer tells what failed, in `nameFailures`.
+
+Every writer thus needs to put and delete objects under `epochs/`. Without these
+permissions, commits still work, and readers of the names can find an epoch late. In an S3
+bucket that keeps versions, each delete leaves a marker, and many markers make a listing
+slow. Give such a bucket a lifecycle rule that expires them under `epochs/`.
+
 ### Epoch kinds
 
 Every manifest records its `kind`:
@@ -804,8 +841,9 @@ One builder invocation builds one index. It can commit several epochs before it 
 
    8. **Commit.** If the deadline has passed (more than the build limit of the kind since
       the last-modified time of the claim), abandon the epoch. If not, create
-      `log/{N+1}.json` with create with confirmation. If the batch changed no segments or
-      tombstones, the entry is an `advance` epoch that uses the segments and tombstones of
+      `log/{N+1}.json` with create with confirmation, between the changes of the
+      [epoch names](#epoch-names). If the batch changed no segments or tombstones, the
+      entry is an `advance` epoch that uses the segments and tombstones of
       epoch N again. If a different manifest already holds that number, a different
       builder committed first. In that condition, abandon the objects of this epoch and
       return to step 1. Garbage collection removes the abandoned objects when they are

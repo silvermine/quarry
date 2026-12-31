@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::build::builder::{read_epoch, read_newest_epoch, BuildOutcome, BuildRecord, EpochSnapshot};
 use crate::build::claims::{claim_epoch, ClaimKind, ClaimOutcome, ClaimTarget};
-use crate::build::log::{get_index_prefix, write_log_entry};
+use crate::build::log::{get_index_prefix, write_log_entry, CommitResult, Deadline, NewEntry};
 use crate::build::state::{serialize_state, StateObject};
 use crate::errors::{QuarryError, Result};
 use crate::formats::crc64nvme::crc64nvme_base64;
@@ -147,14 +147,14 @@ pub async fn roll_back(builder: &Builder, index_id: &str, target: u64) -> Result
       }
    }
 
-   if clock.now() > held.deadline {
-      return Ok(record.with_outcome(BuildOutcome::AbandonedTimeout, "the build limit passed before the commit"));
-   }
+   let manifest = Bytes::from(to_js_json_pretty(&manifest, 1)?);
+   let entry = NewEntry { index_id, epoch, previous: Some(newest.epoch), manifest };
 
-   if !write_log_entry(durable, index_id, epoch, Bytes::from(to_js_json_pretty(&manifest, 1)?)).await? {
-      record.conflicts.commits_lost = 1;
-      return Ok(record.with_outcome(BuildOutcome::CommitLost, "another builder committed this epoch first"));
-   }
+   record.name_failures = match write_log_entry(durable, entry, Some(Deadline { clock, at: held.deadline })).await? {
+      CommitResult::Committed(name_failures) => name_failures,
+      CommitResult::Lost => return Ok(record.with_lost_commit()),
+      CommitResult::OutOfTime => return Ok(record.with_late_commit()),
+   };
 
    Ok(record)
 }

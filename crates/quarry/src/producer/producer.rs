@@ -14,7 +14,9 @@ use serde_json::{Map, Number, Value};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::build::log::{get_commit_record_key, get_index_prefix, get_log_prefix, list_all, list_commit_records, write_log_entry};
+use crate::build::log::{
+   get_commit_record_key, get_index_prefix, get_log_prefix, list_all, list_commit_records, write_log_entry, CommitResult, NewEntry,
+};
 use crate::build::quarantine::{get_report_prefix, parse_report, QuarantineReport};
 use crate::build::settings::{apply_settings_change, get_effective_settings, IndexSettings, DEFAULT_SETTINGS};
 use crate::build::state::{
@@ -584,7 +586,17 @@ impl Producer {
       };
 
       create_with_confirmation(self.store.as_ref(), &format!("{}{state_key}", get_index_prefix(index_id)), state).await?;
-      write_log_entry(self.store.as_ref(), index_id, manifest.epoch, Bytes::from(serialize_manifest(&manifest)?)).await
+
+      let entry = NewEntry { index_id, epoch, previous: manifest.parent_epoch, manifest: Bytes::from(serialize_manifest(&manifest)?) };
+      let CommitResult::Committed(name_failures) = write_log_entry(self.store.as_ref(), entry, None).await? else {
+         return Ok(false);
+      };
+
+      if let Some(error) = name_failures.error {
+         eprintln!("search servers can find the delete of {index_id} late: {error}");
+      }
+
+      Ok(true)
    }
 
    /// Tell the search servers that follow a list which indexes to hold, most wanted first.

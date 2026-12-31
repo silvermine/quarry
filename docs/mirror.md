@@ -38,7 +38,8 @@ The target is [one tier](run-modes.md#one-tier). Nothing else may write epochs t
       with other content fails the run, because no object is ever written twice with
       different content.
    5. When half of the marker's grace period has passed, it goes back to step 3.
-   6. It writes the source's log entry, byte for byte, with create-if-absent.
+   6. It writes the source's log entry, byte for byte, with create-if-absent, and changes
+      the [epoch names](builder.md#epoch-names) of the target.
 
 **A run can stop anywhere.** It stores nothing about itself. What it copied stays, and the
 next run copies only what is missing. Objects that no later epoch needs are unreferenced,
@@ -66,6 +67,7 @@ Each run returns a record, which the hosts log:
    "bytesCopied": 412000000,
    "objectsPresent": 880,
    "lagSeconds": 95.0,
+   "nameFailures": { "creates": 0, "deletes": 0 },
    "ms": 18200
 }
 ```
@@ -76,10 +78,11 @@ Each run returns a record, which the hosts log:
 | `copied` | This run wrote the epoch | Nothing |
 | `inProgress` | The time ran out before every object was copied | The next run continues |
 | `retry` | An object was deleted during the run, in either bucket | The next run starts again |
-| `failed` | The target has an object, or a log entry, that is not the source's, or a newer epoch than the source, as after an index was deleted in the source and built again | A person must look. `reason` names it. For an index that was built again, delete its folder in the target |
+| `failed` | The target has an object, or a log entry, that is not the source's, or a newer epoch than the source, as after an index was deleted in the source and built again | A person must look. `reason` names it. For an index that was built again, delete its folders under `indexes/` and `epochs/` in the target |
 
 `lagSeconds` is the time from the source's log entry to the target's. Each is the time of
-its own bucket.
+its own bucket. `nameFailures` is as in a [build record](observability.md#build-records),
+for the target.
 
 ## The command
 
@@ -150,7 +153,8 @@ runs, which finds a mirror that never finishes.
 | --- | --- | --- |
 | Source | `s3:ListBucket`, `s3:GetObject` | Finds and reads epochs, and copies from the bucket |
 | Target | `s3:ListBucket`, `s3:GetObject` | Finds what is there, and checks each copy |
-| Target | `s3:PutObject` | Writes copies, markers, and log entries |
+| Target | `s3:PutObject` | Writes copies, markers, log entries, and [epoch names](builder.md#epoch-names) |
+| Target | `s3:DeleteObject` on `epochs/*` | Deletes the name of the epoch that it replaces |
 
 **Memory.** S3 copies the objects itself, so the function needs little memory. A target
 bucket whose [policy](storage.md#s3-adapter) refuses server-side copies makes the function
