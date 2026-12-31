@@ -2,7 +2,7 @@
 //! controls, so tests can age objects (claims, gc markers, change files) exactly, which a
 //! real store cannot do.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -21,7 +21,7 @@ struct StoredObject {
 }
 
 pub struct MemoryBlobStore {
-   objects: Mutex<HashMap<String, StoredObject>>,
+   objects: Mutex<BTreeMap<String, StoredObject>>,
    storage_time: Arc<dyn Clock>,
 }
 
@@ -39,15 +39,15 @@ impl MemoryBlobStore {
 
    /// A store whose storage times come from the given clock, such as a `FixedClock`.
    pub fn with_storage_time(storage_time: Arc<dyn Clock>) -> MemoryBlobStore {
-      MemoryBlobStore { objects: Mutex::new(HashMap::new()), storage_time }
+      MemoryBlobStore { objects: Mutex::new(BTreeMap::new()), storage_time }
    }
 
-   /// Every key, unordered, for test assertions.
+   /// Every key, in order, for test assertions.
    pub fn list_keys(&self) -> Vec<String> {
       self.lock().keys().cloned().collect()
    }
 
-   fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, StoredObject>> {
+   fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, StoredObject>> {
       self.objects.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
    }
 }
@@ -85,8 +85,8 @@ impl BlobStore for MemoryBlobStore {
    async fn list(&self, prefix: &str, options: ListOptions) -> Result<ListResult> {
       let items: Vec<ListEntry> = self
          .lock()
-         .iter()
-         .filter(|(key, _)| key.starts_with(prefix))
+         .range(prefix.to_string()..)
+         .take_while(|(key, _)| key.starts_with(prefix))
          .map(|(key, object)| ListEntry { key: key.clone(), last_modified: object.last_modified })
          .collect();
 

@@ -17,6 +17,7 @@ use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::build::epoch_names::{create_name, delete_name, list_index_names, NameFailures};
 use crate::build::log::{get_changes_prefix, get_commit_record_key, get_commits_prefix, get_index_prefix, list_all};
 use crate::build::rebuild_job::MERGE_JOB;
 use crate::build::settings::{get_effective_settings, IndexSettings};
@@ -69,6 +70,9 @@ pub struct DeletedCounts {
    /// Folders under `indexes/{indexId}/rebuilds/` whose job is applied, superseded, or
    /// rejected, or built on an older epoch than the newest.
    pub rebuild_folders: u64,
+
+   /// Names of epochs older than the newest.
+   pub epoch_names: u64,
    pub temp_files: u64,
 }
 
@@ -108,6 +112,12 @@ pub struct CollectionRecord {
    pub backlog: Backlog,
    pub bytes_freed: u64,
    pub retained_epochs: Vec<u64>,
+
+   /// Whether the newest epoch had no name, and the run created it.
+   pub is_name_created: bool,
+
+   /// What the run could not do with the epoch names.
+   pub name_failures: NameFailures,
 }
 
 /// What a collection run needs from its host.
@@ -173,7 +183,8 @@ pub async fn collect(index_id: &str, options: &CollectOptions<'_>) -> Result<Col
    let mut run = Run::new(index_id, options);
    let log = run.list_log().await?;
 
-   if !log.is_empty() {
+   if let Some(newest) = log.last() {
+      run.collect_names(newest.epoch).await;
       run.collect_epochs(&log).await?;
    }
 
@@ -497,6 +508,8 @@ impl<'a> Run<'a> {
             backlog: Backlog::default(),
             bytes_freed: 0,
             retained_epochs: Vec::new(),
+            is_name_created: false,
+            name_failures: NameFailures::default(),
          },
          commits: HashMap::new(),
       }
@@ -524,6 +537,30 @@ impl<'a> Run<'a> {
 
       items.sort_by_key(|item| item.epoch);
       Ok(items)
+   }
+
+   /// Create the name of the newest epoch when it is missing, and delete the older ones. A
+   /// higher name stays: a builder can be about to commit that epoch. A fault here is
+   /// reported, and does not stop the run.
+   async fn collect_names(&mut self, newest: u64) {
+      let (durable, index_id) = (self.durable(), self.index_id.as_str());
+      let names = match list_index_names(durable, index_id).await {
+         Ok(names) => names,
+         Err(err) => {
+            self.record.name_failures = NameFailures { creates: 1, error: Some(err.to_string()), ..NameFailures::default() };
+            return;
+         }
+      };
+      let is_missing = !names.contains(&newest);
+      let created = if is_missing { create_name(durable, index_id, newest).await } else { Ok(()) };
+      let older = names.into_iter().filter(|epoch| *epoch < newest);
+      let deletes: Vec<Result<()>> =
+         stream::iter(older).map(|epoch| delete_name(durable, index_id, epoch)).buffer_unordered(DELETE_CONCURRENCY).collect().await;
+      let deleted = deletes.iter().filter(|delete| delete.is_ok()).count() as u64;
+
+      self.record.is_name_created = is_missing && created.is_ok();
+      self.record.deleted.epoch_names = deleted;
+      self.record.name_failures = NameFailures::new(created, deletes);
    }
 
    async fn collect_epochs(&mut self, log: &[LogItem]) -> Result<()> {

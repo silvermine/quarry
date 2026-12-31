@@ -477,6 +477,8 @@ host can keep searches on the old epoch until the new one is local too:
    * The wait has a limit, `max_switch_delay_millis` (300 seconds by default). It starts
      when the refresh that found the new epoch was due, so a late refresh does not add to
      it. After the limit, searches read the newest epoch, from storage where they must.
+   * The wait also ends when garbage collection deleted the log entry of the local epoch.
+     Only a newer epoch that the [epoch names](#epoch-names) hid can cause this.
    * Searches never go back to an epoch older than one that they have read.
 
 A request that names an epoch gets that epoch ([pinned epochs](#pinned-epochs)). The limit
@@ -516,7 +518,8 @@ A worker keeps at most `manifest_cache_bytes` of manifests (64 MiB by default, b
 stored size), and reads a manifest again when it needs one that it dropped.
 
    1. **Choose the epoch.** If the worker confirmed the cached epoch less than
-      `refreshSeconds` ago, use the cached epoch. If not, list `log/` on the durable tier.
+      `refreshSeconds` ago, use the cached epoch. If not, list `log/` on the durable tier,
+      or use the [epoch names](#epoch-names) when the host lists them.
       Start after the key of the cached epoch, or from the beginning of `log/` when no
       epoch is cached. Follow the `next_start_after` of each page until the listing ends
       ([Storage](storage.md)), and take the newest entry. The whole listing has one
@@ -566,6 +569,45 @@ epoch. The grace period is `maxMergeSeconds` + `refreshSeconds` + 960 seconds
 one refresh interval plus the 15-minute stale limit behind, with a minute of margin. This
 is true for every way that an epoch can leave the retention set. Thus a worker that serves
 a stale epoch within the limit never finds that the objects of that epoch are deleted.
+
+### Epoch names
+
+A worker that uses many indexes makes many log listings, and most of them find nothing. A
+host can list the [epoch names](builder.md#epoch-names) in their place: one listing of
+`epochs/` tells the newest epoch of every index. Set the engine option
+`epoch_list_interval_millis`, and call `Engine::list_epoch_names` that often. This
+listing has one 10-second timeout, for any number of pages. The option is off by default,
+and then the engine does not use the names.
+
+**The rule.** When rule 1 asks for a look at the log, the engine first looks at the names
+of the index in the last listing:
+
+| The highest name | What the engine does |
+| --- | --- |
+| Is the cached epoch | The cached epoch is the newest, as of the time of the listing |
+| Is above the cached epoch | It reads `log/{epoch}.json` for each such name, the highest first, and takes the first epoch that it finds. When it finds none, the cached epoch stays, and the engine looks again after the next listing. A builder can be about to commit the epoch |
+| Is below the cached epoch, or there is no name | It lists the log. The writer of the index does not write names |
+
+It also lists the log in these conditions:
+
+   * The worker has no cached epoch of the index. Thus a new worker lists each log once.
+   * `refreshSeconds` is shorter than the interval of the listings.
+   * The last listing of the names is older than `refreshSeconds` and older than two
+     intervals, because later ones failed.
+   * The log entry of the cached epoch is deleted. Only a hidden epoch can cause this.
+   * The backup is due.
+
+**The backup.** A name can be missing, because its create failed or because an old builder
+wrote the epoch. When the name of the epoch before it is still there, the names hide the
+new epoch. So the engine also lists each log when the last listing of it is
+`maxMergeSeconds` old, or 1 hour old when 1 hour is shorter. This limit is part of the
+safety of garbage collection. A worker can use the epoch before a hidden one for the
+backup time plus the 15 minutes of rule 2, and the grace period is longer than that sum.
+
+Thus a worker sees an epoch after `refreshSeconds`, or after the interval of the listings
+when that is longer. An epoch whose name failed can be up to 1 hour late.
+`Engine::take_epoch_counts` returns how many epochs only the backup found. For each one,
+the engine asks storage for the name, and counts the epoch unless the name is there.
 
 ### Pinned epochs
 

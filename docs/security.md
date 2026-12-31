@@ -84,7 +84,9 @@ Also do these things:
      builders, and deny writes that can overwrite an object
      ([S3 adapter](storage.md#s3-adapter)).
    * **Delete access is for the collector only** ([the gc host](run-modes.md#the-gc-host)
-     lists the actions it needs).
+     lists the actions it needs), with two exceptions: every writer of epochs deletes
+     [epoch names](builder.md#epoch-names), under `epochs/`, and a server deletes its
+     [status](server.md#the-server-status).
    * **Development machines.** The local hosts refuse an S3 bucket that is not in the
      allow list ([the safety allow list](run-modes.md#the-safety-allow-list)). The Node.js
      binding has no allow list: the program that opens it selects the buckets.

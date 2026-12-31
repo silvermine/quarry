@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 
 use futures::StreamExt;
 use lambda_runtime::{Diagnostic, LambdaEvent};
-use quarry::build::builder::BuilderHost;
+use quarry::build::builder::{BuildRecord, BuilderHost};
 use quarry::build::log::list_index_ids;
 use quarry::build::rebuild_job::RebuildMode;
 use quarry::engine::{Engine, EngineOptions};
@@ -35,7 +35,7 @@ use tokio::time::Instant;
 use crate::build_queue::{list_bodies, plan_next, plan_yield, BuildQueue, BuildRequest, Message, SqsQueue};
 use crate::invocation::{Invocation, LambdaInvoker, TaskInvoker};
 use crate::walk::{list_notified_indexes, YIELD_ERROR};
-use crate::{diagnostic, failure, log_and_fail, log_failure, Settings};
+use crate::{diagnostic, failure, log_and_fail, log_failure, log_name_failures, Settings};
 
 const CHANGES_PREFIX: &str = "changes/";
 
@@ -75,6 +75,12 @@ fn get_commit_index(key: &str) -> Option<String> {
       (Some("changes"), Some(index), Some("commits")) if !index.is_empty() => Some(index.to_string()),
       _ => None,
    }
+}
+
+/// Log the metric of a record, and give the record for the log and the caller.
+fn report(record: &BuildRecord) -> Value {
+   log_name_failures("build", &record.index_id, &record.name_failures);
+   serde_json::to_value(record).unwrap_or_default()
 }
 
 impl BuildHost {
@@ -150,7 +156,7 @@ impl BuildHost {
          let engine = self.make_engine(Arc::new(invocation));
          let record = engine.rollback(&request.index, request.epoch).await.map_err(log_and_fail("rollback", index))?;
 
-         return serde_json::to_value(&record).map_err(log_and_fail("rollback", index));
+         return Ok(report(&record));
       }
 
       let bodies = list_bodies(&payload);
@@ -208,7 +214,7 @@ impl BuildHost {
          let mut built = Vec::new();
          let ended = engine.build_into(&request.index, &mut built).await;
 
-         records.extend(built.iter().map(|record| serde_json::to_value(record).unwrap_or_default()));
+         records.extend(built.iter().map(report));
 
          let next = match ended {
             Ok(()) => plan_next(&request, &built).map_err(log_and_fail("build", index))?,
@@ -273,7 +279,7 @@ impl BuildHost {
          let mut built = Vec::new();
          let ended = engine.build_into(&index, &mut built).await;
 
-         records.extend(built.iter().map(|record| serde_json::to_value(record).unwrap_or_default()));
+         records.extend(built.iter().map(report));
 
          match ended {
             Ok(()) if invocation.has_yielded() => {
@@ -339,7 +345,7 @@ mod tests {
 
       use super::*;
       use crate::invocation::Invoked;
-      use crate::testing::{take_lines, BrokenStore, ForgetfulStore};
+      use crate::testing::{assert_name_failure, take_lines, BrokenStore, ForgetfulStore, NamelessStore};
 
       const MINUTE: Duration = Duration::from_secs(60);
 
@@ -496,6 +502,21 @@ mod tests {
          // The scan, the statistics, the write of 5 slices, the commit, and a look for more.
          assert_eq!(rounds, 5);
          assert_eq!(harness.get_state("news").await, IndexState::Live);
+      }
+
+      #[tokio::test]
+      async fn a_name_that_fails_is_a_metric_and_no_failure() {
+         let mut harness = Harness::new();
+
+         harness.host.durable = Arc::new(NamelessStore(harness.store.clone()));
+         harness.host.queue = None;
+
+         for event in [json!({ "index": "news" }), json!({ "index": "news" }), json!({ "rollback": { "index": "news", "epoch": 1 } })] {
+            harness.load("news", 2).await;
+            harness.host.handle_for(event, 15 * MINUTE).await.unwrap();
+            assert_name_failure("build", "news");
+         }
+         assert_eq!(read_newest_epoch(&*harness.store, "news").await.unwrap().map(|newest| newest.epoch), Some(3));
       }
 
       #[tokio::test]

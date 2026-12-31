@@ -2,7 +2,10 @@
 //! commit records, and writing a log entry (docs/builder.md#the-commit-log).
 
 use bytes::Bytes;
+use futures::future::join_all;
 
+use crate::build::epoch_names::{create_name, delete_name, NameFailures, NAME_TIMEOUT};
+use crate::clock::Clock;
 use crate::errors::Result;
 use crate::ids::ksuid::is_ksuid;
 use crate::storage::blob_store::{BlobStore, ListEntry, ListOptions, PutResult};
@@ -132,12 +135,77 @@ pub async fn get_newest_epoch(store: &dyn BlobStore, index_id: &str) -> Result<O
    Ok(list_log_epochs(store, index_id, None).await?.last().copied())
 }
 
-/// Commits an epoch by creating its log entry. Returns false when another writer's
-/// entry holds the epoch: the commit is lost, and the work starts over on the winner.
-pub async fn write_log_entry(store: &dyn BlobStore, index_id: &str, epoch: u64, manifest: Bytes) -> Result<bool> {
+/// An epoch to commit.
+pub struct NewEntry<'a> {
+   pub index_id: &'a str,
+   pub epoch: u64,
+
+   /// The newest epoch before it, when the index has one.
+   pub previous: Option<u64>,
+   pub manifest: Bytes,
+}
+
+/// When a commit must not happen any more, in milliseconds since the Unix epoch, by a clock.
+#[derive(Clone, Copy)]
+pub struct Deadline<'a> {
+   pub clock: &'a dyn Clock,
+   pub at: i64,
+}
+
+impl Deadline<'_> {
+   fn has_passed(&self) -> bool {
+      self.clock.now() > self.at
+   }
+
+   /// Whether a request for a name can end before the deadline, however slow it is.
+   fn has_time_for_name(&self) -> bool {
+      self.at - self.clock.now() > NAME_TIMEOUT.as_millis() as i64
+   }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitResult {
+   /// With what failed of the epoch's name.
+   Committed(NameFailures),
+
+   /// Another writer's entry holds the epoch: the work starts over on the winner.
+   Lost,
+
+   /// The deadline passed before the commit wrote the log entry.
+   OutOfTime,
+}
+
+/// Commits an epoch: its name, its log entry, and then the delete of the name before it
+/// (docs/builder.md#epoch-names). When the first create of the name worked, a crash in
+/// between leaves one name too many, and never one too few. The result reports a name that
+/// fails, which changes nothing about the commit.
+pub async fn write_log_entry(store: &dyn BlobStore, entry: NewEntry<'_>, deadline: Option<Deadline<'_>>) -> Result<CommitResult> {
+   let NewEntry { index_id, epoch, previous, manifest } = entry;
+   let has_name = deadline.is_none_or(|deadline| deadline.has_time_for_name()) && create_name(store, index_id, epoch).await.is_ok();
+
+   if deadline.is_some_and(|deadline| deadline.has_passed()) {
+      return Ok(CommitResult::OutOfTime);
+   }
+
    let key = format!("{}{}", get_index_prefix(index_id), get_log_key(epoch));
 
-   Ok(create_with_confirmation(store, &key, manifest).await? == PutResult::Created)
+   if create_with_confirmation(store, &key, manifest).await? != PutResult::Created {
+      return Ok(CommitResult::Lost);
+   }
+
+   let create_again = async {
+      match has_name {
+         true => Ok(()),
+         false => create_name(store, index_id, epoch).await,
+      }
+   };
+
+   // The older name goes also when the new one failed: servers list the log of an index that
+   // has no name, and trust one that has an old name.
+   let deletes = join_all(previous.map(|previous| delete_name(store, index_id, previous)));
+   let (created, deletes) = futures::join!(create_again, deletes);
+
+   Ok(CommitResult::Committed(NameFailures::new(created, deletes)))
 }
 
 #[cfg(test)]
@@ -186,10 +254,16 @@ mod tests {
       assert_eq!(after.len(), 1);
       assert_eq!(after[0].key, "changes/i/commits/2YBXZHqCjn9u9XPqNaTCk9OXKKF.json");
 
-      assert!(write_log_entry(&store, "i", 1, Bytes::from_static(b"one")).await.unwrap());
-      assert!(write_log_entry(&store, "i", 1, Bytes::from_static(b"one")).await.unwrap());
-      assert!(!write_log_entry(&store, "i", 1, Bytes::from_static(b"two")).await.unwrap());
-      assert!(write_log_entry(&store, "i", 2, Bytes::from_static(b"two")).await.unwrap());
+      let write = async |epoch: u64, manifest: &'static [u8]| {
+         let entry = NewEntry { index_id: "i", epoch, previous: None, manifest: Bytes::from_static(manifest) };
+
+         write_log_entry(&store, entry, None).await.unwrap()
+      };
+
+      assert_eq!(write(1, b"one").await, CommitResult::Committed(NameFailures::default()));
+      assert_eq!(write(1, b"one").await, CommitResult::Committed(NameFailures::default()));
+      assert_eq!(write(1, b"two").await, CommitResult::Lost);
+      assert_eq!(write(2, b"two").await, CommitResult::Committed(NameFailures::default()));
       assert_eq!(list_log_epochs(&store, "i", None).await.unwrap(), vec![1, 2]);
       assert_eq!(list_log_epochs(&store, "i", Some(1)).await.unwrap(), vec![2]);
       assert_eq!(get_newest_epoch(&store, "j").await.unwrap(), None);

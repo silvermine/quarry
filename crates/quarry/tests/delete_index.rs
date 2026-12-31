@@ -426,8 +426,9 @@ async fn garbage_collection_removes_the_data_and_keeps_the_delete() {
    let mut keys = harness.store.list_keys();
 
    keys.sort();
-   assert_eq!(keys.len(), 2, "{keys:?}");
-   assert!(keys[0].ends_with("log/000000000002.json") && keys[1].contains("/state/"), "{keys:?}");
+   assert_eq!(keys.len(), 3, "{keys:?}");
+   assert_eq!(keys[..2], ["epochs/test/000000000002", "indexes/test/log/000000000002.json"]);
+   assert!(keys[2].contains("/state/"), "{keys:?}");
    assert_eq!(harness.get_state().await, (IndexState::Deleted, Some(2)));
 }
 

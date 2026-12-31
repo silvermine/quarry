@@ -16,6 +16,10 @@ const MIB: u64 = 1024 * 1024;
 /// Garbage collection keeps the objects of a replaced epoch for at least this long.
 const MAX_SWITCH_DELAY_S: u64 = 900;
 
+/// The largest `refreshSeconds` of an index. With a longer interval, no index would use the
+/// epoch names.
+const MAX_EPOCH_LIST_INTERVAL_S: usize = 900;
+
 /// Where the index is stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
@@ -60,6 +64,9 @@ pub struct Config {
    pub status_interval: Option<Duration>,
    pub warm_objects: WarmObjects,
    pub max_switch_delay: Duration,
+
+   /// How often the server lists the epoch names, or `None` when it lists only logs.
+   pub epoch_list_interval: Option<Duration>,
    pub ready_warm_timeout: Duration,
    pub drain_delay: Duration,
    pub shutdown_grace: Duration,
@@ -168,6 +175,12 @@ impl Config {
          return Err(format!("MAX_SWITCH_DELAY_S must be at most {MAX_SWITCH_DELAY_S}"));
       }
 
+      let epoch_list_interval = env.get("EPOCH_LIST_INTERVAL_S").map(|_| env.at_least_one("EPOCH_LIST_INTERVAL_S", 1)).transpose()?;
+
+      if epoch_list_interval.is_some_and(|seconds| seconds > MAX_EPOCH_LIST_INTERVAL_S) {
+         return Err(format!("EPOCH_LIST_INTERVAL_S must be at most {MAX_EPOCH_LIST_INTERVAL_S}"));
+      }
+
       Ok(Config {
          source,
          listen_addr: env.parse("LISTEN_ADDR", SocketAddr::from(([0, 0, 0, 0], 8080)))?,
@@ -195,6 +208,7 @@ impl Config {
          status_interval,
          warm_objects,
          max_switch_delay,
+         epoch_list_interval: epoch_list_interval.map(|seconds| Duration::from_secs(seconds as u64)),
          ready_warm_timeout: env.seconds("READY_WARM_TIMEOUT_S", 900)?,
          drain_delay: env.seconds("DRAIN_DELAY_S", 10)?,
          shutdown_grace: env.seconds("SHUTDOWN_GRACE_S", 30)?,
@@ -224,6 +238,7 @@ mod tests {
       assert_eq!(config.warm_indexes, ["a", "b"]);
       assert_eq!(config.ready_indexes, None);
       assert_eq!(config.max_switch_delay, Duration::from_secs(300));
+      assert_eq!(config.epoch_list_interval, None);
       assert_eq!(config.ready_warm_timeout, Duration::from_secs(900));
    }
 
@@ -252,5 +267,7 @@ mod tests {
       assert!(with(("WARM_OBJECTS", "some")).contains("WARM_OBJECTS"));
       assert!(with(("LOG_REQUESTS", "yes")).contains("LOG_REQUESTS"));
       assert!(with(("MAX_SWITCH_DELAY_S", "901")).contains("MAX_SWITCH_DELAY_S"));
+      assert!(with(("EPOCH_LIST_INTERVAL_S", "0")).contains("EPOCH_LIST_INTERVAL_S"));
+      assert!(with(("EPOCH_LIST_INTERVAL_S", "901")).contains("EPOCH_LIST_INTERVAL_S"));
    }
 }

@@ -542,10 +542,10 @@ buckets:
 
 | Bucket | Action | What the collector uses it for |
 | --- | --- | --- |
-| Durable | `s3:ListBucket` | Lists the index folders, and each index's folders under `indexes/` and `changes/` |
+| Durable | `s3:ListBucket` | Lists the index folders, and each index's folders under `indexes/`, `changes/`, and `epochs/` |
 | Durable | `s3:GetObject` | Reads log entries, state objects, markers, and commit records, and reads each object's size before it deletes the object |
-| Durable | `s3:PutObject` | Writes [markers](garbage-collection.md#step-2-log-entries) under `indexes/{indexId}/gc/` |
-| Durable | `s3:DeleteObject` | Deletes objects under `indexes/` and `changes/` |
+| Durable | `s3:PutObject` | Writes [markers](garbage-collection.md#step-2-log-entries) under `indexes/{indexId}/gc/`, deletion notices under `indexes/{indexId}/sweeps/`, and [epoch names](garbage-collection.md#epoch-names) under `epochs/` |
+| Durable | `s3:DeleteObject` | Deletes objects under `indexes/`, `changes/`, and `epochs/` |
 | Serving | `s3express:CreateSession` | Opens the read-write session through which the collector lists the data folders under `indexes/{indexId}/`, reads each object's size, and deletes objects. The collector writes nothing there |
 
 ## The Node.js binding

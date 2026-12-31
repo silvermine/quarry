@@ -52,7 +52,10 @@ use crate::build::delta::{
    check_commit_record, get_units, plan_delta, read_synonym_set, resolve_synonyms, write_delta, DeltaContent, DeltaCounts, DeltaInputs,
    DeltaPlan, ParentEpoch, PendingTransaction,
 };
-use crate::build::log::{get_commit_record_key, get_commits_prefix, get_index_prefix, get_log_prefix, list_all};
+use crate::build::epoch_names::NameFailures;
+use crate::build::log::{
+   get_commit_record_key, get_commits_prefix, get_index_prefix, get_log_prefix, list_all, write_log_entry, CommitResult, Deadline, NewEntry,
+};
 use crate::build::quarantine::{
    write_reports, REASON_BUILD_FAILURE, REASON_DELETED, REASON_FUTURE_DATED, REASON_NO_INDEX, REASON_ROLLED_BACK,
 };
@@ -271,6 +274,9 @@ pub struct BuildRecord {
    #[serde(skip_serializing_if = "Option::is_none")]
    pub kind: Option<EpochKind>,
    pub conflicts: ConflictCounts,
+
+   /// What failed of the epoch's name (docs/builder.md#epoch-names).
+   pub name_failures: NameFailures,
    pub changes: ChangeCounts,
    pub mirror: MirrorCounts,
    pub merge: MergeReport,
@@ -308,6 +314,7 @@ impl BuildRecord {
          outcome,
          kind: None,
          conflicts: ConflictCounts::default(),
+         name_failures: NameFailures::default(),
          changes: ChangeCounts::default(),
          mirror: MirrorCounts::default(),
          merge: MergeReport::default(),
@@ -326,6 +333,15 @@ impl BuildRecord {
       self.outcome = outcome;
       self.reason = Some(reason.into());
       self
+   }
+
+   pub(crate) fn with_lost_commit(mut self) -> BuildRecord {
+      self.conflicts.commits_lost = 1;
+      self.with_outcome(BuildOutcome::CommitLost, "another builder committed this epoch first")
+   }
+
+   pub(crate) fn with_late_commit(self) -> BuildRecord {
+      self.with_outcome(BuildOutcome::AbandonedTimeout, "the build limit passed before the commit")
    }
 }
 
@@ -1816,20 +1832,18 @@ impl Builder {
       )
       .await?;
 
-      if self.clock.now() > deadline {
-         return Ok(record.with_outcome(BuildOutcome::AbandonedTimeout, "the build limit passed before the commit"));
-      }
-
-      let log_key = format!("{prefix}{}", get_log_key(epoch));
-      let body = Bytes::from(serialize_manifest_with_segments(&manifest, segments)?);
-      let is_committed = create_with_confirmation(self.durable.as_ref(), &log_key, body).await? == PutResult::Created;
+      let manifest = Bytes::from(serialize_manifest_with_segments(&manifest, segments)?);
+      let entry = NewEntry { index_id, epoch, previous: snapshot.map(|snapshot| snapshot.epoch), manifest };
+      let deadline = Deadline { clock: self.clock.as_ref(), at: deadline };
+      let result = write_log_entry(self.durable.as_ref(), entry, Some(deadline)).await?;
 
       record.phases_ms.insert("commit".to_string(), (self.clock.now() - started) as f64);
 
-      if !is_committed {
-         record.conflicts.commits_lost = 1;
-         return Ok(record.with_outcome(BuildOutcome::CommitLost, "another builder committed this epoch first"));
-      }
+      record.name_failures = match result {
+         CommitResult::Committed(name_failures) => name_failures,
+         CommitResult::Lost => return Ok(record.with_lost_commit()),
+         CommitResult::OutOfTime => return Ok(record.with_late_commit()),
+      };
 
       if let Some(commit) = &content.job {
          self.remove_job(index_id, commit).await?;

@@ -89,6 +89,7 @@ entry per round.
 | `outcome` | `committed`, `nothingPending`, `claimHeld` (another builder holds a live claim), `commitLost` (another builder committed the epoch first), `abandonedTimeout` (the build limit passed before commit), `backPressure` (a host that cannot run merges refused a delta because too many delta segments await a merge), `inProgress` (a stored-task job stopped with tasks left, because its time budget passed or another runner holds every remaining task; see [resuming across invocations](builder.md#resuming-across-invocations)), or `failed` |
 | `kind` | `rebuild`, `delta`, `merge`, `rollback`, or `advance` |
 | `conflicts` | `{ claimsLost, commitsLost, confirmedCreates }`. `confirmedCreates` counts creates that reported `exists` and were confirmed as this builder's own ([create with confirmation](storage.md#create-with-confirmation)) |
+| `nameFailures` | `{ creates, deletes, error }`: what failed of the [epoch names](builder.md#epoch-names). `creates` is 1 when the new epoch has no name, and `deletes` is 1 when the older name is still there. `error` tells why; omitted when nothing failed. The epoch is committed in all cases |
 | `changes` | `{ transactions, operations, upserts, deletes, stale, quarantined, futureDated, settingsSkipped, fingerprintMismatches }`: transactions (commit records) and operations read, operations applied, operations skipped as stale by the version rule, transactions quarantined, transactions quarantined as future-dated, transactions whose settings were skipped because their commit records sorted at or before `settingsThrough` ([settings order](builder.md#settings-order)), and analysis fingerprint mismatches |
 | `writes` | **Planned, not built:** per file type, `{ objects, bytes }` |
 | `mirror` | `{ objects, bytes, checksumFailures }`: objects copied to the serving tier and copies whose checksum did not match |
@@ -110,11 +111,13 @@ continue, and their records have `merge.triggered` true together with a delta `k
 
 | Field | Meaning |
 | --- | --- |
-| `deleted` | `{ logEntries, segments, tombstoneFiles, deleteFiles, stateFiles, servingObjects, markers, claims, quarantineReports, commitRecords, parts, orphanedParts, sharedDictionaryFiles, synonymSets, rebuildFolders, tempFiles }`: objects deleted, by kind. `synonymSets` counts sets deleted from either tier's synonyms folder, and `rebuildFolders` finished stored-task job folders. `parts` counts parts deleted with their commit record, and `orphanedParts` parts of folders no commit record names. `servingObjects` counts serving-tier objects the daily sweep deleted that had no durable copy left; `tempFiles` counts the file-system adapter's stale temporary files and orphan sidecars |
+| `deleted` | `{ logEntries, segments, tombstoneFiles, deleteFiles, stateFiles, servingObjects, markers, claims, quarantineReports, commitRecords, parts, orphanedParts, sharedDictionaryFiles, synonymSets, rebuildFolders, epochNames, tempFiles }`: objects deleted, by kind. `synonymSets` counts sets deleted from either tier's synonyms folder, `rebuildFolders` finished stored-task job folders, and `epochNames` older [epoch names](builder.md#epoch-names). `parts` counts parts deleted with their commit record, and `orphanedParts` parts of folders no commit record names. `servingObjects` counts serving-tier objects the daily sweep deleted that had no durable copy left; `tempFiles` counts the file-system adapter's stale temporary files and orphan sidecars |
 | `lateCommits` | Commit records whose upload started more than `lagSeconds` − `skewToleranceSeconds` after their name's time, which a builder may have skipped: `[ { key, delaySeconds } ]`, so a producer can write those transactions again. Best effort: a record that started on time and finished late is not caught ([commit records](garbage-collection.md#step-5-commit-records-and-their-parts)) |
 | `backlog` | `{ pendingCommits, oldestPendingAgeSeconds }` |
 | `bytesFreed` | Bytes deleted, both tiers |
 | `retainedEpochs` | The retention set |
+| `isNameCreated` | Whether the newest epoch had no [name](builder.md#epoch-names), and the run created it. After the first run of an index, this shows a writer whose names failed, one that is too old to write them, or one that committed the next epoch during the run |
+| `nameFailures` | `{ creates, deletes, error }`, as in a [build record](#build-records). `deletes` counts every older name that is still there. `creates` is also 1 when the run could not list the names |
 
 See [garbage collection](garbage-collection.md) for what each deletion means.
 
@@ -178,6 +181,24 @@ no failure line, because they are not such errors:
 
 The mirror host also logs its [record and metrics](mirror.md#the-lambda-host) when the
 mirror of an index fails.
+
+### Name failure lines
+
+A commit does not fail when its [epoch name](builder.md#epoch-names) does, but servers can
+then find the epoch late. So the build, mirror, and gc hosts write one more line for each
+record whose `nameFailures` are not 0, in the CloudWatch embedded metric format:
+
+```json
+{ "host": "build", "indexId": "articles", "error": "access denied", "failedEpochNames": 1 }
+```
+
+The metric is `failedEpochNames`, with `host` as the one dimension, in the namespace of
+the environment variable `METRICS_NAMESPACE` (`Quarry` by default). Set an alarm on any
+value. A program that is not one of these hosts must read the records. The
+[delete of an index](producers.md#deleting-an-index) has no record, and writes to standard
+error.
+
+### The query host
 
 The query host answers a caller that waits, so it writes no failure line. It writes the
 text of a storage or network error to its log, because it keeps that text from the caller.

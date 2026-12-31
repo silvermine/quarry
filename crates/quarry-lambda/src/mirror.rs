@@ -21,7 +21,7 @@ use quarry::storage::s3_client::make_s3_client;
 use serde_json::{json, Map, Value};
 
 use crate::walk::{finish, list_notified_indexes, parse_request, run_every, Outcome, Request, Step, YIELD_ERROR};
-use crate::{diagnostic, env_or, failure, log_and_fail, log_failure};
+use crate::{diagnostic, env_or, failure, get_metrics_namespace, log_and_fail, log_failure, log_name_failures};
 
 /// The time kept back for the copies in flight to end, and for the log entry.
 const STOP_RESERVE: Duration = Duration::from_secs(60);
@@ -52,7 +52,7 @@ impl MirrorHost {
          target: Arc::new(S3BlobStore::new(make_s3_client(region).await, target.clone())),
          target_name: target,
          streams: env_or("MIRROR_STREAMS", 16),
-         namespace: env_or("METRICS_NAMESPACE", "Quarry".to_string()),
+         namespace: get_metrics_namespace(),
       })
    }
 
@@ -107,6 +107,7 @@ impl MirrorHost {
       };
 
       println!("{}", self.to_log_line(&record, now()));
+      log_name_failures("mirror", index, &record.name_failures);
 
       let value = serde_json::to_value(&record).unwrap_or_default();
 
@@ -177,7 +178,7 @@ mod tests {
    use quarry::testing::memory_blob_store::MemoryBlobStore;
 
    use super::*;
-   use crate::testing::{take_lines, BrokenStore};
+   use crate::testing::{assert_name_failure, take_lines, BrokenStore, NamelessStore};
    use crate::walk::Cursor;
 
    /// A host whose source has one epoch of each index.
@@ -252,6 +253,15 @@ mod tests {
          host.mirror_every(request, in_seconds(900)).await.unwrap_err();
          assert_eq!(take_lines(), std::slice::from_ref(&line));
       }
+   }
+
+   #[tokio::test]
+   async fn a_name_that_fails_is_a_metric_and_no_failure() {
+      let target = Arc::new(NamelessStore(Arc::new(MemoryBlobStore::new())));
+      let host = MirrorHost { target, ..make_host(&["articles"]).await };
+
+      host.mirror_named(vec!["articles".to_string()], in_seconds(900)).await.unwrap();
+      assert_name_failure("mirror", "articles");
    }
 
    #[tokio::test]

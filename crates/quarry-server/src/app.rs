@@ -14,7 +14,7 @@ use quarry::storage::blob_store::{BlobStore, ListOptions};
 use quarry::storage::disk_cache::DiskCache;
 use quarry::storage::replica_store::ReplicaStore;
 use serde_json::{json, Value};
-use tokio::time::Instant;
+use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::admission::Admission;
 use crate::config::Config;
@@ -100,6 +100,7 @@ impl App {
          index_heat: Some(stores.heat),
          has_one_tier: true,
          max_switch_delay_millis: config.max_switch_delay.as_millis() as i64,
+         epoch_list_interval_millis: config.epoch_list_interval.map(|interval| interval.as_millis() as i64),
          ..EngineOptions::new(stores.durable.clone(), stores.replica.clone())
       }));
       let keeper = Arc::new(Keeper::new(KeeperOptions {
@@ -158,6 +159,11 @@ impl App {
          let status = self.clone();
 
          keep_running("the server status", move || status.clone().write_status(interval));
+      }
+      if let Some(interval) = self.config.epoch_list_interval {
+         let names = self.clone();
+
+         keep_running("the list of the epoch names", move || names.clone().follow_epoch_names(interval));
       }
       keep_running("the metrics", move || metrics.clone().write_metrics());
    }
@@ -362,6 +368,20 @@ impl App {
       }
    }
 
+   async fn follow_epoch_names(self: Arc<Self>, interval: Duration) {
+      let mut ticks = tokio::time::interval(interval);
+
+      ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+      loop {
+         ticks.tick().await;
+
+         if let Err(err) = self.engine.list_epoch_names().await {
+            eprintln!("cannot list the epoch names: {err}");
+         }
+      }
+   }
+
    async fn write_metrics(self: Arc<Self>) {
       loop {
          tokio::time::sleep(self.config.metrics_interval).await;
@@ -406,7 +426,7 @@ impl App {
       self.is_closed.load(Ordering::SeqCst)
    }
 
-   fn list_gauges(&self) -> Vec<Gauge> {
+   pub fn list_gauges(&self) -> Vec<Gauge> {
       let (replica, disk_cache, cache) = (self.replica.get_stats(), self.disk_cache.get_stats(), self.engine.get_cache_stats());
       let process = read_process_stats();
       let indexes = self.keeper.get_stats();
@@ -442,6 +462,14 @@ impl App {
          ("diskReadBytesTotal", process.disk_read_bytes),
       ] {
          add(name, "Bytes", value.map(|value| value as f64));
+      }
+
+      if self.config.epoch_list_interval.is_some() {
+         let counts = self.engine.take_epoch_counts();
+
+         add("epochsFoundByBackup", "Count", Some(counts.found_by_backup as f64));
+         add("failedNameLists", "Count", Some(counts.failed_name_lists as f64));
+         add("logLists", "Count", Some(counts.log_lists as f64));
       }
 
       add("openFiles", "Count", process.open_files.map(|files| files as f64));

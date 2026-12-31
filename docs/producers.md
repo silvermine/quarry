@@ -260,6 +260,11 @@ and that has written no part yet, can still create the index.
 time, or that was paused for days, can then commit an epoch whose objects are gone. With
 the deleted epoch, that builder finds its epoch number taken, and can only lose.
 
+A person who deletes the folder `indexes/{indexId}/` by hand all the same must also delete
+`epochs/{indexId}/`, with the [names](builder.md#epoch-names) of the epochs. Garbage
+collection never deletes a name that is higher than the newest epoch. So the old names
+would stay above the epochs of a new index with the same ID.
+
    * **Searches** find the index no more when their worker has the new epoch, within
      `refreshSeconds`. This also ends [pins](query.md#pinned-epochs), and the wait of
      [copy, then switch](query.md#copy-then-switch).
@@ -281,8 +286,12 @@ the deleted epoch, that builder finds its epoch number taken, and can only lose.
    * **To undo a delete,** [roll back](builder.md#rollback) to the epoch before it, while
      `rollbackSeconds` has not passed.
    * **The data** stays until then. [Garbage collection](garbage-collection.md) removes it
-     later, and keeps only the deleted epoch and its state object. Commit records and
-     parts go after `changeRetentionDays`.
+     later, and keeps only the deleted epoch, its [name](builder.md#epoch-names), and its
+     state object. Commit records and parts go after `changeRetentionDays`.
+   * **Permissions.** The producer needs what a builder needs for a commit: to put objects
+     under `indexes/` and `epochs/`, and to delete objects under `epochs/`. Without the
+     last two, the delete works, but a [search server](server.md) can find it late, and
+     the call writes that to standard error.
 
 **Hosts of version 0.6.0 and earlier** do not know `deletedAt`. Their searches find an
 empty index, and refuse a request that names one of its fields, because it has none. Their

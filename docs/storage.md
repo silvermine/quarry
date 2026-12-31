@@ -38,14 +38,18 @@ See these documents:
 
 ### Keys
 
-Keys use `/` as the separator and compare as UTF-8 byte strings. Storage has two top-level
+Keys use `/` as the separator and compare as UTF-8 byte strings. Storage has two primary
 trees: `changes/`, the transient input that the producer library writes, and `indexes/`,
-the indexes themselves. Because changes are not in the index tree:
+the indexes themselves. Two small ones are beside them: `epochs/`, which names the newest
+epoch of each index, and `servers/`, for the [search servers](server.md). Because changes
+are not in the index tree:
 
    * Change notifications filter on one prefix.
    * Retention of transactions is one rule.
    * Permissions divide by tree: producers write only `changes/`, builders read `changes/`
-     and write `indexes/`, and query workers read only `indexes/`.
+     and write `indexes/` and `epochs/`, and query workers read only `indexes/` and
+     `epochs/`. A producer that [deletes indexes](producers.md#deleting-an-index) writes
+     as a builder does.
 
 Producers also need read access to two folders of the index tree:
 
@@ -129,6 +133,7 @@ indexes/{indexId}/
       aud/groups.bin                         audience records and document bitmaps (BSPG)
       *aud/strings.json                      permission string table
       words.bin                              word list, when the schema lists words (BSWL)
+epochs/{indexId}/{epoch}                     the name of the newest epoch: an empty object
 servers/
    warm/{list}/{ksuid}.json                  versions of a warm list, which tells servers what to hold
    status/{list}/{server}/{number}.json      what each search server has on its disk
@@ -147,6 +152,7 @@ table tells where each object is specified:
 | Parts, commit records, quarantine reports | [Producers](producers.md) |
 | Synonym sets | [Synonyms](synonyms.md) |
 | Commit log, manifests, claims, state objects | [Builder](builder.md) and [manifest format](formats/manifest.md) |
+| Epoch names | [Builder](builder.md#epoch-names) |
 | Segment metadata | [Format conventions](formats/README.md#segment-metadata) |
 | Garbage-collection markers and deletion notices | [Garbage collection](garbage-collection.md) |
 | Dictionaries, postings, positions | [Lexical formats](formats/lexical.md) |
@@ -164,6 +170,7 @@ table tells where each object is specified:
 | `changes/{indexId}/commits/` | Yes | No | Builders, garbage collection |
 | `changes/{indexId}/synonyms/` | Yes | No | Builders, garbage collection |
 | `indexes/{indexId}/log/` | Yes | No | Builders, query workers, garbage collection, producers |
+| `epochs/{indexId}/` | Yes | No | Query workers, garbage collection |
 | `indexes/{indexId}/claims/` | Yes | No | Builders, garbage collection |
 | `indexes/{indexId}/quarantine/` | Yes | No | Producers and operators |
 | `indexes/{indexId}/gc/` | Yes | No | Garbage collection, builders |
