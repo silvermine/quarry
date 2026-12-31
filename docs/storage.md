@@ -170,7 +170,7 @@ table tells where each object is specified:
 | `changes/{indexId}/commits/` | Yes | No | Builders, garbage collection |
 | `changes/{indexId}/synonyms/` | Yes | No | Builders, garbage collection |
 | `indexes/{indexId}/log/` | Yes | No | Builders, query workers, garbage collection, producers |
-| `epochs/{indexId}/` | Yes | No | Garbage collection |
+| `epochs/{indexId}/` | Yes | No | Query workers, garbage collection |
 | `indexes/{indexId}/claims/` | Yes | No | Builders, garbage collection |
 | `indexes/{indexId}/quarantine/` | Yes | No | Producers and operators |
 | `indexes/{indexId}/gc/` | Yes | No | Garbage collection, builders |

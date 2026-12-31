@@ -196,6 +196,11 @@ cases. An index with no name is better than one whose name is old, because a rea
 the log of an index that has no name. The [record](observability.md#build-records) of the
 writer tells what failed, in `nameFailures`.
 
+A writer can also stop directly after step 3 when step 1 did not work. Then only the older
+name is there, and no record tells it. A reader finds that epoch in its
+[backup listing](query.md#epoch-names), or after garbage collection
+[creates the name](garbage-collection.md#epoch-names).
+
 Every writer thus needs to put and delete objects under `epochs/`. Without these
 permissions, commits still work, and readers of the names can find an epoch late. In an S3
 bucket that keeps versions, each delete leaves a marker, and many markers make a listing

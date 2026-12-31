@@ -4,6 +4,7 @@
 //! The log stays the only truth: a name is a hint to look at the log, and an epoch exists
 //! only when its log entry does. So no fault here may fail a commit.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::time::Duration;
 
@@ -82,11 +83,28 @@ pub async fn delete_name(store: &dyn BlobStore, index_id: &str, epoch: u64) -> R
    limit_time(store.delete(&get_name_key(index_id, epoch))).await
 }
 
+/// Whether an epoch has a name.
+pub async fn has_name(store: &dyn BlobStore, index_id: &str, epoch: u64) -> Result<bool> {
+   limit_time(store.head(&get_name_key(index_id, epoch))).await.map(|found| found.is_some())
+}
+
 /// The epochs that the names of one index name, in ascending order.
 pub async fn list_index_names(store: &dyn BlobStore, index_id: &str) -> Result<Vec<u64>> {
    let listing = list_all(store, &get_names_prefix(index_id), None, None).await?;
 
    Ok(listing.entries.iter().filter_map(|entry| parse_name_key(&entry.key)).map(|(_, epoch)| epoch).collect())
+}
+
+/// The epochs that the names of each index name, in ascending order, by index ID.
+pub async fn list_names(store: &dyn BlobStore) -> Result<HashMap<String, Vec<u64>>> {
+   let listing = list_all(store, NAMES_PREFIX, None, None).await?;
+   let mut names: HashMap<String, Vec<u64>> = HashMap::new();
+
+   for (index_id, epoch) in listing.entries.iter().filter_map(|entry| parse_name_key(&entry.key)) {
+      names.entry(index_id.to_string()).or_default().push(epoch);
+   }
+
+   Ok(names)
 }
 
 #[cfg(test)]
