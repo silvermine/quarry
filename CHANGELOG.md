@@ -3,6 +3,24 @@
 All notable changes to this project will be documented in this file.
 See [our coding standards][commit-messages] for commit guidelines.
 
+## [0.13.0](https://github.com/silvermine/quarry/compare/v0.12.0...v0.13.0) (2026-12-31)
+
+
+### Features
+
+* choose the small deltas that the next delta takes in ([54774e5](https://github.com/silvermine/quarry/commit/54774e5b30492fe4267c530c477335d9478f8849))
+* let a delta take in the small deltas before it ([b09e95e](https://github.com/silvermine/quarry/commit/b09e95e78bade1acc9f8f754073ca9498528a106))
+* let a server follow the epoch names, with metrics ([bf1366b](https://github.com/silvermine/quarry/commit/bf1366b277e1444f72a080dab314ea50d990e47e))
+* let a small delta have its columns in its bundle ([e63f88d](https://github.com/silvermine/quarry/commit/e63f88d09aed574e86c27170626682a62b070b7e))
+* name the newest epoch of each index in one folder ([7b68d38](https://github.com/silvermine/quarry/commit/7b68d38cc2616b54e8e203c5b884747699fd20b0))
+* repair and clean the epoch names in garbage collection ([ab3436b](https://github.com/silvermine/quarry/commit/ab3436bfdcdd895fed05d6313a9c85c76ceba861))
+* skip mirrored indexes by their epoch names ([eb91aa0](https://github.com/silvermine/quarry/commit/eb91aa0eecf2fc4294fc5d2de080dbb02e1bdd0d))
+* stop combining for a day after a second attempt ([a207ddf](https://github.com/silvermine/quarry/commit/a207ddfa676aeb0efeb9b923d46da019e47854c3))
+* take the newest epochs from the epoch names ([0961d06](https://github.com/silvermine/quarry/commit/0961d06bd3f2464134cbe4860955d6bc7af2e562))
+* turn combining on in the command and the build function ([717af4b](https://github.com/silvermine/quarry/commit/717af4b62af4386cc7c97798cb2398e76cf6e5a9))
+* turn the column bundle on in the command and the build function ([2c3ac01](https://github.com/silvermine/quarry/commit/2c3ac0167240324cdfbbbe936336e821d50af503))
+
+
 ## [0.12.0](https://github.com/silvermine/quarry/compare/v0.11.1...v0.12.0) (2026-12-28)
 
 
