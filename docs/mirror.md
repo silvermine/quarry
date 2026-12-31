@@ -113,13 +113,15 @@ retries. Start it in two ways:
      ignores other keys. SNS or SQS can pass the notification on, for a bucket that has
      more than one target.
    * **A schedule**, such as every 10 minutes. The host mirrors every index. This finds
-     what a lost notification, or a run that failed, left behind.
+     what a lost notification, or a run that failed, left behind. With many indexes, use
+     [two schedules](#the-names-sweep).
 
 | Event | What the host does |
 | --- | --- |
 | An S3 event notification | Mirrors each index whose log it names |
 | `{ "index": "articles" }` | Mirrors that index |
 | `{ "after": "articles", "failed": [ "books" ] }` | Continues a run over every index, as the [gc host](run-modes.md#the-gc-host) does |
+| `{ "epochNames": true }`, also with `after` and `failed` | Mirrors each index whose [epoch names](#the-names-sweep) do not say that the target has the newest epoch |
 | Anything else, such as a scheduled event | Mirrors every index |
 
 It logs the record of each index. An event with one index, or a notification, returns the
@@ -147,15 +149,76 @@ that refuses requests, logs a line with the outcome `error` and `mirrorFailures`
 alarm on `mirrorFailures`, and one on the maximum of `mirrorEpochsBehind` over several
 runs, which finds a mirror that never finishes.
 
+When a run cannot list what it needs, it fails with `QuarryError`, and logs a line with
+the outcome `error` and `mirrorFailures`, without an index.
+
+A run over every index also logs one line with the type `mirrorSweep`, with the metric
+`mirrorFullSweeps`. The value is 1 when the invocation came to the end of the indexes, and
+0 when it yielded. A [names sweep](#the-names-sweep) has `mirrorNamesSweeps` in place of
+`mirrorFullSweeps`. Put an alarm on the sum of the metric of each sweep, over a time
+longer than the schedule of that sweep. When the sum is below 1, or there is no data, that
+sweep does not run or never finishes. A host with a names schedule must also have the full
+schedule and the alarm on `mirrorFullSweeps`.
+
 **Permissions.** The role of the function needs these actions:
 
 | Bucket | Action | What the mirror uses it for |
 | --- | --- | --- |
-| Source | `s3:ListBucket`, `s3:GetObject` | Finds and reads epochs, and copies from the bucket |
-| Target | `s3:ListBucket`, `s3:GetObject` | Finds what is there, and checks each copy |
+| Source | `s3:ListBucket`, `s3:GetObject` | Finds and reads epochs, and copies from the bucket. A [names sweep](#the-names-sweep) also lists `epochs/` |
+| Target | `s3:ListBucket`, `s3:GetObject` | Finds what is there, and checks each copy. A names sweep also lists `epochs/` |
 | Target | `s3:PutObject` | Writes copies, markers, log entries, and [epoch names](builder.md#epoch-names) |
 | Target | `s3:DeleteObject` on `epochs/*` | Deletes the name of the epoch that it replaces |
 
 **Memory.** S3 copies the objects itself, so the function needs little memory. A target
 bucket whose [policy](storage.md#s3-adapter) refuses server-side copies makes the function
 read and write each object. Then it needs memory for `MIRROR_STREAMS` objects at once.
+
+### The names sweep
+
+A run over every index lists the log of each index in both buckets, and most of these
+listings find nothing. With the event `{ "epochNames": true }`, the host first lists the
+[epoch names](builder.md#epoch-names) of both buckets, 1,000 names in each request. Then
+it skips an index when the target has exactly one name, and that name is the highest one
+of the source. It looks at every other index as a full sweep does, thus also at one that
+has no name in one of the buckets.
+
+**Schedule both sweeps:** the names sweep often, such as every 10 minutes, and the full
+sweep, with the event `{}`, rarely, such as every 6 hours. The names are only hints, and
+a names sweep misses an index when they are wrong:
+
+   * **An epoch of the source has no name, and an older name is still there.** The create
+     of the name failed, or a builder of version 0.12.0 or earlier committed the epoch.
+   * **The target has only the name of an epoch, and not its log entry.** The first copy
+     of an index failed or stopped between the two. The next names sweeps do not try that
+     copy again: it waits for the full sweep. A later copy has the same result when the
+     older epoch in the target has no name, such as one from a mirror of version 0.12.0
+     or earlier. Another cause is a person who deletes the log in the target, and not the
+     name. When the target also has an older name, the names sweep finishes the copy.
+
+The full sweep reads the logs, so it finds both cases. A notification also mirrors an
+index of the first case, when the notification is not lost.
+
+**No metric shows a missed index as behind.** Only the copy that the full sweep then makes
+shows it, with a high `mirrorLagSeconds`. Put an alarm on the maximum of that metric. For
+a name that a builder could not create in the source, there is also
+[`failedEpochNames`](observability.md#name-failure-lines).
+
+**Give both buckets their names first.** The mirror does not name an epoch that the target
+has already. In each bucket, run garbage collection once for each index, with a version
+later than 0.12.0: it [creates the missing names](garbage-collection.md#epoch-names). A
+names sweep looks each time at an index that has no name, or whose older names the mirror
+cannot delete.
+
+**When the host cannot list the names** of one of the buckets, the invocation fails, as
+when it cannot list the indexes. It does not go on with a full sweep.
+
+**What a names sweep returns and logs.** The summary also has `skipped`, and `indexes`
+counts only the indexes that the invocation looked at:
+`{ "indexes": 2, "skipped": 498, "bytesCopied": 412000000 }`. After a `QuarryYield`, both
+count only the indexes after the one in `after`. The event of the yield keeps
+`epochNames`, so the next invocation goes on with a names sweep.
+
+A skipped index has no record. In place of the records, the line of the sweep has
+`mirrorEpochsBehind` and `mirrorFailures` with the value 0, so a quiet sweep also gives a
+data point. An index that is behind or fails has its own record in each sweep, and the
+maximum and the sum show it.

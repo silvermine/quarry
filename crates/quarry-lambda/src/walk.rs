@@ -4,8 +4,9 @@
 //! A run over every index can outlast one invocation, so the host starts no index when
 //! less than its reserve of time is left. It yields instead, failing with the error type
 //! `QuarryYield` and, as the error message, the next event: `{after, failed}`, the last
-//! index this run finished and the indexes that failed so far. Indexes are taken in name
-//! order, so the next run continues after `after`. Nothing is stored between runs.
+//! index this run finished and the indexes that failed so far, with `epochNames` when the
+//! event had it (docs/mirror.md#the-names-sweep). Indexes are taken in name order, so the
+//! next run continues after `after`. Nothing is stored between runs.
 //!
 //! An index that fails does not stop the others. The run that finishes the list fails
 //! with `QuarryError`, naming every failed index.
@@ -19,9 +20,7 @@ use std::collections::BTreeSet;
 use std::future::Future;
 
 use lambda_runtime::Diagnostic;
-use quarry::build::log::{list_index_ids, INDEXES_PREFIX};
 use quarry::errors::Result;
-use quarry::storage::blob_store::BlobStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -32,6 +31,7 @@ pub const YIELD_ERROR: &str = "QuarryYield";
 /// Where a run over every index continues, and what failed before it: a yield's error
 /// message, and the next run's event.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Cursor {
    /// The last index an earlier run finished; this run takes the indexes after it.
    #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,6 +40,10 @@ pub struct Cursor {
    /// The indexes that failed in earlier runs.
    #[serde(default, skip_serializing_if = "Vec::is_empty")]
    pub failed: Vec<String>,
+
+   /// Whether a mirror run skips the indexes whose epoch names say that nothing is new.
+   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+   pub epoch_names: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -78,38 +82,41 @@ pub fn parse_request(payload: &Value) -> Request {
    let after = payload.get("after").and_then(Value::as_str).map(str::to_string);
    let failed = payload.get("failed").and_then(Value::as_array).into_iter().flatten();
 
-   Request::Every(Cursor { after, failed: failed.filter_map(Value::as_str).map(str::to_string).collect() })
+   Request::Every(Cursor {
+      after,
+      failed: failed.filter_map(Value::as_str).map(str::to_string).collect(),
+      epoch_names: payload.get("epochNames") == Some(&Value::Bool(true)),
+   })
 }
 
-/// Do `step` for every index of the store after the cursor's, in name order, until none is
+/// Do `step` for every index of a list after the cursor's, in name order, until none is
 /// left or `is_short` says that the time left is too short to start another. A run always
 /// takes one index, so a function whose whole timeout is below its reserve still makes
 /// progress. `work` is the name of the work in the log line of an index that fails.
 pub async fn run_every<F>(
    work: &str,
-   store: &dyn BlobStore,
+   indexes: Vec<String>,
    cursor: Cursor,
    is_short: impl Fn() -> bool,
    step: impl Fn(String) -> F,
-) -> Result<(Vec<Value>, Outcome)>
+) -> (Vec<Value>, Outcome)
 where
    F: Future<Output = Result<Step>>,
 {
-   let indexes = list_index_ids(store, INDEXES_PREFIX).await?;
    let after = cursor.after.clone();
    let mut cursor = cursor;
    let mut records = Vec::new();
 
    for index in indexes.into_iter().filter(|index| after.as_ref().is_none_or(|after| index > after)) {
       if !records.is_empty() && is_short() {
-         return Ok((records, Outcome::Yielded(cursor)));
+         return (records, Outcome::Yielded(cursor));
       }
 
       match step(index.clone()).await {
          Ok(Step::Done(record) | Step::Later(record)) => records.push(record),
          Ok(Step::OutOfTime(record)) => {
             records.push(record);
-            return Ok((records, Outcome::Yielded(cursor)));
+            return (records, Outcome::Yielded(cursor));
          }
          Err(err) => {
             log_failure(work, Some(&index), &err);
@@ -123,7 +130,7 @@ where
 
    let outcome = if cursor.failed.is_empty() { Outcome::Done } else { Outcome::Failed(cursor.failed) };
 
-   Ok((records, outcome))
+   (records, outcome)
 }
 
 /// What the invocation of a run over every index returns: when the run is done, the
@@ -201,9 +208,6 @@ fn decode_event_key(key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-   use quarry::storage::create_with_confirmation::create_with_confirmation;
-   use quarry::testing::memory_blob_store::MemoryBlobStore;
-
    use super::*;
 
    #[test]
@@ -233,21 +237,34 @@ mod tests {
       assert_eq!(parse_request(&Value::Null), Request::Every(Cursor::default()));
       assert_eq!(
          parse_request(&resumed),
-         Request::Every(Cursor { after: Some("articles".to_string()), failed: vec!["aardvarks".to_string()] })
+         Request::Every(Cursor { after: Some("articles".to_string()), failed: vec!["aardvarks".to_string()], epoch_names: false })
       );
+
+      let of_names = Request::Every(Cursor { epoch_names: true, ..Cursor::default() });
+
+      assert_eq!(parse_request(&json!({ "epochNames": true })), of_names);
+      for other in [json!(false), json!("true"), json!(1), Value::Null] {
+         assert_eq!(parse_request(&json!({ "epochNames": other })), Request::Every(Cursor::default()), "in doubt, every index");
+      }
    }
 
    #[test]
    fn a_yielded_cursor_is_the_next_event() {
-      let cursor = Cursor { after: Some("articles".to_string()), failed: vec!["aardvarks".to_string()] };
+      let cursor = Cursor { after: Some("articles".to_string()), failed: vec!["aardvarks".to_string()], ..Cursor::default() };
       let message = serde_json::to_string(&cursor).unwrap();
 
       assert_eq!(message, r#"{"after":"articles","failed":["aardvarks"]}"#);
       assert_eq!(parse_request(&serde_json::from_str(&message).unwrap()), Request::Every(cursor));
       assert_eq!(
-         serde_json::to_string(&Cursor { after: Some("articles".to_string()), failed: Vec::new() }).unwrap(),
+         serde_json::to_string(&Cursor { after: Some("articles".to_string()), ..Cursor::default() }).unwrap(),
          r#"{"after":"articles"}"#
       );
+
+      let cursor = Cursor { failed: vec!["aardvarks".to_string()], epoch_names: true, ..Cursor::default() };
+      let message = serde_json::to_string(&cursor).unwrap();
+
+      assert_eq!(message, r#"{"failed":["aardvarks"],"epochNames":true}"#);
+      assert_eq!(parse_request(&serde_json::from_str(&message).unwrap()), Request::Every(cursor));
    }
 
    #[test]
@@ -257,12 +274,7 @@ mod tests {
 
    #[tokio::test]
    async fn goes_on_after_an_index_for_later_and_stops_when_the_time_runs_out() {
-      let store = MemoryBlobStore::new();
-
-      for index in ["articles", "books", "notes"] {
-         create_with_confirmation(&store, &format!("indexes/{index}/log/000000000001.json"), b"{}".to_vec().into()).await.unwrap();
-      }
-
+      let indexes = ["articles", "books", "notes"].map(str::to_string).to_vec();
       let work = |index: String| async move {
          Ok(match index.as_str() {
             "articles" => Step::Later(json!(index)),
@@ -270,7 +282,7 @@ mod tests {
             _ => Step::Done(json!(index)),
          })
       };
-      let (records, outcome) = run_every("test", &store, Cursor::default(), || false, work).await.unwrap();
+      let (records, outcome) = run_every("test", indexes, Cursor::default(), || false, work).await;
 
       assert_eq!(records, ["articles", "books"]);
       assert!(matches!(outcome, Outcome::Yielded(cursor) if cursor.after.as_deref() == Some("articles")));
