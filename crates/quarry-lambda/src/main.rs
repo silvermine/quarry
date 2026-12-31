@@ -16,7 +16,7 @@
 //! per index), `WARM_INDEXES` (indexes to copy to the replica as an environment starts,
 //! most wanted first), and `WARM_AFTER_MS` (how long after each response background
 //! copies may run), and the build host `TASK_FUNCTION`, `COMBINE_DELTAS`,
-//! `MAX_COMBINED_MB`, and `BUNDLE_COLUMNS`.
+//! `MAX_COMBINED_MB`, and `BUNDLE_COLUMNS`. The hosts that write read `METRICS_NAMESPACE`.
 
 mod build;
 mod build_queue;
@@ -34,6 +34,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use lambda_runtime::{service_fn, Diagnostic, Error, LambdaEvent};
+use quarry::build::epoch_names::NameFailures;
+use quarry::clock::{Clock, SystemClock};
+use quarry::metrics::embedded::add_metrics;
 use quarry_after_response as after_response;
 use serde_json::{json, Map, Value};
 
@@ -78,6 +81,11 @@ pub fn env_opt<T: std::str::FromStr>(name: &str) -> Option<T> {
 
 pub fn env_or<T: std::str::FromStr>(name: &str, fallback: T) -> T {
    env_opt(name).unwrap_or(fallback)
+}
+
+/// The CloudWatch namespace of every host's metrics.
+pub fn get_metrics_namespace() -> String {
+   env_or("METRICS_NAMESPACE", "Quarry".to_string())
 }
 
 /// A comma-separated list from the environment, empty when unset.
@@ -129,12 +137,31 @@ pub fn log_failure(work: &str, index: Option<&str>, err: &impl Display) {
    line.extend(index.map(|index| ("indexId".to_string(), json!(index))));
    line.insert("error".to_string(), json!(err.to_string()));
 
-   let line = Value::Object(line);
+   write_line(Value::Object(line));
+}
 
+fn write_line(line: Value) {
    #[cfg(test)]
    testing::record_line(&line);
 
    println!("{line}");
+}
+
+/// Write what failed of an index's epoch names as a metric. The work itself did not fail, so
+/// nothing else tells (docs/observability.md#name-failure-lines).
+pub fn log_name_failures(host: &str, index: &str, failures: &NameFailures) {
+   let count = failures.creates + failures.deletes;
+
+   if count == 0 {
+      return;
+   }
+
+   let fields = [("host", json!(host)), ("indexId", json!(index)), ("error", json!(failures.error))];
+   let mut line = Map::from_iter(fields.map(|(name, value)| (name.to_string(), value)));
+   let timestamp = SystemClock.now();
+
+   add_metrics(&mut line, &get_metrics_namespace(), timestamp, &["host"], vec![("failedEpochNames", "Count", json!(count))]);
+   write_line(Value::Object(line));
 }
 
 /// For `map_err`: logs the error, and gives the failure that [`failure`] makes of it.

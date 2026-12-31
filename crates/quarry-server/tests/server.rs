@@ -2,6 +2,7 @@
 //! disk, and how it starts and stops.
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use quarry::build::builder::{BuilderHost, FunctionHost};
+use quarry::build::epoch_names::create_name;
 use quarry::engine::{Engine, EngineOptions};
 use quarry::errors::QuarryError;
 use quarry::producer::producer::Producer;
@@ -57,6 +59,10 @@ struct FaultyStore {
 
    /// Reads of keys that start with one of these wait until it is gone.
    held: std::sync::Mutex<Vec<String>>,
+
+   /// Whether the store refuses to list and to create epoch names, as without the
+   /// permissions.
+   refuses_names: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -86,10 +92,18 @@ impl BlobStore for FaultyStore {
    }
 
    async fn list(&self, prefix: &str, options: ListOptions) -> Result<ListResult, QuarryError> {
+      if prefix.starts_with("epochs/") && self.refuses_names.load(Ordering::SeqCst) {
+         return Err(QuarryError::Other("access denied".to_string()));
+      }
+
       self.inner.list(prefix, options).await
    }
 
    async fn put_if_absent(&self, key: &str, body: Bytes, crc64nvme: &str) -> Result<PutResult, QuarryError> {
+      if key.starts_with("epochs/") && self.refuses_names.load(Ordering::SeqCst) {
+         return Err(QuarryError::Other("access denied".to_string()));
+      }
+
       self.inner.put_if_absent(key, body, crc64nvme).await
    }
 
@@ -118,6 +132,12 @@ struct Answer {
    status: StatusCode,
    headers: HeaderMap,
    body: Value,
+}
+
+impl FaultyStore {
+   fn new(inner: Arc<dyn BlobStore>) -> Arc<FaultyStore> {
+      Arc::new(FaultyStore { inner, fault: Default::default(), held: Default::default(), refuses_names: Default::default() })
+   }
 }
 
 impl Harness {
@@ -155,7 +175,7 @@ impl Harness {
 
       config.replica_bytes = replica_bytes.unwrap_or(config.replica_bytes);
 
-      let faults = Arc::new(FaultyStore { inner: store.clone(), fault: Default::default(), held: Default::default() });
+      let faults = FaultyStore::new(store.clone());
       let calls = Arc::new(CountingBlobStore::new(Arc::new(LatencyBlobStore::new(faults.clone(), delay_millis))));
 
       std::fs::create_dir_all(&folder).unwrap();
@@ -222,6 +242,28 @@ impl Harness {
    /// How many bytes the replica holds.
    async fn get_replica_bytes(&self) -> u64 {
       self.send("/v1/stats", &[], None).await.body["replica"]["readyBytes"].as_u64().unwrap()
+   }
+
+   fn count_lists(&self, prefix: &str) -> usize {
+      self.calls.calls().iter().filter(|call| call.operation == StoreOperation::List && call.key.starts_with(prefix)).count()
+   }
+
+   /// The metrics of the epoch names, by name. Reading them starts their counts again.
+   fn take_name_gauges(&self) -> Vec<(&'static str, f64)> {
+      let names = ["epochsFoundByBackup", "failedNameLists", "logLists"];
+
+      self.app.list_gauges().into_iter().filter(|gauge| names.contains(&gauge.name)).map(|gauge| (gauge.name, gauge.value)).collect()
+   }
+
+   /// Search until the epoch answers.
+   async fn wait_for_epoch(&self, index: &str, epoch: u64) {
+      for _ in 0..100 {
+         if self.search(index).await.body["epoch"] == epoch {
+            return;
+         }
+         tokio::time::sleep(Duration::from_millis(50)).await;
+      }
+      panic!("epoch {epoch} of {index} never answered");
    }
 
    fn count_reads(&self) -> usize {
@@ -1203,4 +1245,68 @@ async fn counts_a_request_whose_caller_went_away() {
    let records = harness.app.metrics.take_records("Test", 0, &[]);
 
    assert_eq!(records[0]["search4xx"], 1);
+}
+
+#[tokio::test]
+async fn follows_the_epoch_names_when_it_is_told_to() {
+   let harness = Harness::new(&["test"], &[("EPOCH_LIST_INTERVAL_S", "1"), ("MAX_SWITCH_DELAY_S", "0")]).await;
+
+   harness.start_and_wait_until_ready().await;
+   harness.wait_for_epoch("test", 1).await;
+   commit(&harness.store, "test", 2).await;
+   harness.wait_for_epoch("test", 2).await;
+   assert_eq!(harness.count_lists("indexes/test/log/"), 1, "only at the start");
+   assert_eq!(harness.take_name_gauges(), [("epochsFoundByBackup", 0.0), ("failedNameLists", 0.0), ("logLists", 1.0)]);
+
+   // Without the permission to list the names, the logs tell.
+   harness.faults.refuses_names.store(true, Ordering::SeqCst);
+   commit(&harness.store, "test", 3).await;
+   harness.wait_for_epoch("test", 3).await;
+
+   let gauges = harness.take_name_gauges();
+
+   assert!(gauges[1].1 >= 1.0 && gauges[2].1 >= 1.0, "{gauges:?}");
+}
+
+#[tokio::test]
+async fn counts_an_epoch_that_the_names_do_not_show() {
+   let harness = Harness::new(&["test"], &[("EPOCH_LIST_INTERVAL_S", "1"), ("MAX_SWITCH_DELAY_S", "0")]).await;
+   let writer = FaultyStore::new(harness.store.clone());
+   let count_found = || harness.take_name_gauges()[0].1;
+
+   harness.start_and_wait_until_ready().await;
+   harness.wait_for_epoch("test", 1).await;
+
+   // A name that nobody finished, whose log entry the server cannot read: it lists the log
+   // at once, and the test does not have to wait for the backup.
+   create_name(harness.store.as_ref(), "test", 9).await.unwrap();
+   *harness.faults.fault.lock().unwrap() = Some(Fault::Fail);
+   writer.refuses_names.store(true, Ordering::SeqCst);
+   commit(&(writer as Arc<dyn BlobStore>), "test", 2).await;
+
+   let mut found = 0.0;
+
+   for _ in 0..100 {
+      harness.search("test").await;
+      found += count_found();
+      if found > 0.0 {
+         break;
+      }
+      tokio::time::sleep(Duration::from_millis(50)).await;
+   }
+
+   *harness.faults.fault.lock().unwrap() = None;
+   harness.wait_for_epoch("test", 2).await;
+   assert_eq!(found + count_found(), 1.0);
+}
+
+#[tokio::test]
+async fn never_reads_the_epoch_names_by_default() {
+   let harness = Harness::new(&["test"], &[("MAX_SWITCH_DELAY_S", "0")]).await;
+
+   harness.start_and_wait_until_ready().await;
+   harness.wait_for_epoch("test", 1).await;
+   commit(&harness.store, "test", 2).await;
+   harness.wait_for_epoch("test", 2).await;
+   assert_eq!((harness.count_lists("epochs/"), harness.take_name_gauges()), (0, Vec::new()));
 }

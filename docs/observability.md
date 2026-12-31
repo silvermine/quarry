@@ -182,6 +182,24 @@ no failure line, because they are not such errors:
 The mirror host also logs its [record and metrics](mirror.md#the-lambda-host) when the
 mirror of an index fails.
 
+### Name failure lines
+
+A commit does not fail when its [epoch name](builder.md#epoch-names) does, but servers can
+then find the epoch late. So the build, mirror, and gc hosts write one more line for each
+record whose `nameFailures` are not 0, in the CloudWatch embedded metric format:
+
+```json
+{ "host": "build", "indexId": "articles", "error": "access denied", "failedEpochNames": 1 }
+```
+
+The metric is `failedEpochNames`, with `host` as the one dimension, in the namespace of
+the environment variable `METRICS_NAMESPACE` (`Quarry` by default). Set an alarm on any
+value. A program that is not one of these hosts must read the records. The
+[delete of an index](producers.md#deleting-an-index) has no record, and writes to standard
+error.
+
+### The query host
+
 The query host answers a caller that waits, so it writes no failure line. It writes the
 text of a storage or network error to its log, because it keeps that text from the caller.
 

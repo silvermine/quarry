@@ -20,7 +20,7 @@ use quarry::storage::s3_client::make_s3_client;
 use serde_json::Value;
 
 use crate::walk::{finish, parse_request, run_every, Cursor, Outcome, Request, Step};
-use crate::{failure, log_and_fail, log_failure, Settings};
+use crate::{failure, log_and_fail, log_failure, log_name_failures, Settings};
 
 /// The least time left at which the host still starts another index. A collection run
 /// cannot be stopped partway by its host, and one that the function's timeout stops
@@ -54,6 +54,8 @@ impl GcHost {
    async fn collect(&self, index: &str) -> Result<Value> {
       let options = GcOptions { mode: REMOTE_MODE.to_string(), ..GcOptions::default() };
       let record = self.engine.gc_with(index, options).await?;
+
+      log_name_failures("gc", index, &record.name_failures);
 
       Ok(serde_json::to_value(&record).unwrap_or_default())
    }
@@ -98,6 +100,7 @@ mod tests {
    use std::time::UNIX_EPOCH;
 
    use lambda_runtime::Context;
+   use quarry::build::epoch_names::delete_name;
    use quarry::producer::producer::Producer;
    use quarry::schema::index_schema::parse_index_schema;
    use quarry::storage::create_with_confirmation::create_with_confirmation;
@@ -106,7 +109,7 @@ mod tests {
    use serde_json::json;
 
    use super::*;
-   use crate::testing::{take_lines, BrokenStore};
+   use crate::testing::{assert_name_failure, take_lines, BrokenStore, NamelessStore};
 
    const AMPLE: Duration = Duration::from_secs(900);
    const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
@@ -261,5 +264,20 @@ mod tests {
 
       assert_eq!(list_collected(&records), ["notes"]);
       assert!(matches!(outcome, Outcome::Failed(failed) if failed == ["articles"]));
+   }
+
+   #[tokio::test]
+   async fn a_name_that_fails_is_a_metric_and_no_failure() {
+      let store: Arc<dyn BlobStore> = Arc::new(MemoryBlobStore::new());
+      let schema = parse_index_schema(json!({ "fields": { "tag": { "kind": "keyword" } } })).unwrap();
+
+      Producer::new(store.clone()).begin_replace("articles", Some(schema), Some(1)).await.unwrap().commit().await.unwrap();
+      Engine::new(EngineOptions::with_one_tier(store.clone())).build("articles").await.unwrap();
+      delete_name(&*store, "articles", 1).await.unwrap();
+
+      let host = GcHost::over(Arc::new(NamelessStore(store.clone())), store, true);
+
+      host.collect("articles").await.unwrap();
+      assert_name_failure("gc", "articles");
    }
 }

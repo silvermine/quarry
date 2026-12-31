@@ -296,6 +296,7 @@ the free disk.
 | `STATUS_INTERVAL_S` | 60 | How often the server writes its status when nothing changes, at most 60 |
 | `WARM_OBJECTS` | `all` | `all`, or `vectors` for only the small objects and the vector objects |
 | `MAX_SWITCH_DELAY_S` | 300 | The limit of copy, then switch, at most 900. 0 turns it off |
+| `EPOCH_LIST_INTERVAL_S` | Off | How often the server lists the [epoch names](#the-epoch-names), 1 to 900. Use 15: the server then finds an epoch at most 15 seconds later than from the log, with few requests |
 | `READY_INDEXES` | All | How many of the first indexes of the start list `/readyz` waits for ([start and stop](#start-and-stop)), at least 1. A number larger than the list is the whole list |
 | `READY_WARM_TIMEOUT_S` | 900 | How long `/readyz` waits for the start list ([start and stop](#start-and-stop)) |
 | `DRAIN_DELAY_S` | 10 | [Start and stop](#start-and-stop) |
@@ -306,6 +307,35 @@ the free disk.
 
 The server's role needs `s3:GetObject` and `s3:ListBucket` on the bucket, and what
 [`WRITE_STATUS`](#the-server-status) needs, and nothing else.
+
+### The epoch names
+
+To find new epochs, a server lists the log of each index that it uses, about each
+`refreshSeconds`. With many indexes, that is almost all of its list requests. With
+`EPOCH_LIST_INTERVAL_S`, it lists the [epoch names](query.md#epoch-names) in their place,
+and each log only as a backup. A server that uses few of the indexes of a large bucket
+makes fewer requests without the variable, because one listing returns at most 1,000
+names.
+
+Before you set it, do these steps in this order:
+
+   1. **Give the permissions.** Each program that writes epochs needs `s3:PutObject` and
+      `s3:DeleteObject` on `epochs/*`: builders, [mirrors](mirror.md#the-lambda-host) in
+      their target, the [collector](run-modes.md#the-gc-host), and producers that
+      [delete indexes](producers.md#deleting-an-index). A server needs
+      `s3:ListBucket` for `epochs/` and `s3:GetObject` on `epochs/*`, so a policy that
+      permits only some prefixes must permit that one. Without `s3:GetObject`,
+      `epochsFoundByBackup` also counts epochs that have a name.
+   2. **Update every writer,** and set an alarm on
+      [`failedEpochNames`](observability.md#name-failure-lines).
+   3. **Run garbage collection once** for each index. It creates the names of the indexes
+      that get no new epoch.
+   4. **Set the variable,** and set an alarm on `epochsFoundByBackup` and
+      `failedNameLists`.
+
+A writer of version 0.12.0 or earlier writes no names. When one commits after a newer
+writer did, servers can find that epoch up to 1 hour late. To go back, remove the
+variable first. Writers can then go back in any order.
 
 ### Memory
 
@@ -389,6 +419,8 @@ agent.
 | `diskCacheObjects`, `diskCacheBytes`, `memoryCacheBytes` | What the caches hold |
 | `residentBytes`, `anonymousBytes`, `pageCacheBytes` | The memory of the process, and the container's memory without and with files |
 | `openFiles` | Open files of the process |
+| `epochsFoundByBackup` | With `EPOCH_LIST_INTERVAL_S`: epochs in the interval that the server found late, in a [backup listing](query.md#epoch-names), and whose name is missing or cannot be read. When the names of an index are behind, only its first epoch counts, because the server then lists the log |
+| `failedNameLists`, `logLists` | With `EPOCH_LIST_INTERVAL_S`: listings of the names that failed, and listings of logs, in the interval |
 | Names that end in `Total` | Counts since the start: `replicaCopiedBytesTotal`, `replicaFailedCopiesTotal`, `memoryCacheHitsTotal`, `memoryCacheMissesTotal`, `majorFaultsTotal`, and `diskReadBytesTotal` |
 
 No metric has the index as a dimension, because each index would add metrics, and their
