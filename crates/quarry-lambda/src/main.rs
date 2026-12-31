@@ -140,7 +140,7 @@ pub fn log_failure(work: &str, index: Option<&str>, err: &impl Display) {
    write_line(Value::Object(line));
 }
 
-fn write_line(line: Value) {
+pub fn write_line(line: Value) {
    #[cfg(test)]
    testing::record_line(&line);
 

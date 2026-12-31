@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use lambda_runtime::{Diagnostic, LambdaEvent};
+use quarry::build::log::{list_index_ids, INDEXES_PREFIX};
 use quarry::engine::{Engine, EngineOptions, GcOptions};
 use quarry::errors::Result;
 use quarry::storage::blob_store::BlobStore;
@@ -62,14 +63,10 @@ impl GcHost {
 
    /// Collects every index after the cursor's until the time left falls below the reserve.
    async fn collect_every(&self, cursor: Cursor, remaining: impl Fn() -> Duration) -> Result<(Vec<Value>, Outcome)> {
-      run_every(
-         "gc",
-         &*self.durable,
-         cursor,
-         || remaining() < START_RESERVE,
-         |index| async move { self.collect(&index).await.map(Step::Done) },
-      )
-      .await
+      let indexes = list_index_ids(&*self.durable, INDEXES_PREFIX).await?;
+      let work = |index: String| async move { self.collect(&index).await.map(Step::Done) };
+
+      Ok(run_every("gc", indexes, cursor, || remaining() < START_RESERVE, work).await)
    }
 
    pub async fn handle(&self, event: LambdaEvent<Value>) -> std::result::Result<Value, Diagnostic> {
@@ -172,12 +169,24 @@ mod tests {
       };
 
       assert_eq!(list_collected(&records), ["articles"]);
-      assert_eq!(cursor, Cursor { after: Some("articles".to_string()), failed: Vec::new() });
+      assert_eq!(cursor, Cursor { after: Some("articles".to_string()), ..Cursor::default() });
 
       let (records, outcome) = host.collect_every(cursor, || AMPLE).await.unwrap();
 
       assert_eq!(list_collected(&records), ["books", "notes"]);
       assert!(matches!(outcome, Outcome::Done));
+   }
+
+   #[tokio::test]
+   async fn the_epoch_names_of_an_event_change_nothing_but_the_event_of_a_yield() {
+      let host = make_host(&["articles", "notes"], &[]).await;
+      let mut event = LambdaEvent::new(json!({ "epochNames": true }), Context::default());
+      let yielded = host.handle(event.clone()).await.unwrap_err();
+
+      assert_eq!(yielded.error_message, r#"{"after":"articles","epochNames":true}"#);
+
+      event.context.deadline = (SystemTime::now() + AMPLE).duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+      assert_eq!(host.handle(event).await.unwrap(), json!({ "indexes": 2, "bytesFreed": 0 }));
    }
 
    #[tokio::test]
@@ -258,7 +267,7 @@ mod tests {
          panic!("expected a yield, not {outcome:?}");
       };
 
-      assert_eq!(cursor, Cursor { after: Some("articles".to_string()), failed: vec!["articles".to_string()] });
+      assert_eq!(cursor, Cursor { after: Some("articles".to_string()), failed: vec!["articles".to_string()], ..Cursor::default() });
 
       let (records, outcome) = host.collect_every(cursor, || AMPLE).await.unwrap();
 
